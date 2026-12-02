@@ -93,6 +93,48 @@ func TestBrowserExitRetryUsesFreshSampleAndKeepsFailureEvidence(t *testing.T) {
 	}
 }
 
+func TestBrowserExitObservationReturnsContextErrorWhenCanceledAfterResponse(t *testing.T) {
+	s := testServer(t)
+	cfg := cage.DefaultConfig()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_ = json.NewEncoder(w).Encode(browserObservation{
+			Timezone:         cfg.Timezone,
+			ExpectedTimezone: cfg.Timezone,
+			Language:         cfg.BrowserLanguage,
+			Platform:         "Linux x86_64",
+			Network:          networkObservation{Status: 503, Reason: "timeout"},
+		})
+	}))
+	defer server.Close()
+	s.browserControl = newBrowserClient(t.Context())
+	t.Cleanup(s.browserControl.close)
+	base := s.browserControl.http.Transport.(*http.Transport)
+	base.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, strings.TrimPrefix(server.URL, "http://"))
+	}
+	// Cancel ctx right after the first HTTP response is returned, modeling the
+	// loopback race where the body arrives before Transport observes ctx.Done().
+	s.browserControl.http.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(req)
+		cancel()
+		return resp, err
+	})
+	if _, err := s.browserExitObservation(ctx, cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v want context.Canceled", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("requests=%d want 1", requests.Load())
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestStartJobDistinguishesNetworkFailureFromBootFailure(t *testing.T) {
 	for _, tc := range []struct {
 		err  error

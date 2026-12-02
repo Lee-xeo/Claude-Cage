@@ -501,8 +501,14 @@ func (s *Server) waitExitRetry(ctx context.Context, source string, first network
 
 func (s *Server) browserExitObservation(ctx context.Context, cfg cage.Config) (browserObservation, error) {
 	observation, err := s.browserObservation(ctx, cfg, true)
-	if err != nil || browserSettingsMismatch(observation, cfg) != "" || !observation.Network.retryableExitSample() || !exitRetryFits(ctx, guestDiagnosticReadBudget) {
+	if err != nil {
 		return observation, err
+	}
+	if err := ctx.Err(); err != nil {
+		return observation, err
+	}
+	if browserSettingsMismatch(observation, cfg) != "" || !observation.Network.retryableExitSample() || !exitRetryFits(ctx, guestDiagnosticReadBudget) {
+		return observation, nil
 	}
 	if err := s.waitExitRetry(ctx, "browser", observation.Network); err != nil {
 		return observation, err
@@ -540,6 +546,9 @@ func (s *Server) terminalNetworkObservation(ctx context.Context, before cage.Gat
 		}
 		sample.DNS, sample.dnsErr = network.DNS, probeErr
 		sample.dnsObserved = probeErr == nil && network.DNS.Status == 200 && after.Counters.ProbeDNS > before.Counters.ProbeDNS
+		if err := ctx.Err(); err != nil {
+			return sample, err
+		}
 		if probeErr != nil || !network.Egress.retryableExitSample() || !exitRetryFits(ctx, guestDiagnosticReadBudget) {
 			return sample, nil
 		}

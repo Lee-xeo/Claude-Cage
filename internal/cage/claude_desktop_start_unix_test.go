@@ -22,7 +22,11 @@ import (
 // units are when their session bus announces readiness.
 const fakeDesktopSystemctl = `#!/bin/bash
 state="$UNIT_DIR/state"
-[ -f "$state" ] || echo inactive > "$state"
+set_state() {
+  local tmp="$UNIT_DIR/state.tmp.$$"
+  printf '%s\n' "$1" > "$tmp" && mv "$tmp" "$state"
+}
+[ -f "$state" ] || set_state inactive
 cmd=$1; shift
 [ "$cmd" = --quiet ] && { cmd=$1; shift; }
 [ "${1:-}" = --quiet ] && shift
@@ -32,21 +36,21 @@ kill_session() {
 case "$cmd" in
   is-active) [ "$(cat "$state")" = active ] ;;
   is-failed) [ "$(cat "$state")" = failed ] ;;
-  reset-failed) echo inactive > "$state" ;;
+  reset-failed) set_state inactive ;;
   start)
     echo start >> "$UNIT_DIR/calls"
     if [ "$(cat "$state")" = inactive ]; then
-      echo activating > "$state"
+      set_state activating
       # Job control gives the session a process group of its own.
       set -m
-      bash -c 'bash "$SESSION"; case $(cat "$UNIT_DIR/state") in activating|active) echo failed > "$UNIT_DIR/state" ;; esac' >/dev/null 2>&1 </dev/null &
+      bash -c 'bash "$SESSION"; case $(cat "$UNIT_DIR/state") in activating|active) tmp="$UNIT_DIR/state.tmp.$$"; printf "failed\n" > "$tmp" && mv "$tmp" "$UNIT_DIR/state" ;; esac' >/dev/null 2>&1 </dev/null &
       echo $! > "$UNIT_DIR/session.pid"
       set +m
-      if [ -n "${EARLY_READY:-}" ]; then echo active > "$state"; fi
+      if [ -n "${EARLY_READY:-}" ]; then set_state active; fi
     fi
     end=$((SECONDS + UNIT_TIMEOUT))
     while [ "$(cat "$state")" = activating ]; do
-      if [ "$SECONDS" -ge "$end" ]; then kill_session; echo failed > "$state"; exit 1; fi
+      if [ "$SECONDS" -ge "$end" ]; then kill_session; set_state failed; exit 1; fi
       sleep .1
     done
     [ "$(cat "$state")" = active ]
@@ -55,7 +59,7 @@ case "$cmd" in
     echo stop >> "$UNIT_DIR/calls"
     kill_session
     rm -f "$RUNTIME/unlock"
-    echo inactive > "$state"
+    set_state inactive
     ;;
 esac
 `
@@ -110,7 +114,7 @@ func newFakeDesktop(t *testing.T, channelDelay, unitTimeout int, extra ...string
 		filepath.Join(bin, "systemctl"):        fakeDesktopSystemctl,
 		filepath.Join(bin, "sudo"):             "#!/bin/sh\nexec \"$@\"\n",
 		filepath.Join(bin, "xprop"):            "#!/bin/sh\n[ -f \"$UNIT_DIR/window\" ] && echo '_NET_CLIENT_LIST(WINDOW): window id # 0x400001' || echo '_NET_CLIENT_LIST:  no such atom on any window.'\n",
-		filepath.Join(bin, "systemd-notify"):   "#!/bin/sh\n[ \"$1\" = --ready ] && [ \"$NOTIFY_SOCKET\" = \"$UNIT_DIR/notify\" ] && echo active > \"$UNIT_DIR/state\"\n",
+		filepath.Join(bin, "systemd-notify"):   "#!/bin/sh\nif [ \"$1\" = --ready ] && [ \"$NOTIFY_SOCKET\" = \"$UNIT_DIR/notify\" ]; then tmp=\"$UNIT_DIR/state.tmp.$$\"; printf 'active\\n' > \"$tmp\" && mv \"$tmp\" \"$UNIT_DIR/state\"; fi\n",
 		filepath.Join(dir, "session.sh"):       fakeDesktopSession,
 		filepath.Join(dir, "desktop-start.sh"): desktopStart,
 	}
