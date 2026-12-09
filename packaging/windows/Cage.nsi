@@ -816,10 +816,15 @@ Section "Cage" Main
     Call WriteInstallDiagnostic
     DetailPrint "$(CageSetupRegistration)"
     !insertmacro ReleaseInstallationMutexes
-    ; /UPDATE has already published the new files. Exit 2 would make
-    ; UpdateInstaller roll them back. The shared code means the files stay.
+    ; /UPDATE has already published the new files. Exit 2 rolls them back.
+    ; Exit 3 does too when the helper is an older installed copy that only
+    ; accepts 0. Return 3 only after that helper passes the shared switch.
     ${If} $UpdateMode == 1
-      SetErrorLevel ${CAGE_EXIT_REGISTRATION_INCOMPLETE}
+      ${If} $RegistrationResultKnown == 1
+        SetErrorLevel ${CAGE_EXIT_REGISTRATION_INCOMPLETE}
+      ${Else}
+        SetErrorLevel 0
+      ${EndIf}
     ${Else}
       SetErrorLevel 2
     ${EndIf}

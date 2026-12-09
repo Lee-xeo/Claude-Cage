@@ -30,8 +30,10 @@ if (args is ["prepare-update", "--json", "--stop"])
     return;
 }
 
-if (InstallerExit.RegistrationIncomplete is 0 or 2)
-    throw new Exception("registration exit code collided with success or rollback");
+if (InstallerExit.RegistrationIncomplete is 0 or 2
+    || !InstallerExit.RegistrationSwitch.StartsWith('/')
+    || InstallerExit.RegistrationSwitch.Contains(' '))
+    throw new Exception("registration exit contract is invalid");
 await AppUpdaterTests.Run();
 await CliUpdateTests.Run();
 if (args is ["--updater-tests"]) return;

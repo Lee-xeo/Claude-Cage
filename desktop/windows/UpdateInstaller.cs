@@ -169,7 +169,7 @@ internal static class UpdateInstaller
             var diagnosticOption = installerDiagnostics == null ? "" : $"/DIAGNOSTICS=\"{installerDiagnostics}\" ";
             using (var installer = Process.Start(new ProcessStartInfo(plan.Archive) {
                 UseShellExecute = false, CreateNoWindow = true,
-                Arguments = "/S /UPDATE " + diagnosticOption + "/D=" + plan.Target,
+                Arguments = "/S /UPDATE " + InstallerExit.RegistrationSwitch + " " + diagnosticOption + "/D=" + plan.Target,
                 WorkingDirectory = Path.GetDirectoryName(plan.Archive),
             }) ?? throw new IOException("无法启动 Windows 安装器"))
             {

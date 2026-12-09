@@ -97,7 +97,9 @@ func TestRegistrationFailureIsNotReportedAsSuccess(t *testing.T) {
 	failed := strings.Index(reg, `StrCpy $InstallOutcome "failed"`)
 	abort := strings.Index(reg, `Abort "$(CageSetupRegistration)"`)
 	updateMode := strings.Index(reg, `$UpdateMode == 1`)
+	knownHelper := strings.Index(reg, `$RegistrationResultKnown == 1`)
 	updateLevel := strings.Index(reg, `SetErrorLevel ${CAGE_EXIT_REGISTRATION_INCOMPLETE}`)
+	legacyLevel := strings.Index(reg, "SetErrorLevel 0")
 	level := strings.Index(reg, "SetErrorLevel 2")
 	language := strings.Index(reg, "interface-language")
 	shortcutWrite := strings.Index(reg, `WriteRegDWORD HKCU "${UNINSTALL_KEY}" "DesktopShortcut"`)
@@ -113,15 +115,15 @@ func TestRegistrationFailureIsNotReportedAsSuccess(t *testing.T) {
 	if shortcutWrite < 0 || shortcutWrite > reasonShortcut || strings.Contains(reg[shortcutWrite:reasonShortcut], `StrCpy $R0 1`) {
 		t.Fatal("shortcut value writes must not be recorded as an InstallLocation failure")
 	}
-	if updateMode < 0 || updateLevel < updateMode || level < updateLevel || abort < level {
-		t.Fatal("an update must use the shared registration exit code, and a first install must still exit 2")
+	if updateMode < 0 || knownHelper < updateMode || updateLevel < knownHelper || legacyLevel < updateLevel || level < legacyLevel || abort < level {
+		t.Fatal("only a helper that opts in may receive the shared registration code; an older /UPDATE exits 0 and a first install still exits 2")
 	}
 	failPath := reg[reasonRegistry:abort]
 	if strings.Contains(failPath, "RMDir") || strings.Contains(failPath, `Delete "$INSTDIR`) {
 		t.Fatal("registration failure must leave the published files in place")
 	}
-	if strings.Contains(failPath, `InstallPhase "completed"`) || strings.Contains(failPath, "SetErrorLevel 0") {
-		t.Fatal("registration failure must not report the completed success path")
+	if strings.Contains(failPath, `InstallPhase "completed"`) || strings.Index(failPath, `StrCpy $InstallOutcome "failed"`) > legacyLevel-reasonRegistry {
+		t.Fatal("registration failure must record the failed diagnostic before choosing an exit code")
 	}
 	successLevel := strings.LastIndex(section, "SetErrorLevel 0")
 	if successLevel < completed {

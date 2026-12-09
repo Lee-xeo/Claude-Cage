@@ -118,6 +118,19 @@ function Assert-PreservedData([hashtable]$Personal, [string]$Profile, [string]$T
         Check ((Get-Content -LiteralPath (Join-Path $Profile $entry.Key) -Raw) -eq $entry.Value) "Personal data changed: $($entry.Key)"
     }
 }
+function Run-LegacyUpdate([string]$Installer, [string]$Target, [string]$Diagnostic) {
+    # An already installed helper only sends /S /UPDATE. It does not pass the
+    # registration switch, and it treats every non-zero installer exit as rollback.
+    $start = [Diagnostics.ProcessStartInfo]::new($Installer)
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = $root
+    $start.Arguments = '/S /UPDATE /DIAGNOSTICS="' + $Diagnostic + '" /D=' + $Target
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        Check ($process.WaitForExit(180000)) 'The legacy update installer timed out.'
+        Check ($process.ExitCode -eq 0) "An older helper would roll back exit $($process.ExitCode)."
+    } finally { $process.Dispose() }
+}
 function Run-Installer([string]$Installer, [string]$Target, [string]$Diagnostic) {
     $start = [Diagnostics.ProcessStartInfo]::new($Installer)
     $start.UseShellExecute = $false
@@ -180,8 +193,8 @@ try {
     Write-Host 'Building signed old and new fixture packages.'
     $old = Build-Package '0.1.7'
     $new = Build-Package '0.1.8'
-    foreach ($mode in @('success','cli-success','cli-active','installer-failure','startup-failure','signature-failure','digest-failure','registration-incomplete')) {
-        $success = $mode -in @('success','cli-success','registration-incomplete')
+    foreach ($mode in @('success','cli-success','cli-active','installer-failure','startup-failure','signature-failure','digest-failure','registration-incomplete','legacy-registration')) {
+        $success = $mode -in @('success','cli-success','registration-incomplete','legacy-registration')
         $lockedRegistration = $false
         Write-Host "Running Windows update transaction: $mode"
         $scenario = Join-Path $root $mode
@@ -230,7 +243,7 @@ try {
                 # CageData stays in place, so the open disk must not block it (#108).
                 $disk = [IO.File]::Open((Join-Path $target 'CageData/state/persistent.img'), 'Open', 'Read', 'Read')
             }
-            if ($mode -eq 'registration-incomplete') {
+            if ($mode -in @('registration-incomplete','legacy-registration')) {
                 # The uninstall value can still be read. SetValue is denied, which
                 # is the update form of a read-only HKCU uninstall key.
                 Lock-RegistrationValues
@@ -254,6 +267,15 @@ try {
                 }
                 Check $denied 'The uninstall key still accepted a value write.'
             }
+            if ($mode -eq 'legacy-registration') {
+                Run-LegacyUpdate $new.setup $target $updateDiagnostic
+                $legacyReport = Read-InstallerDiagnostic $updateDiagnostic
+                Check ($legacyReport.phase -eq 'registering_installation' -and $legacyReport.status -eq 'failed') 'An older helper did not keep the failed registration diagnostic.'
+                Check ($legacyReport.helperExit -like 'install_location*') "Legacy update did not name InstallLocation: $($legacyReport.helperExit)"
+                Unlock-RegistrationValues
+                $lockedRegistration = $false
+                $rejected = $false
+            } else {
             if ($mode -eq 'installer-failure') {
                 $holder = Start-Fixture (Join-Path $old.app 'Cage.exe') $profile @('--hold-directory', $target)
                 $null = Wait-File (Join-Path $profile 'held.json')
@@ -294,12 +316,15 @@ try {
                 Check ($finished.exit -eq $(if ($success) { 0 } else { 1 })) 'The helper result and transaction return value disagreed.'
                 if ($helper) { Check ($helper.ExitCode -eq $finished.exit) "The helper process exit ($($helper.ExitCode)) disagreed with the transaction result ($($finished.exit))." }
             }
+            }
             if ($success) {
                 if ($mode -eq 'success') {
                     $archived = @(Get-ChildItem -LiteralPath $scenario -Filter 'installed application.cage-installation.json.*.bak')
                     Check ($archived.Count -eq 1 -and (Get-FileHash -LiteralPath $archived[0].FullName).Hash -eq $staleHash) 'Automatic update failed to archive the original stranded receipt.'
                 }
-                $null = Wait-File (Join-Path $profile 'active.json')
+                if ($mode -ne 'legacy-registration') {
+                    $null = Wait-File (Join-Path $profile 'active.json')
+                }
                 if ($mode -eq 'cli-success') {
                     $handoff = Wait-File (Join-Path $profile 'cli-handoff.json')
                     Check ($handoff.confirmed -and $handoff.waited) 'The installer ran before the confirmed terminal caller released its installed executable.'
@@ -345,7 +370,9 @@ try {
                 Assert-PreservedData $personal $profile $target
             }
             Check (!(Test-Path -LiteralPath ($target + '.cage-installation.json'))) 'A completed failure left a blocking recovery receipt.'
-            Check (@(Get-ChildItem -LiteralPath (Join-Path $profile 'updates') -Directory -Filter 'previous-*').Count -eq 0) 'A finished transaction retained an unnecessary program backup.'
+            if ($mode -ne 'legacy-registration') {
+                Check (@(Get-ChildItem -LiteralPath (Join-Path $profile 'updates') -Directory -Filter 'previous-*').Count -eq 0) 'A finished transaction retained an unnecessary program backup.'
+            }
             if ($mode -eq 'installer-failure') {
                 Check (!(Test-Path -LiteralPath (Join-Path $profile 'handoff-0.1.8.json'))) 'An untouched original was treated as an installed candidate.'
                 Check (@(Get-ChildItem -LiteralPath $scenario -Directory -Filter '*.restore-*').Count -eq 0) 'Installer rejection created an unnecessary rollback tree.'

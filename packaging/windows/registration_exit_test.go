@@ -37,13 +37,27 @@ func TestUpdateKeepsFilesWhenRegistrationIsIncomplete(t *testing.T) {
 	if registration < 0 {
 		t.Fatal("missing registering_installation")
 	}
+	switchMatch := regexp.MustCompile(`(?m)^!define CAGE_UPDATE_REGISTRATION_SWITCH "(/[^"\s]+)"\s*$`).FindStringSubmatch(string(codes))
+	if switchMatch == nil || switchMatch[1] == "/UPDATE" || switchMatch[1] == "/S" {
+		t.Fatal("installer-exit-codes.nsh does not define the helper registration switch")
+	}
+	options, err := os.ReadFile("CageInstallerOptions.nsh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(options), `$5 == "${CAGE_UPDATE_REGISTRATION_SWITCH}"`) {
+		t.Fatal("the installer does not recognize the shared registration switch")
+	}
+
 	reg := section[registration:]
 	update := strings.Index(reg, `$UpdateMode == 1`)
+	known := strings.Index(reg, `$RegistrationResultKnown == 1`)
 	shared := strings.Index(reg, `SetErrorLevel ${CAGE_EXIT_REGISTRATION_INCOMPLETE}`)
+	legacy := strings.Index(reg, "SetErrorLevel 0")
 	fresh := strings.Index(reg, "SetErrorLevel 2")
 	abort := strings.Index(reg, `Abort "$(CageSetupRegistration)"`)
-	if update < 0 || shared < update || fresh < shared || abort < fresh {
-		t.Fatal("/UPDATE must exit with the shared registration code and a first install must still exit 2")
+	if update < 0 || known < update || shared < known || legacy < shared || fresh < legacy || abort < fresh {
+		t.Fatal("only an opted-in /UPDATE may exit with the shared code; an older helper must still see exit 0, and a first install must exit 2")
 	}
 
 	updater, err := os.ReadFile("../../desktop/windows/UpdateInstaller.cs")
@@ -51,6 +65,9 @@ func TestUpdateKeepsFilesWhenRegistrationIsIncomplete(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(updater)
+	if !strings.Contains(text, "InstallerExit.RegistrationSwitch") {
+		t.Fatal("the updater does not tell the installer that it understands the registration exit code")
+	}
 	accept := strings.Index(text, "InstallerExit.PublishedWithIncompleteRegistration(installer.ExitCode)")
 	reject := strings.Index(text, `throw new IOException($"Windows 安装程序未完成安装（退出码 {installer.ExitCode}）")`)
 	if accept < 0 || reject < accept || !strings.Contains(text[accept:reject], "!registrationIncomplete") {
