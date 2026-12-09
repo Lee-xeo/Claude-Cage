@@ -27,8 +27,8 @@ type StorageLocation struct {
 	Custom         bool   `json:"custom"`
 	HasEnvironment bool   `json:"has_environment"`
 	Backup         string `json:"backup,omitempty"`
-	// Missing marks a custom directory deleted while its parent remains; the
-	// location is then returned together with ErrStorageMissing.
+	// Missing marks a custom directory deleted while its volume remains
+	// online; the location is then returned together with ErrStorageMissing.
 	Missing bool `json:"missing,omitempty"`
 }
 
@@ -255,16 +255,70 @@ func getStorageLocation(profile string) (StorageLocation, error) {
 }
 
 // storageDeleted requires the anchor to be only a link (or absent) and the
-// directory's parent to still exist, so an unplugged volume is not mistaken
-// for deleted data and nothing real is left behind the anchor.
+// directory's volume to still be online, so an unplugged volume is not
+// mistaken for deleted data and nothing real is left behind the anchor.
 func storageDeleted(anchor, directory string) bool {
 	if _, err := os.Lstat(directory); !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
-	if parent, err := os.Stat(filepath.Dir(directory)); err != nil || !parent.IsDir() {
-		return false
+	return storageVolumeOnline(directory, storageVolumeContainers(runtime.GOOS)) && storageAnchorDetached(anchor)
+}
+
+// storageVolumeContainers lists the folders under which removable volumes are
+// mounted and whose mount point disappears with the volume. On Windows a
+// drive letter volume goes offline as a whole, so no ancestor of the missing
+// directory exists and no container is needed.
+func storageVolumeContainers(goos string) []string {
+	switch goos {
+	case "darwin":
+		return []string{"/Volumes"}
+	case "linux":
+		return []string{"/media", "/run/media", "/mnt"}
 	}
-	return storageAnchorDetached(anchor)
+	return nil
+}
+
+// storageVolumeOnline reports whether the volume holding a missing directory
+// is still present, with folders on the way to it deleted (#1649). An
+// existing parent is taken as before. A farther ancestor must be the root of
+// a mounted volume or hold entries, since an empty folder may be the mount
+// point an unplugged volume left behind; inside a container the volume
+// itself must still be mounted there.
+func storageVolumeOnline(directory string, containers []string) bool {
+	existing := filepath.Dir(directory)
+	for {
+		info, err := os.Stat(existing)
+		if err == nil {
+			if !info.IsDir() {
+				return false
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(existing) == existing {
+			return false
+		}
+		existing = filepath.Dir(existing)
+	}
+	if sameStoragePath(existing, filepath.Dir(directory)) {
+		return true
+	}
+	for _, container := range containers {
+		if StorageContains(container, existing) {
+			mount := existing
+			for root, err := storageMountRoot(mount); !root; root, err = storageMountRoot(mount) {
+				if err != nil || filepath.Dir(mount) == mount {
+					return false
+				}
+				mount = filepath.Dir(mount)
+			}
+			return !sameStoragePath(mount, container) && StorageContains(container, mount)
+		}
+	}
+	if root, err := storageMountRoot(existing); err != nil || root {
+		return err == nil
+	}
+	entries, err := os.ReadDir(existing)
+	return err == nil && len(entries) > 0
 }
 
 // storageEmptied reports a directory that exists again after the storage was
