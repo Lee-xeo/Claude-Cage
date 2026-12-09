@@ -47,6 +47,15 @@ if [[ "${1:-}" == --install ]]; then
   app_destination="$HOME/Applications/$app_name.app"
 fi
 check_destination "$app_destination"
+# Publishing stages and renames inside the destination's folder; check it is
+# writable now rather than after the build and signing have finished (#1648).
+publish_parent="$(dirname "$app_destination")"
+while [[ ! -e "$publish_parent" ]]; do publish_parent="$(dirname "$publish_parent")"; done
+if [[ ! -d "$publish_parent" || ! -w "$publish_parent" ]]; then
+  printf 'Cannot write to %s, so the App cannot be published to %s.\nFix that folder'\''s permissions, or build to a writable .app path instead, for example:\n  CAGE_BUILD_OUTPUT=\"/Applications/%s.app\" bash scripts/build-app.sh\n' \
+    "$publish_parent" "$app_destination" "$app_name" >&2
+  exit 1
+fi
 version="$(tr -d '\n\r' < VERSION)"
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then echo 'Invalid VERSION.' >&2; exit 1; fi
 short_version="${version%%-*}"
