@@ -246,6 +246,9 @@ try {
                     $writable.SetValue('CageRegistrationProbe', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
                 } catch [System.UnauthorizedAccessException] {
                     $denied = $true
+                } catch [System.Security.SecurityException] {
+                    # RegOpenKeyEx maps a denied SetValue to "Requested registry access is not allowed."
+                    $denied = $true
                 } finally {
                     if ($writable) { $writable.Dispose() }
                 }
