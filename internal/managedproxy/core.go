@@ -23,6 +23,7 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"go.yaml.in/yaml/v3"
 )
 
 // errCoreFromOtherInstall refuses to stop a core that is still running from
@@ -344,6 +345,121 @@ func label(profile string) string {
 // several seconds on its first launch.
 const coreReadyTimeout = 15 * time.Second
 
+// errCoreExitedDuringStart is returned when the proxy process leaves before
+// it is ready. The startup wait must observe that exit instead of sitting
+// out the full readiness timeout (#1612).
+var errCoreExitedDuringStart = errors.New("代理核心启动失败，请查看私有代理日志")
+
+// waitForCoreReady polls check until the core is ready, the process exits,
+// the timeout elapses, or ctx is canceled. A closed exited channel fails the
+// wait immediately, including before the first poll.
+func waitForCoreReady(ctx context.Context, exited <-chan struct{}, timeout time.Duration, check func() error) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var last error
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-exited:
+			return errCoreExitedDuringStart
+		case <-timer.C:
+			// A plain "not ready" poll is not a reason of its own. Windows
+			// passes the last readiness error so the timeout keeps it.
+			if last == nil || errors.Is(last, errCoreNotReady) {
+				return errors.New("代理核心启动超时，请查看私有代理日志")
+			}
+			return errors.Join(errors.New("代理核心启动超时，请查看私有代理日志"), last)
+		case <-ticker.C:
+			last = check()
+			if last == nil {
+				return nil
+			}
+		}
+	}
+}
+
+// errCoreNotReady is the poll result while the core has not opened its API.
+// It is not shown to the user.
+var errCoreNotReady = errors.New("core not ready")
+
+// proxyPortReleaseTimeout bounds how long a stop waits for this core's own
+// process to drop the listener. bootout can return while that process is
+// still exiting. A port held by anything else is left for the start preflight.
+const proxyPortReleaseTimeout = 2 * time.Second
+
+func configuredMixedPort(profile string) int {
+	b, err := os.ReadFile(filepath.Join(Dir(profile), "config.yaml"))
+	if err != nil || len(b) == 0 || len(b) > maxStoreSize {
+		return 0
+	}
+	var cfg struct {
+		Port int `yaml:"mixed-port"`
+	}
+	if yaml.Unmarshal(b, &cfg) != nil {
+		return 0
+	}
+	return cfg.Port
+}
+
+func portIsFree(port int) bool {
+	if port <= 0 || port > 65535 {
+		return true
+	}
+	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
+// waitWhileOwnProcessHoldsPort polls only while ownProcess reports that this
+// core is still alive. Once that process is gone, or the wait expires, the
+// caller returns success so a later listen can tell a foreign listener from
+// a core that has not exited yet.
+func waitWhileOwnProcessHoldsPort(port int, timeout time.Duration, ownProcess func() bool) {
+	if port <= 0 || port > 65535 || ownProcess == nil {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for ownProcess() && time.Now().Before(deadline) {
+		if portIsFree(port) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// launchdJobPID reads the pid line from `launchctl print`. PID 0 and 1 are
+// ignored so a missing or implausible value never becomes a wait target.
+func launchdJobPID(output string) int {
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != "pid" || fields[1] != "=" {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[2])
+		if err == nil && pid > 1 {
+			return pid
+		}
+	}
+	return 0
+}
+
+// stopDarwinService boots the job out, then waits only while that job's
+// process is still alive. A port held by another program does not fail Stop;
+// Start's listen reports it as a real conflict.
+func stopDarwinService(profile string, bootout func() error, ownProcess func() bool) error {
+	if bootout != nil && bootout() != nil {
+		return errors.New("未能停止 Cage 专属代理进程")
+	}
+	waitWhileOwnProcessHoldsPort(configuredMixedPort(profile), proxyPortReleaseTimeout, ownProcess)
+	return nil
+}
+
 // launchdStartArgs registers the per-profile job and then starts that job.
 func launchdStartArgs(uid int, label, plist string) (bootstrap, kickstart []string) {
 	domain := "gui/" + strconv.Itoa(uid)
@@ -364,13 +480,15 @@ func Stop(profile string) error {
 		return errors.New("内置代理当前支持 macOS")
 	}
 	domain := "gui/" + strconv.Itoa(os.Getuid())
-	if exec.Command("launchctl", "print", domain+"/"+label(profile)).Run() != nil {
+	service := domain + "/" + label(profile)
+	printed, err := exec.Command("launchctl", "print", service).CombinedOutput()
+	if err != nil {
 		return nil
 	}
-	if exec.Command("launchctl", "bootout", domain, servicePath(profile)).Run() != nil {
-		return errors.New("未能停止 Cage 专属代理进程")
-	}
-	return nil
+	pid := launchdJobPID(string(printed))
+	return stopDarwinService(profile, func() error {
+		return exec.Command("launchctl", "bootout", domain, servicePath(profile)).Run()
+	}, func() bool { return processAlive(pid) })
 }
 func Start(ctx context.Context, profile string, s Store) error {
 	if _, err := s.Route(); err != nil {
@@ -451,26 +569,21 @@ func Start(ctx context.Context, profile string, s Store) error {
 	if err := exec.CommandContext(ctx, "launchctl", kickstart...).Run(); err != nil {
 		diagnostics.Log("warn", "proxy", "launchd kickstart failed; waiting for RunAtLoad")
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	deadline := time.NewTimer(coreReadyTimeout)
-	defer deadline.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			_ = Stop(profile)
-			return ctx.Err()
-		case <-deadline.C:
-			_ = Stop(profile)
-			return errors.New("代理核心启动超时，请查看私有代理日志")
-		case <-ticker.C:
-			if Running(ctx, profile, s) {
-				if err = os.Chmod(Socket(profile), 0600); err != nil {
-					_ = Stop(profile)
-					return err
-				}
-				return nil
-			}
+	// launchd owns the process, so there is no exit channel to watch. A nil
+	// channel is never selected; readiness and cancellation still share the
+	// same wait as Linux and Windows.
+	if err := waitForCoreReady(ctx, nil, coreReadyTimeout, func() error {
+		if Running(ctx, profile, s) {
+			return nil
 		}
+		return errCoreNotReady
+	}); err != nil {
+		_ = Stop(profile)
+		return err
 	}
+	if err = os.Chmod(Socket(profile), 0600); err != nil {
+		_ = Stop(profile)
+		return err
+	}
+	return nil
 }
