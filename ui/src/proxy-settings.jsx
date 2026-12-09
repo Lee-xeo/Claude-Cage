@@ -56,6 +56,7 @@ import {
   restoreChainRoute,
   sanitizeRelayHopAfterExitChange,
   savedHopsFromProxy,
+  appliedRouteSourceErrors,
   serializeHopsForAPI,
   singleHopFromRoute,
   singleNodeIDOfHop,
@@ -269,7 +270,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         const inChainIntent =
           preferredMode === "chain" ||
           (routeDraft ?? savedHopsFromProxy(updated)).length > 1;
-        if (action === "refresh" && input.confirm_refresh && !updated.selected && !updated.network_open) {
+        if (input.confirm_refresh && !updated.selected && !updated.network_open) {
           setNotice(tr("节点列表已更新，Cage 网络已断开。请选择并应用新节点以恢复联网。"));
         } else if (action === "import" && initializing && importedSource) {
           setTab("nodes");
@@ -302,7 +303,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         }
         setDelays({});
         setRouteTest(null);
-        if (action === "import-local") {
+        if (action === "import-local" && !input.confirm_refresh) {
           setTab("nodes");
           setSearch("");
           setSource("");
@@ -323,10 +324,11 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       if (alive.current) setPending("");
     }
   };
-  // A refresh without a hop of the applied route keeps the old configuration
-  // unless the user accepts disconnecting; the retry clears the whole route.
-  const refreshSource = async (input) => {
-    if (await mutate("refresh", input)) return true;
+  // A refresh or local re-import without a hop of the applied route keeps the
+  // old configuration unless the user accepts disconnecting; the retry clears
+  // the whole route (#1574).
+  const updateSource = async (action, input) => {
+    if (await mutate(action, input)) return true;
     const jobID = failedRefreshJob.current;
     if (!jobID || !alive.current) return false;
     if (
@@ -336,17 +338,22 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         confirm: tr("断开网络并更新"),
         danger: true,
       }))
-    )
+    ) {
+      // The source keeps the reason next to the applied route; drop the
+      // transient copy of the same failure.
+      if (alive.current) setError("");
       return false;
-    if (!(await mutate("refresh", { id: input.id, confirm_refresh: jobID }))) return false;
+    }
+    if (!(await mutate(action, { id: input.id, confirm_refresh: jobID }))) return false;
     if (alive.current) {
       setTab("nodes");
       setSearch("");
-      setSource(input.id);
+      setSource(action === "refresh" ? input.id : "");
       setRegion("");
     }
     return true;
   };
+  const refreshSource = (input) => updateSource("refresh", input);
   const applyRoute = async (nextHops) => {
     const requestedPort = portDirty.current ? Number(port) : 0;
     if (
@@ -1156,7 +1163,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         </div>
       )}
       {setupStepsStrip}
-      {!initializing && getClientContext().mode === "local" && <LocalConfigImport busy={busy} onImport={id => mutate("import-local", { id })} />}
+      {!initializing && getClientContext().mode === "local" && <LocalConfigImport busy={busy} onImport={id => updateSource("import-local", { id })} />}
       {!initializing && helpSection}
       {(!initializing || needsMigration) && (
         <div className="proxy-summary">
@@ -1255,7 +1262,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
               busy={busy}
               initializing
               hasNodes={allNodes.length > 0}
-              onImport={id => mutate("import-local", { id })}
+              onImport={id => updateSource("import-local", { id })}
             />
           )}
           {allNodes.length > 0 && (
@@ -1648,6 +1655,11 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                   <SafetyMessage message={proxy.route_error} />
                 </p>
               )}
+              {appliedRouteSourceErrors(proxy).map((s) => (
+                <p key={s.id} role="alert" className="proxy-source-error">
+                  {s.name} · {localizeBackendMessage(s.error, tr)}
+                </p>
+              ))}
               {error && (
                 <div role="alert" className="error-message">
                   <SafetyMessage message={error} />
