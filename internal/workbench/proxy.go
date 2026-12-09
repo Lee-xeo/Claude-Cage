@@ -221,7 +221,7 @@ var proxyCoreActions = map[string]bool{"import": true, "import-local": true, "re
 // workbench keep their wording, and translation. Checks against saved sources
 // and nodes stay in changeProxy, which runs serialized with other operations.
 func checkProxyInput(action string, in proxyInput) error {
-	if in.ConfirmRefresh != "" && (action != "refresh" || in.Content != "" || in.URL != "" || in.HostDownload) {
+	if in.ConfirmRefresh != "" && (action != "refresh" && action != "import-local" || in.Content != "" || in.URL != "" || in.HostDownload) {
 		return errors.New("确认更新时仅需提供来源 id 和首次更新的作业 confirm_refresh")
 	}
 	switch action {
@@ -366,9 +366,16 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 	if action == "import-local" {
 		// Resolve the content-bound handle again inside the serialized job.
 		// Never accept a path, subscription URL, or raw node secrets from the UI.
+		confirm := in.ConfirmRefresh
 		in, err = s.localProxyConfig(in.ID)
 		if err != nil {
 			return err
+		}
+		if confirm != "" {
+			// Re-importing a saved local source that dropped a hop of the applied
+			// route is confirmed like a source refresh: the reviewed content of
+			// that job replaces the source and the route is cleared (#1574).
+			action, in = "refresh", proxyInput{ID: in.ID, ConfirmRefresh: confirm}
 		}
 	}
 	if action == "stop" {
@@ -562,7 +569,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		}
 		if prunedRelayNodes, err = importSource(in.Name, in.URL, data, in.ID, in.Interval, usage); err != nil {
 			var removed *managedproxy.RouteRemovedError
-			if action == "refresh" && resumeVersion != nil && errors.As(err, &removed) {
+			if (action == "refresh" || action == "import-local") && index >= 0 && resumeVersion != nil && errors.As(err, &removed) {
 				src := p.Sources[index]
 				s.pendingProxyRefresh = &pendingProxyRefresh{
 					jobID: s.jobs.execution().id, sourceID: src.ID, sourceURL: src.URL,
