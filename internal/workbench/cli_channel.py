@@ -1080,7 +1080,10 @@ def purge_session(request):
             raise ValueError("会话历史与已授权项目不一致")
         if path.is_symlink():
             verified_links[str(path)] = str(path.readlink())
-    if not paths and request.get("expect_history") and not receipt.exists():
+    # Claude Code writes no transcript before the first turn. This guest's own
+    # channel for the session under this config proves the config is right,
+    # so an empty terminal session has nothing left to verify.
+    if not paths and request.get("expect_history") and not receipt.exists() and not connection_for(session_id, config)[0]:
         raise ValueError("当前账号配置中未找到原始会话，请核对主机配置后重试")
     # The SDK's delete_session removes the transcript and its sibling session
     # directory. Keep a content-free receipt so a lost response can be retried.
