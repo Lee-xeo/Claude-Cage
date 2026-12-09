@@ -7,6 +7,7 @@ import (
 	"math"
 	"net"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -291,6 +292,8 @@ func BindingMatches(path, physical string) bool {
 // InterfaceAvailable reports whether the named host interface currently exists,
 // is up and running (carrier active), is not loopback, and holds at least one
 // routable IPv4 address. It uses in-process OS calls only (no subprocesses).
+// The name match is exact; manual egress selection resolves the host's own
+// spelling before anything is bound.
 func InterfaceAvailable(name string) bool {
 	if name == "" {
 		return false
@@ -300,20 +303,9 @@ func InterfaceAvailable(name string) bool {
 		return false
 	}
 	for _, iface := range interfaces {
-		if iface.Name != name || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagRunning == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
+		if iface.Name == name {
+			return classifyHostNIC(iface) == egressNICOK
 		}
-		addresses, err := netInterfaceAddrs(iface)
-		if err != nil {
-			return false
-		}
-		for _, address := range addresses {
-			ip, _, err := net.ParseCIDR(address.String())
-			if err == nil && ip.To4() != nil && !ip.IsLinkLocalUnicast() && !ip.IsLoopback() && !ip.IsUnspecified() {
-				return true
-			}
-		}
-		return false
 	}
 	return false
 }
@@ -333,10 +325,13 @@ func (e *StaleInterfaceError) Error() string {
 	return "代理核心当前绑定的出口网卡或节点路由接口已变化；请重启代理核心以重新绑定"
 }
 
-// CheckInterfaceBinding verifies that the runtime config at configPath still
-// matches the host's current physical uplink and per-node host routes.
-func CheckInterfaceBinding(ctx context.Context, configPath string) error {
-	return checkInterfaceBindingWith(ctx, configPath, PhysicalInterface, BindingMatches)
+// CheckInterfaceBinding verifies that the runtime config for profile still
+// matches the host's current egress NIC and per-node host routes.
+func CheckInterfaceBinding(ctx context.Context, profile string) error {
+	configPath := filepath.Join(Dir(profile), "config.yaml")
+	return checkInterfaceBindingWith(ctx, configPath, func(ctx context.Context) (string, error) {
+		return EgressInterface(ctx, profile)
+	}, BindingMatches)
 }
 
 func checkInterfaceBindingWith(
