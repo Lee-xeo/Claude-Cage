@@ -15,7 +15,7 @@ import {
 export function installRemoteInput(
   transport,
   container,
-  { mode, claudeDesktop = false, systemClipboard = () => true, clipboardActive = () => window.cageSharedClipboardActive,
+  { mode, systemClipboard = () => true, clipboardActive = () => window.cageSharedClipboardActive,
     syncClipboard = () => window.cageSyncClipboard(), onStatus, onFallback, isActive,
     insertText, insertComposition, caretRect, surface, inputLabel = "Cage 网页输入", tabId: getTargetId = () => "", pasteContent, preparePaste, setCopyContext, copyText },
 ) {
@@ -47,10 +47,10 @@ export function installRemoteInput(
     nativeTarget = "",
     nativeOwned = false,
     nativeFailed = false,
-    focusHandoff = null,
     pendingAlt = null,
     lateSymbolComposition = false,
     pendingText = "",
+    pendingTarget = "",
     pendingTimer,
     clickedField = false,
     disposed = false;
@@ -96,12 +96,8 @@ export function installRemoteInput(
       if (copyContext === context) cancelCopy();
     });
   };
-  const deactivateNative = (returnFocus = false) => {
+  const deactivateNative = () => {
     const owner = nativeOwner;
-    const handoff = owner && returnFocus && window.chrome?.webview
-      ? { tabId: nativeTarget }
-      : null;
-    focusHandoff = handoff;
     nativeOwned = false;
     nativeOwner = "";
     nativeTarget = "";
@@ -110,27 +106,16 @@ export function installRemoteInput(
       queueComposition({ mode: "cancel" });
       resetComposition();
     }
-    void native("remoteInput", {
-      operation: "deactivate",
-      owner,
-      ...(handoff && { returnFocus: true }),
-    }).then((reply) => {
-      if (!handoff || focusHandoff !== handoff) return;
-      focusHandoff = null;
-      if (reply?.returnedFocus === true && !disposed && !nativeOwned && isActive() &&
-          handoff.tabId === getTargetId() && document.hasFocus() &&
-          document.visibilityState !== "hidden" && target.isConnected) {
-        target.focus({ preventScroll: true });
-      }
-    }, () => {
-      if (handoff && focusHandoff === handoff) focusHandoff = null;
-    });
+    void native("remoteInput", { operation: "deactivate", owner }).catch(() => {});
   };
-  const webviewComposition = () => claudeDesktop && Boolean(window.chrome?.webview);
+  // Native IME is used only when the shell sets cageNativeIMEAvailable.
+  // Windows does not: a Win32 edit beside WebView2 dropped Microsoft Pinyin's
+  // first key (#940) and stalled composition in the built-in browser (#1552).
+  // macOS and Linux still set the flag. The terminal keeps its own input path.
+  // WebView2 then delivers a chosen phrase one character at a time, so those
+  // characters are coalesced only in that host.
+  const webviewComposition = () => Boolean(window.chrome?.webview);
   const updateNative = (rect) => {
-    // Moving focus from WebView2 to the Win32 edit control can drop the
-    // initial Pinyin keystroke in Claude Desktop. Keep composing in the textarea.
-    if (webviewComposition()) return;
     if (nativeFailed || !window.cageNativeIMEAvailable || !nativeAvailable() || !focused()) return;
     if (!nativeOwned && composing) return;
     const operation = nativeOwned ? "caret" : "activate";
@@ -183,7 +168,7 @@ export function installRemoteInput(
       }
       caretState = value?.available ? { ...value, target: id, time: Date.now() } : null;
       caretKnown = true;
-      if (!value?.available) { showPreedit(); deactivateNative(true); return; }
+      if (!value?.available) { showPreedit(); deactivateNative(); return; }
       if (!value.rect || value.rect[3] <= 0) return;
       const canvas = surface?.() || container.querySelector("canvas");
       const width = value.width || canvas?.width, imageHeight = value.height || canvas?.height;
@@ -238,10 +223,10 @@ export function installRemoteInput(
     },
     true,
   );
-  // Each Windows IME batch belongs to the desktop that accepted the input.
-  // A pane can lose focus between the last input event and this queue write.
-  const sendConfirmedText = (text) => {
-    insertText(text, { committed: true }).catch(() => {
+  // A WebView2 phrase belongs to the tab that accepted the keys. One browser
+  // view serves every tab, and focus can move before this short timer writes.
+  const sendConfirmedText = (text, targetId = getTargetId()) => {
+    insertText(text, { committed: true, target: targetId }).catch(() => {
       onFallback(text, "文字输入未完成，请重新连接画面后重试");
     });
   };
@@ -249,8 +234,10 @@ export function installRemoteInput(
     if (!pendingText) return;
     clearTimeout(pendingTimer);
     const text = pendingText;
+    const targetId = pendingTarget;
     pendingText = "";
-    sendConfirmedText(text);
+    pendingTarget = "";
+    sendConfirmedText(text, targetId);
   };
   const commit = (text) => {
     if (disposed || !isActive() || !text) return;
@@ -260,15 +247,18 @@ export function installRemoteInput(
       });
       return;
     }
+    const targetId = getTargetId();
+    if (pendingText && pendingTarget !== targetId) flushText();
     // A single input event can contain an entire phrase or dictation. Keep it
     // intact and send it directly when it does not fit in the burst buffer.
     if (pendingText.length + text.length > 1024) flushText();
     if (text.length >= 1024) {
-      sendConfirmedText(text);
+      sendConfirmedText(text, targetId);
       return;
     }
     if (!pendingText) pendingTimer = setTimeout(flushText, 8);
     pendingText += text;
+    pendingTarget = targetId;
   };
   // ASCII punctuation is left to the host input method so it can choose e.g.
   // fullwidth "？". Some methods (Sogou) never answer with an input event, so
@@ -418,14 +408,10 @@ export function installRemoteInput(
     if (nativeOwned && !container.contains(event.target)) deactivateNative();
   });
   on(document, "pointerdown", (event) => {
-    focusHandoff = null;
     if (!container.contains(event.target)) cancelCopy();
   }, true);
   on(document, "visibilitychange", () => {
-    if (document.visibilityState === "hidden") {
-      focusHandoff = null;
-      cancelCopy();
-    }
+    if (document.visibilityState === "hidden") cancelCopy();
   });
   on(window, "cage-native-input", (event) => {
     const value = event.detail;
@@ -645,18 +631,12 @@ export function installRemoteInput(
     physical.clear();
     handled.clear();
   };
-  on(window, "cage-input-interrupted", () => { focusHandoff = null; });
-  on(window, "cage-window-deactivated", () => { focusHandoff = null; pendingAlt = null; });
-  on(window, "blur", () => {
-    // Moving between the native editor and WebView2 also raises DOM blur.
-    if (!window.chrome?.webview) focusHandoff = null;
-    release();
-  });
+  on(window, "cage-window-deactivated", () => { pendingAlt = null; });
+  on(window, "blur", () => { release(); });
   on(
     document,
     "keydown",
     (event) => {
-      focusHandoff = null;
       if (pendingText && (composing || event.isComposing || event.metaKey || event.ctrlKey ||
           [...(event.key || "")].length !== 1 || event.key.codePointAt(0) <= 127)) flushText();
       if (!focused()) return;
@@ -888,7 +868,6 @@ export function installRemoteInput(
     paste,
     text: () => lastText,
     deactivate() {
-      focusHandoff = null;
       if (composing && compositionSession) {
         queueComposition({ mode: "cancel", text: "", selectionStart: 0, selectionEnd: 0 });
       }

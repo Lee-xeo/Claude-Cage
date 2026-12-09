@@ -158,7 +158,6 @@ export const RemoteView = forwardRef(function RemoteView(
             runKeyAction: action => client.cageRunInput(action),
           }, container, {
             systemClipboard: () => current.current.systemClipboard,
-            claudeDesktop: desktop,
             copyText: !desktop
               ? (_sendCopy, valid, { id, context, key }) => {
                 if (current.current.systemClipboard !== false) return undefined;
@@ -189,10 +188,14 @@ export const RemoteView = forwardRef(function RemoteView(
                     : sendImage(payload, desktop ? "desktop" : "browser", id, { prepared });
                 }, valid, !desktop && !current.current.systemClipboard ? text => prepared.send({ text }) : undefined);
             },
-            insertText: desktop ? desktopText.insert : (text) => {
-              const id = current.current.tabId;
+            insertText: desktop ? desktopText.insert : (text, { committed = false, target } = {}) => {
+              const id = target || current.current.tabId;
               return client.cageRunInput(() => {
-                if (disposed || !current.current.visible || current.current.tabId !== id)
+                // id is the tab that accepted the keys. The guest refuses an
+                // insert whose id is no longer the active tab, so a switch
+                // inside the coalesce window is rejected instead of written
+                // into the newly focused tab.
+                if (disposed || (!committed && (!current.current.visible || current.current.tabId !== id)))
                   throw new Error("输入位置已切换，请重新输入");
                 return api("/browser/insert-text", { id, text });
               });
