@@ -574,3 +574,32 @@ func TestHostCLIAdditionalDirectoriesAreExplicitAndReferenceCounted(t *testing.T
 		t.Fatal("private profile was shareable")
 	}
 }
+
+func TestHostCLIColorTermIsClientRequestNotWorkbenchEnv(t *testing.T) {
+	// The workbench process has a different COLORTERM from the terminal that
+	// ran cage claude. The guest command must use the client request.
+	t.Setenv("COLORTERM", "from-workbench")
+	if got := hostCLIClientColorTerm(); got != "from-workbench" {
+		t.Fatalf("client COLORTERM = %q", got)
+	}
+	forwarded := hostCLIRemoteScript("/work", []string{"claude"}, true, "truecolor")
+	if !strings.Contains(forwarded, "exec env COLORTERM=truecolor /bin/bash -lc ") || strings.Contains(forwarded, "from-workbench") {
+		t.Fatalf("server used its own environment: %s", forwarded)
+	}
+	piped := hostCLIRemoteScript("", []string{"claude", "-p"}, false, "truecolor")
+	if !strings.Contains(piped, "exec env COLORTERM=truecolor /bin/bash -lc ") || strings.Contains(piped, "from-workbench") {
+		t.Fatalf("non-interactive session used the workbench environment: %s", piped)
+	}
+	unset := hostCLIRemoteScript("/work", []string{"claude"}, true, "")
+	if strings.Contains(unset, "COLORTERM") || strings.Contains(unset, "from-workbench") || !strings.Contains(unset, "exec /bin/bash -lc ") {
+		t.Fatalf("missing client COLORTERM fell back to the workbench: %s", unset)
+	}
+	rejected := hostCLIRemoteScript("/work", []string{"claude"}, true, "truecolor\ninjected")
+	if strings.Contains(rejected, "COLORTERM") || strings.Contains(rejected, "from-workbench") || strings.Contains(rejected, "truecolor") {
+		t.Fatalf("invalid client COLORTERM was forwarded: %s", rejected)
+	}
+	t.Setenv("COLORTERM", "")
+	if hostCLIClientColorTerm() != "" {
+		t.Fatal("client forwarded an empty COLORTERM")
+	}
+}
