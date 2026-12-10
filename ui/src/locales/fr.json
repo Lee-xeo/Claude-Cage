@@ -9,6 +9,12 @@
   "browser.ssh.interrupted": "La connexion SSH entre le navigateur et l’environnement a été interrompue. Reconnectez le navigateur et vérifiez si la dernière opération a abouti avant de la relancer.",
   "browser.ssh.config": "Échec de la connexion au navigateur : la configuration SSH de l’environnement est absente ou invalide. Relancez la vérification ou réparez l’environnement dans les paramètres ; si l’échec persiste, exportez un paquet de diagnostic.",
   "browser.ssh.failed": "Échec de la connexion au navigateur : la connexion SSH s’est terminée de façon anormale sans cause identifiable. Vérifiez que l’environnement est démarré et fonctionne, puis reconnectez le navigateur ; si l’échec persiste, exportez un paquet de diagnostic dans les paramètres.",
+  "browser.control.timeout": "Le contrôle du navigateur n'a pas répondu à temps. Patientez, puis réessayez. Si un onglet est en cours d'ouverture, attendez que la page apparaisse.",
+  "browser.control.busy": "Le navigateur est en train d'ouvrir un onglet, cette action ne peut pas encore se terminer. Patientez, puis réessayez.",
+  "browser.control.tab_open": "Pendant l'ouverture d'un onglet, le contrôle du navigateur n'a pas répondu, le fuseau horaire et la langue n'ont donc pas été relus. L'autorisation réseau actuelle reste valable jusqu'à son expiration. La vérification reprend lorsque le navigateur répond.",
+  "browser.control.starting": "Le navigateur est encore en cours de démarrage. Attendez la fin du démarrage avant de réessayer.",
+  "browser.control.unavailable": "Le service dans l'environnement n'est pas encore prêt ou ne répond plus. Vérifiez que l'environnement est démarré ; s'il reste injoignable, consultez l'état des composants dans les paramètres.",
+  "browser.control.gateway_timeout": "Le délai d'attente du service dans l'environnement est dépassé. Vérifiez la charge de l'environnement et réessayez ; si le délai persiste, exportez un paquet de diagnostic.",
   "本次瞬时采样：可用物理内存 {0}，系统提交余量（提交上限减已提交量）{1}": "Au moment du relevé, la mémoire physique disponible était de {0} et la marge d’engagement système de {1}.",
   "启动 Linux 基础环境": "Démarrer l’environnement Linux de base",
   "准备 Linux 环境": "Préparer l’environnement Linux",
@@ -3713,5 +3719,6 @@
   "新名称": "nouveau nom",
   "知道了": "Compris",
   "收起 {0} 的工具栏": "Réduire la barre d’outils de {0}",
-  "展开 {0} 的工具栏": "Développer la barre d’outils de {0}"
+  "展开 {0} 的工具栏": "Développer la barre d’outils de {0}",
+  "下载次数": "Téléchargements"
 }

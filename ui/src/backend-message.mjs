@@ -58,8 +58,20 @@ export const browserSSHFailureCodes = [
   "browser.ssh.failed",
 ];
 
+// Browser control failures while a tab is opening (internal/workbench/browser_client.go
+// and safety.go). Translated once per code, like the SSH failures above.
+export const browserControlFailureCodes = [
+  "browser.control.timeout",
+  "browser.control.busy",
+  "browser.control.starting",
+  "browser.control.unavailable",
+  "browser.control.gateway_timeout",
+  "browser.control.tab_open",
+];
+
 export const backendMessageKeys = [
   ...browserSSHFailureCodes,
+  ...browserControlFailureCodes,
   "客机磁盘空间不足，无法保存浏览器主页。请在设置的“环境与恢复”中查看客机磁盘用量并清理 APT 安装包缓存，再重新检测。",
   "无法读取客机磁盘用量",
   "安装包缓存未能清理，请确认 APT 空闲后重新盘点",

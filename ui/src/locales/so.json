@@ -9,6 +9,12 @@
   "browser.ssh.interrupted": "Xiriirkii SSH ee u dhexeeyay biraawsarka iyo deegaanka ayaa go’ay. Dib ugu xir biraawsarka oo hubi in hawshii ugu dambaysay dhammaatay ka hor intaadan mar kale isku dayin.",
   "browser.ssh.config": "Ku xidhidda browser-ka way fashilantay: dejinta SSH ee deegaanku way maqan tahay ama sax ma aha. Dib u hubi ama dayactir deegaanka gudaha Dejinta; haddii ay sii socoto, dhoofi xidhmada baadhista.",
   "browser.ssh.failed": "Ku xidhidda browser-ka way fashilantay: xidhiidhka SSH si aan caadi ahayn ayuu u dhammaaday iyada oo aan sabab la garan karo jirin. Hubi in deegaanku shidan yahay oo si caadi ah u shaqaynayo, kadibna dib ugu xidh browser-ka; haddii ay sii socoto, ka dhoofi xidhmada baadhista Dejinta.",
+  "browser.control.timeout": "Xakamaynta biraawsarka ma aysan jawaabin waqtigeeda. Sug wax yar kadibna isku day mar kale. Haddii tab la furayo, sug ilaa boggu soo muuqdo.",
+  "browser.control.busy": "Biraawsarku wuxuu furayaa tab, markaa hawshan weli ma dhammaan karto. Sug kadibna isku day mar kale.",
+  "browser.control.tab_open": "Intii tab la furayay xakamaynta biraawsarka ma aysan jawaabin, sidaas darteed aagga wakhtiga iyo luqadda lama akhriyin mar kale. Oggolaanshaha shabakadda ee hadda wuu sii jiraa ilaa uu dhacayo. Hubinta ayaa ku soo noqota marka biraawsarku jawaabo.",
+  "browser.control.starting": "Biraawsarku weli wuu bilaabmayaa. Sug ilaa bilaabashadu dhammaato, kadibna isku day mar kale.",
+  "browser.control.unavailable": "Adeegga deegaanka weli diyaar ma aha ama jawaabtu way istaagtay. Hubi in deegaanku shidan yahay; haddii xidhiidhku sii fashilmo, ka eeg xaaladda qaybaha Dejinta.",
+  "browser.control.gateway_timeout": "Waqtigu wuu dhammaaday intii la sugayay adeegga deegaanka. Hubi culeyska deegaanka kadibna isku day mar kale; haddii waqtigu sii dhammaado, ka dhoofi xidhmada baadhista.",
   "本次瞬时采样：可用物理内存 {0}，系统提交余量（提交上限减已提交量）{1}": "Waqtiga cabbirka, xusuusta jireed ee bannaan waxay ahayd {0}, inta ka hadhay xadka ballanqaadka xusuusta nidaamkuna waxay ahayd {1}.",
   "启动 Linux 基础环境": "Bilow deegaanka aasaasiga ah ee Linux",
   "准备 Linux 环境": "Diyaari deegaanka Linux",
@@ -3713,5 +3719,6 @@
   "新名称": "magac cusub",
   "知道了": "Waan fahmay",
   "收起 {0} 的工具栏": "Laab bar-ka qalabka ee {0}",
-  "展开 {0} 的工具栏": "Balaadhi bar-ka qalabka ee {0}"
+  "展开 {0} 的工具栏": "Balaadhi bar-ka qalabka ee {0}",
+  "下载次数": "Soo dejinta"
 }

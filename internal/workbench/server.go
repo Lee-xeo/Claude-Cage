@@ -92,6 +92,9 @@ type Server struct {
 	guestThemeMu                                     sync.Mutex
 	tickets                                          sessionTickets
 	browserControl                                   *browserClient
+	browserTabOpens                                  int
+	browserTabOpenSince                              time.Time
+	browserTabOpenUntil                              time.Time
 	guestLink                                        guestLink
 	op                                               sync.Mutex
 	profile, configPath, exe, origin, token, session string
@@ -128,6 +131,7 @@ type Server struct {
 	hostTools                                        *hostTools
 	hostToolsRemoved                                 bool
 	hostMarket                                       hostMarketCache
+	hostMarketStats                                  hostMarketStatsCache
 	hostGrants                                       *hostGrants
 	hostToolsConfigMu                                sync.Mutex
 	hostGrantsOnce                                   sync.Once
@@ -485,6 +489,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/host-tools", s.setHostTools)
 	mux.HandleFunc("POST /api/host-tools/call", s.callHostTool)
 	mux.HandleFunc("GET /api/host-tools/market", s.getHostMarket)
+	mux.HandleFunc("GET /api/host-tools/market/stats", s.getHostMarketStats)
 	mux.HandleFunc("GET /api/host-tools/drafts", s.getHostPluginDrafts)
 	mux.HandleFunc("GET /api/host-tools/drafts/file", s.getHostPluginDraftFile)
 	mux.HandleFunc("POST /api/host-tools/drafts/install", s.installHostPluginDraft)
