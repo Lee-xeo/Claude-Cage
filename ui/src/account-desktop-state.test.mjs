@@ -16,8 +16,10 @@ import {
   hasDefaultDesktop,
   isMultiDesktopMode,
   mergedDefaultInstance,
+  pasteActiveDesktopPane,
   readDesktopToolbarCollapsed,
   reconcileAccountDesktopPanes,
+  removeDesktopPane,
   saveDesktopToolbarCollapsed,
   soleDesktopInstance,
   visibleDesktopCount,
@@ -293,4 +295,89 @@ test("claudeDesktopUpdateEventAction deduplicates prompts and respects active jo
   assert.equal(claudeDesktopUpdateEventAction({ job: { running: true, kind: "claude-desktop-update" }, dialogOpen: false, prompting: false }), "ignore");
   assert.equal(claudeDesktopUpdateEventAction({ job: { running: true, kind: "claude-desktop-install" }, dialogOpen: false, prompting: false }), "ignore");
   assert.equal(claudeDesktopUpdateEventAction({ job: { running: true, kind: "environment-tools" }, dialogOpen: false, prompting: false }), "busy");
+});
+
+test("removeDesktopPane exits split from either pane and normalizes sole default back to []", () => {
+  assert.deepEqual(removeDesktopPane([defaultDesktop, instanceA], "default"), [instanceA]);
+  assert.deepEqual(removeDesktopPane([defaultDesktop, instanceA], instanceA.id), []);
+  assert.deepEqual(removeDesktopPane([instanceA, instanceB], instanceA.id), [instanceB]);
+  assert.deepEqual(removeDesktopPane([instanceA, instanceB], instanceB.id), [instanceA]);
+  assert.deepEqual(removeDesktopPane([instanceA], instanceA.id), []);
+});
+
+test("pasteActiveDesktopPane reports unavailable focused pane without falling back to the other split pane", () => {
+  const pasted = [];
+  const defaultControl = { pasteText: (text) => { pasted.push(["default", text]); return true; } };
+  const connectingA = { pasteText: () => false };
+  const readyB = { pasteText: (text) => { pasted.push(["b", text]); return true; } };
+  const controls = new Map([[instanceA.id, connectingA], [instanceB.id, readyB]]);
+
+  let unavailable = 0;
+  assert.equal(
+    pasteActiveDesktopPane({
+      activePaneID: instanceA.id,
+      defaultControl,
+      controls,
+      text: "hello",
+      onUnavailable: () => { unavailable++; },
+    }),
+    false,
+  );
+  assert.equal(unavailable, 1);
+  assert.deepEqual(pasted, []);
+
+  // Missing control entry (pane still mounting) also notifies instead of falling back.
+  assert.equal(
+    pasteActiveDesktopPane({
+      activePaneID: "missing-pane",
+      defaultControl,
+      controls,
+      text: "hello",
+      onUnavailable: () => { unavailable++; },
+    }),
+    false,
+  );
+  assert.equal(unavailable, 2);
+  assert.deepEqual(pasted, []);
+
+  // Ready focused pane receives text without triggering unavailable notice.
+  assert.equal(
+    pasteActiveDesktopPane({
+      activePaneID: "default",
+      defaultControl,
+      controls,
+      text: "for-default",
+      onUnavailable: () => { unavailable++; },
+    }),
+    true,
+  );
+  assert.equal(
+    pasteActiveDesktopPane({
+      activePaneID: instanceB.id,
+      defaultControl,
+      controls,
+      text: "for-b",
+      onUnavailable: () => { unavailable++; },
+    }),
+    true,
+  );
+  assert.equal(unavailable, 2);
+  assert.deepEqual(pasted, [["default", "for-default"], ["b", "for-b"]]);
+});
+
+test("mixed split uses close icon for exit-split on both panes and lets the default split header collapse without remounting", () => {
+  const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
+  const source = read("./account-desktops.jsx");
+  const css = read("./claude-desktop.css");
+  // Exit-split buttons use the close icon (X), never Columns2.
+  assert.doesNotMatch(source, /label=\{tr\("退出分屏"\)\}\s*icon=\{Columns2\}/);
+  assert.match(source, /label=\{tr\("退出分屏"\)\}\s*icon=\{X\}/);
+  // Independent DesktopPane also exposes exit-split when split is active.
+  assert.match(source, /onExitSplit=\{panes\.length > 1 \? \(\) => model\.hidePane\(a\.id\) : undefined\}/);
+  // Default split header collapses into the same rail while keeping renderDefault unconditional.
+  assert.match(
+    source,
+    /\{showDefaultHeader && !defaultCollapsed && \([\s\S]*?<\/header>\s*\)\}[\s\S]*?\{renderDefault\?\.\(activePaneID === a\.id\)\}\s*\{showDefaultHeader && defaultCollapsed && \(\s*<div className="desktop-toolbar-rail">/,
+  );
+  assert.match(css, /\.split-default-pane\.desktop-toolbar-collapsed > \.claude-desktop-view/);
 });

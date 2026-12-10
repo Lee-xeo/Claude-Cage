@@ -2887,8 +2887,9 @@ function App() {
               <button
                 className="primary"
                 onClick={() => {
-                  (desktopOpen ? accountDesktopControl.current : remote.current)?.pasteText(transfer.text);
-                  setTransfer(null);
+                  const controller = desktopOpen ? accountDesktopControl.current : remote.current;
+                  if (controller?.pasteText(transfer.text)) setTransfer(null);
+                  else if (!desktopOpen || !controller) notify(tr("粘贴连接未就绪，请重新连接画面后重试"));
                 }}
               >
                 {tr("粘贴到 Cage")}

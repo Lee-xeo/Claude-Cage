@@ -8,6 +8,19 @@ export function addDesktopBeside(panes, account, defaultEntry) {
   return current.length ? [current[0], account] : [account];
 }
 
+export function removeDesktopPane(panes, id) {
+  const next = panes.filter((pane) => pane.id !== id);
+  if (next.length === 1 && next[0].id === "default") return [];
+  return next;
+}
+
+export function pasteActiveDesktopPane({ activePaneID, defaultControl, controls, text, onUnavailable }) {
+  const target = activePaneID === "default" ? defaultControl : controls?.get(activePaneID);
+  if (target?.pasteText(text)) return true;
+  onUnavailable?.();
+  return false;
+}
+
 export function activeDesktopPaneID(panes, focusedID = "") {
   if (!Array.isArray(panes) || !panes.length) return "default";
   return panes.some((pane) => pane.id === focusedID)

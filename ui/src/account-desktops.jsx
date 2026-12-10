@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   Trash2,
+  X,
 } from "lucide-react";
 import RFB from "../.generated/novnc/core/rfb.js";
 import { InlineSelect } from "./inline-select";
@@ -38,8 +39,10 @@ import {
   flatDesktopTooltip,
   hasDefaultDesktop,
   isMultiDesktopMode,
+  pasteActiveDesktopPane,
   readDesktopToolbarCollapsed,
   reconcileAccountDesktopPanes,
+  removeDesktopPane,
   saveDesktopToolbarCollapsed,
   soleDesktopInstance,
 } from "./account-desktop-state.mjs";
@@ -218,7 +221,7 @@ export function useAccountDesktops(onShow, onHide, notify, confirm, visible, rev
         onShow();
       } else {
         const closingOnly = panesRef.current.length === 1 && panesRef.current[0].id === account.id;
-        setPanes((old) => old.filter((a) => a.id !== account.id));
+        setPanes((old) => removeDesktopPane(old, account.id));
         if (closingOnly) onHide();
       }
       await refresh();
@@ -279,12 +282,12 @@ export function useAccountDesktops(onShow, onHide, notify, confirm, visible, rev
           saveDesktopToolbarCollapsed(toolbarKey(account.id), false);
           if (account.id === "default") {
             const hasOtherPanes = panesRef.current.some((pane) => pane.id !== "default");
-            setPanes((old) => old.filter((pane) => pane.id !== "default"));
+            setPanes((old) => removeDesktopPane(old, "default"));
             onDefaultRemovedRef.current?.();
             if (Boolean(visibleRef.current) && !hasOtherPanes) onHideRef.current?.();
           } else {
             const closingOnly = panesRef.current.length === 1 && panesRef.current[0].id === account.id;
-            setPanes((old) => old.filter((a) => a.id !== account.id));
+            setPanes((old) => removeDesktopPane(old, account.id));
             if (closingOnly) onHideRef.current?.();
           }
           await refresh();
@@ -306,7 +309,7 @@ export function useAccountDesktops(onShow, onHide, notify, confirm, visible, rev
     restoreDefault,
     remove,
     refresh,
-    hidePane: (id) => setPanes((old) => old.filter((pane) => pane.id !== id)),
+    hidePane: (id) => setPanes((old) => removeDesktopPane(old, id)),
     clear: () => setPanes([]),
     expand: () => setExpanded(true),
     toggle: () => {
@@ -635,6 +638,7 @@ export function DesktopPane({
   onStatus,
   onFallback,
   onControl,
+  onExitSplit,
   close,
   busy,
 }) {
@@ -715,7 +719,7 @@ export function DesktopPane({
     onControl(account.id, {
       focus: () => rfb.current?.focus(),
       edit: (action) => (input.current?.focused() ? input.current.edit(action) : false),
-      pasteText: (text) => input.current?.paste(text),
+      pasteText: (text) => Boolean(input.current?.paste(text)),
     });
     return () => onControl(account.id, null);
   }, [account.id, onControl]);
@@ -901,6 +905,14 @@ export function DesktopPane({
             {heading ?? <DesktopAccountLabel account={account} />}
           </strong>
           {headerActions}
+          {onExitSplit && (
+            <DesktopRowAction
+              label={tr("退出分屏")}
+              icon={X}
+              disabled={busy}
+              onClick={onExitSplit}
+            />
+          )}
           <button disabled={busy} onClick={close}>
             {tr(closeLabel)}
           </button>
@@ -983,6 +995,10 @@ export const DesktopPanes = forwardRef(function DesktopPanes(
   const tr = useTranslation();
   const [focusedID, setFocusedID] = useState("");
   const [closedChooser, setClosedChooser] = useState("");
+  const [defaultToolbarCollapsed, setDefaultToolbarCollapsed] = useState(() => readDesktopToolbarCollapsed(toolbarKey("default")));
+  const defaultCollapseButton = useRef(null);
+  const defaultRestoreButton = useRef(null);
+  const defaultToggleFocus = useRef(false);
   const desktopUpdating = Boolean(status?.job?.running && status.job.kind === "claude-desktop-update");
   const controls = useRef(new Map());
   const setControl = useCallback((id, control) => {
@@ -992,6 +1008,18 @@ export const DesktopPanes = forwardRef(function DesktopPanes(
   const defaultEntry = model.catalog?.instances?.find((item) => item.id === "default") || { id: "default", label: tr("默认 Desktop") };
   const panes = model.panes.length ? model.panes : [defaultEntry];
   const hasDefaultPane = panes.some((pane) => pane.id === "default");
+  const showDefaultHeader = panes.length > 1;
+  const defaultCollapsed = showDefaultHeader && defaultToolbarCollapsed;
+  const setDefaultCollapsed = (next) => {
+    defaultToggleFocus.current = Boolean(document.activeElement?.closest(".desktop-toolbar-toggle"));
+    setDefaultToolbarCollapsed(next);
+    saveDesktopToolbarCollapsed(toolbarKey("default"), next);
+  };
+  useEffect(() => {
+    if (!defaultToggleFocus.current) return;
+    defaultToggleFocus.current = false;
+    (defaultCollapsed ? defaultRestoreButton : defaultCollapseButton).current?.focus();
+  }, [defaultCollapsed]);
   const activePaneID = activeDesktopPaneID(panes, focusedID);
   useEffect(() => onActivePane?.(activePaneID), [activePaneID, onActivePane]);
   useImperativeHandle(
@@ -1001,12 +1029,15 @@ export const DesktopPanes = forwardRef(function DesktopPanes(
         const target = activePaneID === "default" ? defaultControl?.current : controls.current.get(activePaneID);
         return target?.edit(action) || false;
       },
-      pasteText: (text) => {
-        const target = activePaneID === "default" ? defaultControl?.current : controls.current.get(activePaneID);
-        target?.pasteText(text);
-      },
+      pasteText: (text) => pasteActiveDesktopPane({
+        activePaneID,
+        defaultControl: defaultControl?.current,
+        controls: controls.current,
+        text,
+        onUnavailable: () => onStatus?.(tr("粘贴连接未就绪，请重新连接画面后重试")),
+      }),
     }),
-    [activePaneID, defaultControl],
+    [activePaneID, defaultControl, onStatus, tr],
   );
   const paneIDs = new Set(model.panes.filter((pane) => pane.id !== "default").map((pane) => pane.id));
   const paneUploads = uploads.filter((item) => item.desktop && paneIDs.has(item.desktop));
@@ -1057,25 +1088,51 @@ export const DesktopPanes = forwardRef(function DesktopPanes(
               <section
                 key={a.id}
                 id="desktop-pane-default"
-                className="account-desktop-pane split-default-pane"
+                className={`account-desktop-pane split-default-pane ${defaultCollapsed ? "desktop-toolbar-collapsed" : ""}`.trim()}
                 aria-label={title(a)}
                 data-focused={activePaneID === a.id}
                 onPointerDownCapture={() => setFocusedID(a.id)}
                 onFocusCapture={() => setFocusedID(a.id)}
               >
-                {panes.length > 1 && (
-                  <header className="split-default-header">
+                {showDefaultHeader && !defaultCollapsed && (
+                  <header className="split-default-header desktop-toolbar-collapsible">
                     <strong className="account-desktop-title" title={title(a)}>
                       <DesktopAccountLabel account={a} />
                     </strong>
                     <DesktopRowAction
                       label={tr("退出分屏")}
-                      icon={Columns2}
+                      icon={X}
                       onClick={() => model.hidePane(a.id)}
                     />
+                    <button
+                      type="button"
+                      ref={defaultCollapseButton}
+                      className="icon-button desktop-toolbar-toggle"
+                      aria-label={tr("收起 {0} 的工具栏", title(a))}
+                      title={tr("收起 {0} 的工具栏", title(a))}
+                      aria-expanded="true"
+                      onClick={() => setDefaultCollapsed(true)}
+                    >
+                      <ChevronUp size={16} aria-hidden="true" />
+                    </button>
                   </header>
                 )}
                 {renderDefault?.(activePaneID === a.id)}
+                {showDefaultHeader && defaultCollapsed && (
+                  <div className="desktop-toolbar-rail">
+                    <button
+                      type="button"
+                      ref={defaultRestoreButton}
+                      className="icon-button desktop-toolbar-toggle"
+                      aria-label={tr("展开 {0} 的工具栏", title(a))}
+                      title={tr("展开 {0} 的工具栏", title(a))}
+                      aria-expanded="false"
+                      onClick={() => setDefaultCollapsed(false)}
+                    >
+                      <ChevronDown size={16} aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
               </section>
             );
           }
@@ -1114,6 +1171,7 @@ export const DesktopPanes = forwardRef(function DesktopPanes(
             onStatus={onStatus}
             onFallback={onFallback}
             onControl={setControl}
+            onExitSplit={panes.length > 1 ? () => model.hidePane(a.id) : undefined}
             busy={Boolean(model.pending) || desktopUpdating}
             close={() => model.act(a, "stop")}
           />;
