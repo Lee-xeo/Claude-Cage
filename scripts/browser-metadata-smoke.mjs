@@ -178,7 +178,6 @@ try {
   await writeFile(join(directory, "control.json"), JSON.stringify({ token, workspace: directory }));
   await writeFile(join(directory, "homepage.json"), JSON.stringify({ url: origin + "/red" }));
   agent = spawn(process.execPath, [join(directory, "browser-agent.mjs")], {
-    env: { ...process.env, CAGE_BROWSER_BINARY: "/ignored-browser-selector" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";

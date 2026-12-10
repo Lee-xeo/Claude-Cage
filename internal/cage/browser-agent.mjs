@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, constants }
 import { open } from "node:fs/promises";
 import http from "node:http";
 import { auditBrowser } from "./browser-audit.mjs";
-import { browserProcessEnvironment, resolveBrowserExecutable } from "./browser-launch.mjs";
+import { resolveBrowserExecutable } from "./browser-launch.mjs";
 import { saveHomepage } from "./browser-homepage.mjs";
 import { BrowserVault } from "./browser-vault.mjs";
 import { LoginBrowser, formatCDPDiagnostic, isClaudeSignIn } from "./browser-login.mjs";
@@ -101,7 +101,6 @@ const flags = [
 const freshProfile = !existsSync("/home/cage-browser/profile/Default/Sessions");
 if (freshProfile) flags.push("about:blank");
 const chrome = spawn(browserBinary, flags, {
-  env: browserProcessEnvironment(),
   stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"],
 });
 let sequence = 0,

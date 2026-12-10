@@ -56,9 +56,8 @@ type componentVersions struct {
 	Current        *cage.GuestManifest `json:"current"`
 }
 type toolVersion struct {
-	Current   string `json:"current"`
-	Required  string `json:"required"`
-	Available *bool  `json:"available,omitempty"`
+	Current  string `json:"current"`
+	Required string `json:"required"`
 }
 
 const guestVersionSnapshot = `python3 - <<'CAGE_VERSIONS'
@@ -76,16 +75,16 @@ if updating:
  manifest['updating']=True
 versions={}
 env={**os.environ,'DISABLE_AUTOUPDATER':'1','PATH':str(Path.home()/'.local/bin')+':'+os.environ.get('PATH','')}
-tool_version_prefix=re.compile(r'^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?(?:\s|$)')
+code_server_version=re.compile(r'^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?(?:\s|$)')
 # code-server reads a config even for --version. Use an existing, empty file
 # so a version query neither creates nor depends on the user's config.
 for name,args in {'chromium':['/usr/bin/chromium','--version'],'code_server':['code-server','--version','--config','/dev/null'],'claude':['claude','--version'],'gh':['gh','--version'],'git':['git','--version'],'mise':[str(Path.home()/'.local/bin/mise'),'--version']}.items():
  try:
   result=subprocess.run(args,env=env,capture_output=True,text=True,timeout=4)
   lines=result.stdout.strip().splitlines() if result.returncode==0 else []
-  if name in ('code_server','claude'):
-    # Ignore warnings before the version line.
-   lines=(line.strip() for line in lines if tool_version_prefix.match(line.lstrip()))
+  if name=='code_server':
+   # First-run configuration can print a notice before the version.
+   lines=(line.strip() for line in lines if code_server_version.match(line.lstrip()))
   versions[name]=next(iter(lines),'')[:200]
  except (OSError,subprocess.TimeoutExpired): versions[name]=''
 print(json.dumps({'manifest':manifest,'tools':versions}))
@@ -129,10 +128,6 @@ func (s *Server) environmentVersions(w http.ResponseWriter, r *http.Request) {
 			for name, current := range snapshot.Tools {
 				entry := tools[name]
 				entry.Current = current
-				if name == "claude" {
-					available := current != ""
-					entry.Available = &available
-				}
 				tools[name] = entry
 			}
 		}

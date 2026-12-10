@@ -3,7 +3,7 @@ import { chmod, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { browserProcessEnvironment, defaultBrowserExecutable, resolveBrowserExecutable } from "./browser-launch.mjs";
+import { defaultBrowserExecutable, resolveBrowserExecutable } from "./browser-launch.mjs";
 
 test("browser override uses an administrator-owned file and falls back for invalid input", {
   skip: process.platform === "win32",
@@ -38,10 +38,4 @@ test("browser override uses an administrator-owned file and falls back for inval
   assert.equal(resolveBrowserExecutable(options), defaultBrowserExecutable);
   assert.equal(warnings.length, 7);
   assert.ok(warnings.every((warning) => !warning.includes(directory)));
-});
-
-test("browser launch removes the old selector from the child environment", () => {
-  const original = { CAGE_BROWSER_BINARY: "/custom/chrome", DISPLAY: ":77", LANG: "en_US.UTF-8" };
-  assert.deepEqual(browserProcessEnvironment(original), { DISPLAY: ":77", LANG: "en_US.UTF-8" });
-  assert.equal(original.CAGE_BROWSER_BINARY, "/custom/chrome");
 });

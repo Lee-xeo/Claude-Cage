@@ -35,9 +35,3 @@ export function resolveBrowserExecutable({ file = overrideFile, owner = 0, warn 
     if (fd !== undefined) closeSync(fd);
   }
 }
-
-export function browserProcessEnvironment(environ = process.env) {
-  const environment = { ...environ };
-  delete environment.CAGE_BROWSER_BINARY;
-  return environment;
-}

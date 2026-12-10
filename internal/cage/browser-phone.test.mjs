@@ -259,6 +259,8 @@ for (const haveMetadata of [true, false]) {
     await phone.run("open", { id, profile: "d".repeat(64), width: 390, height: 750 });
     const uaCall = calls.find(c => c.method === "Emulation.setUserAgentOverride");
     if (!haveMetadata) {
+      // Chromium keeps its native UA, which can still contain HeadlessChrome when
+      // the metadata probe fails. Tracked in https://github.com/Lee-xeo/Claude-Cage/issues/1393
       assert.equal(uaCall, undefined);
       return;
     }

@@ -2,7 +2,7 @@
 // The desktop process, its targets and its profile are never attached here.
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { browserProcessEnvironment, defaultBrowserExecutable } from "./browser-launch.mjs";
+import { defaultBrowserExecutable } from "./browser-launch.mjs";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -180,7 +180,7 @@ class BrowserPipe {
     this.sequence = 0;
     this.process = spawn(binary, args, {
       stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"],
-      env: browserProcessEnvironment(env),
+      ...(env ? { env } : {}),
     });
     this.closed = new Promise(resolve => this.process.once("close", resolve));
     let buffered = [];
