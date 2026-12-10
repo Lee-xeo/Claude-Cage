@@ -66,7 +66,12 @@ func TestProjectFileOpenNeverExecutesRegularFile(t *testing.T) {
 
 func TestGuestOpenProjectBranchForcesReveal(t *testing.T) {
 	s := testServer(t)
-	project := t.TempDir()
+	// macOS /var is a symlink to /private/var; resolution returns the real
+	// path, so compare against the resolved root.
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	script := filepath.Join(project, "run.sh")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -128,6 +133,33 @@ func TestHostOpenActionRejectsSwapAndMacBundle(t *testing.T) {
 	}
 	if action, err := hostOpenAction(script, "reveal", "darwin"); err != nil || action != "reveal" {
 		t.Fatalf("reveal must remain available: action=%q err=%v", action, err)
+	}
+}
+
+func TestDownloadPanelOpensRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "report.pdf")
+	if err := os.WriteFile(file, []byte("pdf"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The download panel's own button opens a saved regular file. This path
+	// must not inherit the guest-path rule that forces reveal.
+	if err := savedDownloadOpenTarget(file, "open"); err != nil {
+		t.Fatalf("download panel could not open its regular file: %v", err)
+	}
+	if err := savedDownloadOpenTarget(file, "reveal"); err != nil {
+		t.Fatalf("download panel could not reveal its regular file: %v", err)
+	}
+	if _, err := hostOpenAction(file, "open", "darwin"); err == nil {
+		t.Fatal("guest path must still reject opening a regular file")
+	}
+	if err := savedDownloadOpenTarget(file, "invalid"); err == nil {
+		t.Fatal("invalid action accepted")
+	}
+	missing := filepath.Join(dir, "missing.pdf")
+	if err := savedDownloadOpenTarget(missing, "open"); err == nil {
+		t.Fatal("missing file accepted")
 	}
 }
 

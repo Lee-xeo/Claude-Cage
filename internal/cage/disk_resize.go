@@ -500,7 +500,10 @@ func ShrinkColdDiskImage(ctx context.Context, instanceDir string, targetDiskGiB 
 			// left without a recovery copy.
 			rollbackErr := RollbackDiskShrink(instanceDir)
 			if gptErr != nil {
-				return fmt.Errorf("改写磁盘分区表失败，原磁盘已从备份恢复：%w（回滚：%v）", gptErr, rollbackErr)
+				if rollbackErr != nil {
+					return fmt.Errorf("改写磁盘分区表失败，且从备份恢复失败：%w（回滚：%v）", gptErr, rollbackErr)
+				}
+				return fmt.Errorf("改写磁盘分区表失败，原磁盘已从备份恢复：%w", gptErr)
 			}
 			return errors.Join(closeErr, rollbackErr)
 		}
