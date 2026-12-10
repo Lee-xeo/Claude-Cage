@@ -65,6 +65,7 @@ source scripts/macos-build-env.sh
 macos_check_node
 macos_prepare_caches
 macos_check_toolchain
+macos_check_cgo_compiler "$native_goarch"
 bash scripts/fetch-proxy-core.sh
 # Build the UI on its own so a frontend failure is not reported as a Go
 # download problem; -o cage-ui then keeps make cage from rebuilding it.
@@ -74,14 +75,24 @@ if ! make cage-ui; then
     "$(npm -v 2>/dev/null || echo unknown)" "$(command -v npm || echo missing)" >&2
   exit 1
 fi
-if ! make -o cage-ui cage VERSION="$version" GOOS=darwin GOARCH="$native_goarch"; then
-  cat >&2 <<'EOF'
-make cage failed. If the error is a Go toolchain or module download (proxy.golang.org, sum.golang.org,
-or the Go 1.27.3 toolchain for tools/tailnet), point Go at reachable mirrors and rerun, for example:
+# Copy make's stderr to a log (stdout passes through) so only download
+# failures get the mirror advice (#1681).
+make_log="$(mktemp "$PWD/_output/make-cage.XXXXXX")"
+if ! { make -o cage-ui cage VERSION="$version" GOOS=darwin GOARCH="$native_goarch" 2>&1 1>&3 3>&- | tee "$make_log" >&2 3>&-; } 3>&1; then
+  if macos_go_download_failure "$make_log"; then
+    cat >&2 <<'EOF'
+make cage failed while downloading a Go module, checksum or toolchain (proxy.golang.org, sum.golang.org,
+or the Go 1.27.3 toolchain for tools/tailnet). Point Go at reachable mirrors and rerun, for example:
   GOPROXY=https://goproxy.cn,direct GOSUMDB=sum.golang.google.cn bash scripts/build-app.sh
 EOF
+  else
+    printf 'make cage failed for darwin/%s; see the errors above. cgo compiles with CC=%s and CGO_CFLAGS/CGO_LDFLAGS from this shell; if the errors come from C or Objective-C code or SDK headers, check those settings.\n' \
+      "$native_goarch" "$(macos_go_cc "$native_goarch")" >&2
+  fi
+  rm -f "$make_log"
   exit 1
 fi
+rm -f "$make_log"
 backend_arch="$(xcrun lipo -archs _output/bin/cage)"
 if [[ "$backend_arch" != "$(uname -m)" ]]; then
   printf '_output/bin/cage was built for %s, not this Mac (%s).\n' "$backend_arch" "$(uname -m)" >&2
