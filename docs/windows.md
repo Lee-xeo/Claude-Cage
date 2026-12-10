@@ -173,3 +173,5 @@ $env:Path = "$(Join-Path $tools 'nsis-3.13');$env:Path"
 静默安装可同时传入 `/DESKTOPSHORTCUT=0|1` 和 `/STARTMENUSHORTCUT=0|1`。若指定安装目录，`/D=` 必须是最后一项，只出现一次。目录要用绝对盘符和反斜杠，路径中有空格也无需加引号。未提供快捷方式参数的静默更新沿用上次选择。
 
 `/DIAGNOSTICS=` 后面跟一个可写的 JSON 路径时，安装器记下当前阶段、结果和 `helperExit`。`/S` 或 `/UPDATE` 没有这个参数时，同一条记录写到临时目录的 `Cage-setup-diagnostics.json`。解包应用时阶段仍是 `unpacking_application`，`helperExit` 为 `unpack_files`；写出 `Uninstall.exe` 时阶段是 `writing_uninstaller`，`helperExit` 为 `write_uninstaller`。安装器进程在进入自己的脚本之前就退出时，这个文件不会出现。
+
+安装或卸载前，安装器会以独占方式打开 `Cage.exe`、`resources\cage.exe`、`resources\mihomo.exe` 和 `resources\runtime\qemu\qemu-system-x86_64.exe` 来确认它们未被使用。阶段 `checking_destination`、更新中的 `rechecking_running_application` 或卸载的 `checking_stopped_processes` 中，任一文件仍被打开时，`helperExit` 为 `application_file_in_use`，记录会多一个 `busyFile` 字段，值为该文件相对安装目录的路径，例如 `{"phase":"checking_destination","status":"failed","helperExit":"application_file_in_use","busyFile":"resources\\runtime\\qemu\\qemu-system-x86_64.exe"}`。其他记录仍只有前三个字段。安装器无法可靠判断是哪个进程打开了文件，因此不会记录或结束任何进程。Cage 的环境已停止时，请关闭仍在使用该文件的程序（例如另开的 QEMU、杀毒软件扫描或调试工具）再重试。自动更新失败时，更新结果也会给出这个文件。
