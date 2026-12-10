@@ -55,6 +55,9 @@ jobs:
         run: |
           node scripts/check-version.mjs
       - name: Install Intel runtime build dependencies
+        env:
+          # Reuse the runner's packages to avoid Python link conflicts during upgrades.
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
         run: |
           brew install glib gettext pcre2 libffi pixman pkgconf meson ninja
           brew upgrade glib gettext pcre2
