@@ -220,6 +220,12 @@ Cage 不自动读取主机上的 Claude 登录。请在 Cage 终端运行 `claud
 
 若应用界面无法打开，可运行 `cage diagnostics --json /absolute/path/cage-diagnostics.zip`。macOS 应用内的命令位于 `Cage.app/Contents/Resources/cage`，Windows 位于安装目录的 `resources\cage.exe`，Linux 位于应用目录的 `cage`。控制服务无法连接时仍可导出本机日志；文件必须保存到本机的绝对路径。技术细节见[故障排查与诊断](guide/troubleshooting.md)。
 
+## 客体浏览器
+
+要指定 Chromium 可执行文件，在客体中将其绝对路径单独写入一行，保存到 `/etc/workbench/browser-executable`。配置文件须为 root 所有的普通文件，不能是符号链接或允许组及其他用户写入。`cage-browser` 用户需要能读取配置文件并执行指定程序。配置缺失、不可读或路径无效时，服务会使用 `/usr/bin/chromium`。启动日志会记录不可读或无效配置的警告。
+
+无头模式通过 Chromium 内置的 `chrome://version/` 页面读取浏览器元数据。某些精简版或定制版 Chrome 可能无法加载该页面，兼容性取决于具体版本。探测失败时浏览器沿用原生 UA 和 Client Hints，UA 中可能仍含有 `HeadlessChrome`。详见 [#1393](https://github.com/Lee-xeo/Claude-Cage/issues/1393)。
+
 ## 提交问题时提供什么
 
 在 [GitHub Issues](https://github.com/Lee-xeo/Claude-Cage/issues) 提供 Cage 版本、操作系统版本、处理器架构、操作步骤、期望结果、实际错误及发生阶段。可以附裁剪后的状态截图或经过检查的诊断包。
