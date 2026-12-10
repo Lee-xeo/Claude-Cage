@@ -7,6 +7,7 @@ $source = Join-Path $root 'fixture.nsi'
 $setup = Join-Path $root 'fixture.exe'
 $report = Join-Path $root 'options.txt'
 $options = Join-Path $PSScriptRoot '../packaging/windows/CageInstallerOptions.nsh'
+$exitCodes = Join-Path $PSScriptRoot '../packaging/windows/installer-exit-codes.nsh'
 $directoryRules = Join-Path $PSScriptRoot '../packaging/windows/CageInstallerDirectory.nsh'
 $preferred = Join-Path $root 'preferred drive'
 $null = New-Item -ItemType Directory -Path $preferred
@@ -17,6 +18,7 @@ Unicode true
 RequestExecutionLevel user
 SilentInstall silent
 !include "LogicLib.nsh"
+!include "${EXIT_CODES}"
 !include "${OPTIONS_FILE}"
 !include "${DIRECTORY_RULES}"
 OutFile "${SETUP}"
@@ -40,7 +42,7 @@ FunctionEnd
 Section
 SectionEnd
 '@ | Set-Content -LiteralPath $source -Encoding utf8
-    Invoke-BuildTool $compiler @('/V2', '/INPUTCHARSET', 'UTF8', "/DOPTIONS_FILE=$options", "/DDIRECTORY_RULES=$directoryRules", "/DPREFERRED=$preferred", "/DSETUP=$setup", "/DREPORT=$report", $source)
+    Invoke-BuildTool $compiler @('/V2', '/INPUTCHARSET', 'UTF8', "/DEXIT_CODES=$exitCodes", "/DOPTIONS_FILE=$options", "/DDIRECTORY_RULES=$directoryRules", "/DPREFERRED=$preferred", "/DSETUP=$setup", "/DREPORT=$report", $source)
     function Check-InstallerOptions([string]$Arguments, [int]$Code, [string]$Expected) {
         $process = Start-Process -FilePath $setup -ArgumentList $Arguments -PassThru
         try {
