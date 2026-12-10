@@ -121,7 +121,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
   const [routeTest, setRouteTest] = useState(null);
   const [preferredMode, setPreferredMode] = useState(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [hostRefresh, setHostRefresh] = useState(false);
+  const [hostRefresh, setHostRefresh] = useState(true);
   const [helpOpen, setHelpOpen] = useState(false);
   const [readingFile, setReadingFile] = useState(false);
   const alive = useRef(true),
@@ -2035,7 +2035,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                 {tr("手动更新订阅时通过主机网络下载")}
               </label>
               <p className="field-help">
-                {tr("自动更新始终使用当前配置的代理，不会切换到主机下载。")}
+                {tr("自动更新订阅使用主机网络，并遵循主机的代理设置。")}
               </p>
             </>
           )}

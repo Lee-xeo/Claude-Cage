@@ -1813,7 +1813,7 @@
   "置顶标签": "Fijar pestaña",
   "背景": "Fondo",
   "自动使用客机可用设备": "Usar automáticamente los dispositivos disponibles del sistema invitado",
-  "自动更新始终使用当前配置的代理，不会切换到主机下载。": "La actualización automática siempre usa el proxy configurado actualmente; no recurre a la descarga desde el equipo anfitrión.",
+  "自动更新订阅使用主机网络，并遵循主机的代理设置。": "Las actualizaciones automáticas de las suscripciones usan la red del equipo anfitrión y respetan su configuración de proxy.",
   "自动更新间隔": "Intervalo de actualización automática",
   "自动查找这台电脑里已保存的代理配置。导入后由 Cage 独立连接，原软件的配置会保留。": "Busca automáticamente las configuraciones de proxy guardadas en este equipo. Tras importarlas, Cage se conecta de forma independiente; la configuración del software original se conserva.",
   "自动记录应用故障并脱敏，保留 14 天。每个后台日志上限 40 MiB，环境服务预算 10 MiB。诊断包会同时收集桌面连接与当前环境的记录，最大 96 MiB。采集范围限于故障日志与运行状态。": "Los fallos de la aplicación se registran automáticamente con los datos sensibles ocultos y se conservan 14 días. Cada registro del servicio en segundo plano tiene un límite de 40 MiB y los servicios del entorno, de 10 MiB. El paquete de diagnóstico recopila registros de la conexión de escritorio y del entorno actual, hasta 96 MiB. La recopilación se limita a registros de fallos y estado de ejecución.",

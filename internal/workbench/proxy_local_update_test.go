@@ -197,7 +197,7 @@ func TestConfirmedRefreshAppliesTheReviewedSubscription(t *testing.T) {
 		// A new request would reintroduce the active route.
 		return []byte(`proxies: [{name: R, type: socks5, server: 203.0.113.10, port: 1090}]`), "second", nil
 	}
-	conflict := refreshProxyJob(t, s, proxyInput{ID: "remote", HostDownload: true})
+	conflict := refreshProxyJob(t, s, proxyInput{ID: "remote", HostDownload: new(true)})
 	if conflict.Recovery != "proxy-route-removed" || conflict.ID == "" || nodeConfig(t, s, "remote", "R") == nil {
 		t.Fatalf("expected a staged conflict preserving the applied source: %+v", conflict)
 	}

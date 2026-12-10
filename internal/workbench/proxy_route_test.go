@@ -177,7 +177,7 @@ func TestProxyRouteAPIIsAtomicAndSurvivesRefresh(t *testing.T) {
 	fetchProxySource = func(context.Context, *http.Client, string) ([]byte, string, error) {
 		return []byte(`proxies: [{name: home, type: http, server: 192.0.2.1, port: 2080, password: updated}]`), "", nil
 	}
-	if err := s.changeProxy("refresh", proxyInput{ID: "home", HostDownload: true}, nil); err != nil {
+	if err := s.changeProxy("refresh", proxyInput{ID: "home", HostDownload: new(true)}, nil); err != nil {
 		t.Fatal(err)
 	}
 	refreshed, _ := managedproxy.Load(s.profile)
@@ -187,7 +187,7 @@ func TestProxyRouteAPIIsAtomicAndSurvivesRefresh(t *testing.T) {
 	fetchProxySource = func(context.Context, *http.Client, string) ([]byte, string, error) {
 		return []byte(`proxies: [{name: replacement, type: http, server: 192.0.2.1, port: 3080}]`), "", nil
 	}
-	if err := s.changeProxy("refresh", proxyInput{ID: "home", HostDownload: true}, nil); err == nil {
+	if err := s.changeProxy("refresh", proxyInput{ID: "home", HostDownload: new(true)}, nil); err == nil {
 		t.Fatal("missing exit silently replaced")
 	}
 	retained, _ := managedproxy.Load(s.profile)
@@ -415,7 +415,7 @@ func TestProxyRelayGroupRouteAPIValidationRefreshAndDelete(t *testing.T) {
   - {name: jp-1, type: http, server: 198.51.100.3, port: 8080}
 `), "", nil
 	}
-	if err := s.changeProxy("refresh", proxyInput{ID: "airport", HostDownload: true}, nil); err != nil {
+	if err := s.changeProxy("refresh", proxyInput{ID: "airport", HostDownload: new(true)}, nil); err != nil {
 		t.Fatalf("relaxed refresh pruning failed: %v", err)
 	}
 	afterRefresh, _ := managedproxy.Load(s.profile)
@@ -429,7 +429,7 @@ func TestProxyRelayGroupRouteAPIValidationRefreshAndDelete(t *testing.T) {
   - {name: brand-new, type: http, server: 198.51.100.9, port: 8080}
 `), "", nil
 	}
-	if err := s.changeProxy("refresh", proxyInput{ID: "airport", HostDownload: true}, nil); err == nil {
+	if err := s.changeProxy("refresh", proxyInput{ID: "airport", HostDownload: new(true)}, nil); err == nil {
 		t.Fatal("refresh emptying custom relay pool should fail")
 	}
 	kept, _ := managedproxy.Load(s.profile)
