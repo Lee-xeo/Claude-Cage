@@ -32,6 +32,7 @@ if (args is ["prepare-update", "--json", "--stop"])
 
 await AppUpdaterTests.Run();
 await CliUpdateTests.Run();
+InstallerDiagnosticTests.Run();
 if (args is ["--updater-tests"]) return;
 if (args is ["--app-updater-only"]) return;
 

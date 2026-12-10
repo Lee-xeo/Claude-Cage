@@ -166,6 +166,8 @@ internal static class UpdateInstaller
             // NSIS requires /D= to be the final, unquoted argument; the executable
             // path is passed separately and no command shell is involved.
             var diagnosticOption = installerDiagnostics == null ? "" : $"/DIAGNOSTICS=\"{installerDiagnostics}\" ";
+            // A record older than this launch belongs to an earlier setup run.
+            var installerLaunched = DateTime.UtcNow;
             using (var installer = Process.Start(new ProcessStartInfo(plan.Archive) {
                 UseShellExecute = false, CreateNoWindow = true,
                 Arguments = "/S /UPDATE " + diagnosticOption + "/D=" + plan.Target,
@@ -175,7 +177,8 @@ internal static class UpdateInstaller
                 installerStarted = true;
                 try { await installer.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(10)); }
                 catch (TimeoutException) { if (!installer.HasExited) installer.Kill(true); await installer.WaitForExitAsync(); throw; }
-                if (installer.ExitCode != 0) throw new IOException($"Windows 安装程序未完成安装（退出码 {installer.ExitCode}）");
+                if (installer.ExitCode != 0) throw new IOException($"Windows 安装程序未完成安装（退出码 {installer.ExitCode}）" +
+                    InstallerFailureDetail(installerDiagnostics ?? Path.Combine(Path.GetTempPath(), "Cage-setup-diagnostics.json"), installerLaunched));
             }
             EnsureInstallationComplete(plan.Target);
             Authenticode.SamePublisher(original, targetPublisher);
@@ -301,6 +304,37 @@ internal static class UpdateInstaller
             else if (!committed) UpdateRecovery.CleanupDirectory(backup);
             transaction?.Dispose();
         }
+    }
+
+    // The images Cage.nsi's ProbeApplicationStopped/CheckStopped probe before
+    // replacing an installation, relative to the installation folder.
+    internal static readonly string[] ProbedApplicationFiles =
+        ["Cage.exe", @"resources\cage.exe", @"resources\mihomo.exe", @"resources\runtime\qemu\qemu-system-x86_64.exe"];
+
+    // NSIS stops with application_file_in_use when an exclusive open of one of
+    // those images fails, at checking_destination or rechecking_running_application.
+    // Its record then names the image in busyFile. Only a known relative image
+    // is echoed back; the probe cannot tell which process holds it, so none is named.
+    internal static string InstallerFailureDetail(string path, DateTime notBeforeUtc)
+    {
+        try
+        {
+            var record = new FileInfo(path);
+            if (!record.Exists || record.Length is 0 or > 16384 || (record.Attributes & FileAttributes.ReparsePoint) != 0) return "";
+            // FAT and some network volumes keep two-second write times.
+            if (record.LastWriteTimeUtc < notBeforeUtc.AddSeconds(-2)) return "";
+            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return "";
+            var helperExit = root.Text("helperExit");
+            if (helperExit != "application_file_in_use" && !helperExit.StartsWith("application_file_in_use/", StringComparison.Ordinal)) return "";
+            var busy = root.Text("busyFile");
+            var known = Array.Find(ProbedApplicationFiles, file => string.Equals(file, busy, StringComparison.Ordinal));
+            return known == null
+                ? "。安装目录中的程序文件仍被占用。请退出 Cage 并停止环境；环境已停止时，请关闭正在使用安装目录文件的其他程序后重试"
+                : "。安装目录中的 " + known + " 仍被占用。请退出 Cage 并停止环境；环境已停止时，请关闭正在使用此文件的其他程序后重试";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return ""; }
     }
 
     private static void Result(bool success, string message)
