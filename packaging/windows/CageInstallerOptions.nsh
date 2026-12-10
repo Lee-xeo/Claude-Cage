@@ -1,4 +1,3 @@
-!include "installer-exit-codes.nsh"
 Var CageInstallDirectory
 Var CageOptionError
 Var UpdateMode

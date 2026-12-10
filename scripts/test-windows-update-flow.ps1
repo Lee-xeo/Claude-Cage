@@ -118,7 +118,25 @@ function Assert-PreservedData([hashtable]$Personal, [string]$Profile, [string]$T
         Check ((Get-Content -LiteralPath (Join-Path $Profile $entry.Key) -Raw) -eq $entry.Value) "Personal data changed: $($entry.Key)"
     }
 }
+function Wait-InstallationIdle {
+    # NSIS may still hold Global\Cage.Installation after the launching process
+    # has exited, while its copied uninstaller finishes.
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    do {
+        $mutex = $null
+        try {
+            $mutex = [Threading.Mutex]::OpenExisting('Global\Cage.Installation')
+        } catch [Threading.WaitHandleCannotBeOpenedException] {
+            return
+        } finally {
+            if ($mutex) { $mutex.Dispose() }
+        }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'The installation lock was still held.'
+}
 function Run-LegacyUpdate([string]$Installer, [string]$Target, [string]$Diagnostic) {
+    Wait-InstallationIdle
     # An already installed helper only sends /S /UPDATE. It does not pass the
     # registration switch, and it treats every non-zero installer exit as rollback.
     $start = [Diagnostics.ProcessStartInfo]::new($Installer)
@@ -132,6 +150,7 @@ function Run-LegacyUpdate([string]$Installer, [string]$Target, [string]$Diagnost
     } finally { $process.Dispose() }
 }
 function Run-Installer([string]$Installer, [string]$Target, [string]$Diagnostic) {
+    Wait-InstallationIdle
     $start = [Diagnostics.ProcessStartInfo]::new($Installer)
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $root
