@@ -36,6 +36,13 @@ type StorageLocation struct {
 // was deleted. A disconnected disk keeps the ordinary reconnect error.
 var ErrStorageMissing = errors.New("环境存储目录已不存在")
 
+// ErrStorageAnchorUnresolved reports registered storage that is intact while
+// the profile's state link cannot be followed by the current caller, for
+// example a junction hop that is missing or inaccessible in this logon
+// context. It is neither a disconnected disk nor deleted storage, so it never
+// allows replacing the location.
+var ErrStorageAnchorUnresolved = errors.New("无法通过环境目录链接访问环境存储")
+
 type storageRecord struct {
 	Directory string   `json:"directory"`
 	ID        string   `json:"id"`
@@ -208,6 +215,11 @@ func getStorageLocation(profile string) (StorageLocation, error) {
 				loc.Missing = true
 				return loc, fmt.Errorf("%w：%s。如果它位于外接磁盘，请连接磁盘后重新打开设置；否则请选择新的存储位置，Cage 会在那里重新创建环境，原环境数据无法恢复。", ErrStorageMissing, r.Directory)
 			}
+			// The registered storage itself is present, owned and local; only
+			// the profile link cannot be followed from this process (#1565).
+			if te == nil && me == nil && string(marker) == r.ID && storageAnchorUnresolvable(anchor, err) && localStorageVolume(target) == nil {
+				return loc, fmt.Errorf("%w：%s 无法解析到 %s（%v）。环境存储和原磁盘仍然存在，无需重新连接或选择新的存储位置；请在创建该环境的同一用户和登录会话中打开 Cage，或检查该链接及其指向路径上各级链接的访问权限。", ErrStorageAnchorUnresolved, anchor, filepath.Join(r.Directory, "state"), err)
+			}
 			return loc, fmt.Errorf("环境存储不可用，请重新连接原磁盘：%s", r.Directory)
 		}
 		if err = localStorageVolume(target); err != nil {
@@ -301,6 +313,23 @@ func storageAnchorDetached(anchor string) bool {
 	}
 	_, err := os.Lstat(anchor)
 	return errors.Is(err, os.ErrNotExist)
+}
+
+// storageAnchorUnresolvable reports an anchor that exists as a link (or
+// cannot even be inspected by this caller) but whose resolution failed.
+// A real directory at the anchor resolves and is handled by the equality check.
+func storageAnchorUnresolvable(anchor string, resolveErr error) bool {
+	if resolveErr == nil {
+		return false
+	}
+	if _, err := os.Readlink(anchor); err == nil {
+		return true
+	}
+	info, err := os.Lstat(anchor)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	return info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0
 }
 
 func GetStorageLocation(profile string) (StorageLocation, error) {
