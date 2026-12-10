@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { ChevronDown, SlidersHorizontal } from "lucide-react";
 import { api } from "./api";
+import { clearUnsupportedVenus, supportsVenusGuest } from "./guest-profile-state.mjs";
 import { InlineSelect } from "./inline-select";
 import { SafetyMessage } from "./safety-message";
 import { useTranslation } from "./interface-language.mjs";
@@ -25,7 +26,7 @@ export function guestOptionsForSystem(input, system) {
     : { ...input };
   const required = backendSystems[options.graphics_backend];
   if (required && required !== (native ? system : "linux")) delete options.graphics_backend;
-  return options;
+  return clearUnsupportedVenus(options, system);
 }
 
 export function GuestProfileOptions({ value, onChange, disabled, system }) {
@@ -83,7 +84,7 @@ export function GuestProfileOptions({ value, onChange, disabled, system }) {
       {!native && capabilities?.host_os === "linux" && !capabilities.container && <label>{tr("虚拟 GPU")}<InlineSelect inline aria-label={tr("虚拟 GPU")} value={options.gpu_backend || "default"} onValueChange={value => set("gpu_backend", value)}>
         <option value="default">{tr("使用现有虚拟设备")}</option>
         <option value="virgl">{tr("QEMU VirGL + DRI3（实验性，需要宿主 GPU）")}</option>
-        {capabilities.host_arch === "amd64" && <option value="venus">{tr("QEMU Venus（实验性，需要宿主 Vulkan 支持）")}</option>}
+        {capabilities.host_arch === "amd64" && supportsVenusGuest(system) && <option value="venus">{tr("QEMU Venus（实验性，需要宿主 Vulkan 支持）")}</option>}
       </InlineSelect></label>}
       <label>WebGL<InlineSelect inline aria-label="WebGL" value={options.webgl || "native"} onValueChange={value => set("webgl", value)}><option value="native">{tr("使用客机原生图形能力")}</option><option value="disabled">{tr("关闭网页 3D 图形能力")}</option></InlineSelect></label>
       <label>{tr("Canvas 图像读取")}<InlineSelect inline aria-label={tr("Canvas 图像读取")} value={options.canvas || "native"} onValueChange={value => set("canvas", value)}><option value="native">{tr("允许网页读取 Canvas 图像")}</option><option value="blocked">{tr("阻止网页读取 Canvas 图像")}</option></InlineSelect></label>
