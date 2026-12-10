@@ -45,6 +45,25 @@ func (s *Server) installedLinuxSystem() (string, error) {
 	return hostimage.LinuxSystem(filepath.Join(s.profile, "state"))
 }
 
+func (s *Server) validateGuestImageGPU(options *guestprofile.Options, recordedInstallation bool) error {
+	if options == nil || options.GPUBackend != "venus" {
+		// A retry can omit the profile and reuse the saved GPU choice.
+		saved, err := guestprofile.Load(s.profile)
+		if err != nil || saved == nil || saved.GPUBackend != "venus" {
+			return err
+		}
+	}
+	// Resuming a recorded installation uses its own image template. Only the
+	// built-in Debian 13 template selects the full kernel needed by Venus.
+	if !recordedInstallation {
+		template, err := hostimage.LinuxTemplate(filepath.Join(s.profile, "state"))
+		if err != nil || template == "template:debian-13" {
+			return err
+		}
+	}
+	return errors.New("Venus 目前仅支持使用完整 Linux 内核的 Debian 13 模板")
+}
+
 func (s *Server) guestInstallView() (guestInstallView, error) {
 	v := guestInstallView{}
 	if !s.localVMStorage() {
@@ -153,6 +172,10 @@ func (s *Server) beginGuestInstall(w http.ResponseWriter, r *http.Request, in gu
 	}
 	install := *v.Pending
 	if err := install.Validate(); err != nil {
+		requestError(w, err)
+		return
+	}
+	if err := s.validateGuestImageGPU(in.GuestProfile, true); err != nil {
 		requestError(w, err)
 		return
 	}

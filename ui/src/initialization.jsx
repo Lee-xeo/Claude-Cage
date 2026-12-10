@@ -6,6 +6,7 @@ import { useAccount } from "./account";
 import { GuestSystemPicker, validGuestChoice } from "./guest-system-picker";
 import { InitializationStorage } from "./initialization-storage";
 import { GuestProfileOptions, guestOptionsForSystem } from "./guest-profile";
+import { clearUnsupportedVenus } from "./guest-profile-state.mjs";
 import { ProxySettings } from "./proxy-settings";
 import { InitializationDNS } from "./initialization-dns";
 import { isInstallDNSFailure } from "./initialization-dns-state.mjs";
@@ -104,6 +105,11 @@ function Initialization({ initial, onComplete }) {
   const showReady = entering || Boolean(status?.ready && status.vm_running && !busy && !job.error && !needsRestart && network.mode === "open");
   const confirm = options => new Promise(resolve => setDialog({ ...options, resolve }));
   const settleDialog = value => { dialog?.resolve(value); setDialog(null); };
+
+  useEffect(() => {
+    const options = clearUnsupportedVenus(guestProfile, choice?.guest_system);
+    if (options !== guestProfile) setGuestProfile(options);
+  }, [choice?.guest_system, guestProfile]);
 
   useEffect(() => {
     alive.current = true;

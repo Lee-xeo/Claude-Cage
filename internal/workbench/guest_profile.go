@@ -59,9 +59,10 @@ func (s *Server) guestProfileOptions(w http.ResponseWriter, r *http.Request) {
 		Profile     *guestprofile.Profile     `json:"profile"`
 		Editable    bool                      `json:"editable"`
 		HostOS      string                    `json:"host_os"`
+		HostArch    string                    `json:"host_arch"`
 		Container   bool                      `json:"container"`
 		AudioModels []guestprofile.AudioModel `json:"audio_models"`
-	}{p, p == nil && !exists && !s.busy(), runtime.GOOS, containerenv.Configured(s.profile), guestprofile.AudioModels()})
+	}{p, p == nil && !exists && !s.busy(), runtime.GOOS, runtime.GOARCH, containerenv.Configured(s.profile), guestprofile.AudioModels()})
 }
 
 func (s *Server) hasGuestEnvironment(ctx context.Context) (bool, error) {
@@ -89,6 +90,9 @@ func (s *Server) prepareGuestProfile(options *guestprofile.Options) error {
 		}
 		if options.GPUBackend == "virgl" && (runtime.GOOS != "linux" || containerenv.Configured(s.profile)) {
 			return errors.New("VirGL 目前仅支持 Linux 主机上的 QEMU 客机")
+		}
+		if options.GPUBackend == "venus" && containerenv.Configured(s.profile) {
+			return errors.New("Venus 目前仅支持 Linux 主机上的 QEMU 客机")
 		}
 	}
 	p, err := guestprofile.Load(s.profile)
@@ -119,6 +123,11 @@ func (s *Server) prepareGuestProfile(options *guestprofile.Options) error {
 		o = *options
 		if o.GPUBackend == "virgl" {
 			if err := vm.CheckVirGLHost(); err != nil {
+				return err
+			}
+		}
+		if o.GPUBackend == "venus" {
+			if err := vm.CheckVenusHost(s.operationContext()); err != nil {
 				return err
 			}
 		}
