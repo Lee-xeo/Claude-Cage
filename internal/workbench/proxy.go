@@ -44,7 +44,7 @@ type proxyInput struct {
 	URL          string                  `json:"url"`
 	Content      string                  `json:"content"`
 	Interval     int                     `json:"interval_hours"`
-	HostDownload bool                    `json:"host_download"`
+	HostDownload *bool                   `json:"host_download"`
 	NodeID       string                  `json:"node_id"`
 	NodeIDs      []string                `json:"node_ids"`
 	Hops         []managedproxy.RouteHop `json:"hops"`
@@ -221,7 +221,7 @@ var proxyCoreActions = map[string]bool{"import": true, "import-local": true, "re
 // workbench keep their wording, and translation. Checks against saved sources
 // and nodes stay in changeProxy, which runs serialized with other operations.
 func checkProxyInput(action string, in proxyInput) error {
-	if in.ConfirmRefresh != "" && (action != "refresh" || in.Content != "" || in.URL != "" || in.HostDownload) {
+	if in.ConfirmRefresh != "" && (action != "refresh" || in.Content != "" || in.URL != "" || in.HostDownload != nil && *in.HostDownload) {
 		return errors.New("确认更新时仅需提供来源 id 和首次更新的作业 confirm_refresh")
 	}
 	switch action {
@@ -545,7 +545,11 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		}
 		if in.URL != "" && action != "import-local" && in.ConfirmRefresh == "" {
 			s.setMessage("正在下载节点订阅…")
-			client, e := s.subscriptionClient(in.HostDownload)
+			hostDownload := action == "refresh"
+			if in.HostDownload != nil {
+				hostDownload = *in.HostDownload
+			}
+			client, e := s.subscriptionClient(hostDownload)
 			if e != nil {
 				s.proxySourceFailure(in.ID, e)
 				return e

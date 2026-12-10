@@ -90,7 +90,7 @@ func TestProxyImportAPIReportsPartialSuccessAndProtectsRefresh(t *testing.T) {
 	fetchProxySource = func(context.Context, *http.Client, string) ([]byte, string, error) {
 		return []byte(response), "", nil
 	}
-	if job := mutate("refresh", proxyInput{ID: src.ID, HostDownload: true}); job.Error != "" {
+	if job := mutate("refresh", proxyInput{ID: src.ID, HostDownload: new(true)}); job.Error != "" {
 		t.Fatal(job.Error)
 	}
 	before, _ := managedproxy.Load(s.profile)
@@ -98,7 +98,7 @@ func TestProxyImportAPIReportsPartialSuccessAndProtectsRefresh(t *testing.T) {
 		t.Fatal("successful refresh retained stale skipped-node report")
 	}
 	response = strings.Replace(content, "mport: 35000-39000", "mport: invalid", 1) + " - {name: spare, type: http, server: example.com, port: 8080}\n"
-	if job := mutate("refresh", proxyInput{ID: src.ID, HostDownload: true}); !strings.Contains(job.Error, "hopping") || !strings.Contains(job.Error, "mport") || strings.Contains(job.Error, "private-") {
+	if job := mutate("refresh", proxyInput{ID: src.ID, HostDownload: new(true)}); !strings.Contains(job.Error, "hopping") || !strings.Contains(job.Error, "mport") || strings.Contains(job.Error, "private-") {
 		t.Fatal("refresh did not identify the skipped active exit safely", job.Error)
 	}
 	after, _ := managedproxy.Load(s.profile)
@@ -137,7 +137,7 @@ func TestProxyImportAndRefreshUseBundledCoreValidation(t *testing.T) {
 	fetchProxySource = func(context.Context, *http.Client, string) ([]byte, string, error) {
 		return []byte(strings.Replace(content, "xudp: true", "xudp: {invalid: private-value}", 1)), "", nil
 	}
-	err = s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: true}, nil)
+	err = s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: new(true)}, nil)
 	if err == nil || !strings.Contains(err.Error(), "Mihomo") || strings.Contains(err.Error(), "private-") {
 		t.Fatal("core did not safely reject the invalid refresh", err)
 	}
@@ -263,7 +263,7 @@ dns:
   proxy-server-nameserver: [https://resolver.example.test/dns-query/private-dns-token]
 `
 	fetchProxySource = func(context.Context, *http.Client, string) ([]byte, string, error) { return []byte(response), "", nil }
-	if err := s.changeProxy("import", proxyInput{Name: "dns", URL: "https://example.test/sub", HostDownload: true}, nil); err != nil {
+	if err := s.changeProxy("import", proxyInput{Name: "dns", URL: "https://example.test/sub", HostDownload: new(true)}, nil); err != nil {
 		t.Fatal(err)
 	}
 	saved, _ := managedproxy.Load(s.profile)
@@ -277,7 +277,7 @@ dns:
 	}
 	// An overlapping source must fail validation without modifying the saved set.
 	response = "proxies: [{name: collision, type: http, server: source-dns.example.test, port: 8081}]"
-	if err := s.changeProxy("import", proxyInput{Name: "conflict", URL: "https://example.test/other", HostDownload: true}, nil); err == nil {
+	if err := s.changeProxy("import", proxyInput{Name: "conflict", URL: "https://example.test/other", HostDownload: new(true)}, nil); err == nil {
 		t.Fatal("conflicting source DNS was accepted")
 	}
 	after, _ := managedproxy.Load(s.profile)
@@ -289,7 +289,7 @@ dns:
 dns:
   proxy-server-nameserver: [https://replacement.example.test/dns-query]
 `
-	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: true}, nil); err == nil {
+	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: new(true)}, nil); err == nil {
 		t.Fatal("wildcard source DNS refresh was accepted")
 	}
 	after, _ = managedproxy.Load(s.profile)
@@ -302,7 +302,7 @@ dns:
 dns:
   proxy-server-nameserver: ['https://resolver.example.test/dns-query#private-route', 'https://223.5.5.5/dns-query#skip-cert-verify=true']
 `
-	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: true}, nil); err != nil {
+	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: new(true)}, nil); err != nil {
 		t.Fatalf("fragmented Clash DoH blocked refresh: %v", err)
 	}
 	after, _ = managedproxy.Load(s.profile)
@@ -317,7 +317,7 @@ dns:
 dns:
   proxy-server-nameserver: [https://replacement.example.test:44443/dns-query]
 `
-	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: true}, nil); err != nil {
+	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: new(true)}, nil); err != nil {
 		t.Fatal(err)
 	}
 	after, _ = managedproxy.Load(s.profile)
@@ -325,7 +325,7 @@ dns:
 		t.Fatal("successful refresh retained stale source DNS")
 	}
 	response = strings.Split(response, "\ndns:")[0]
-	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: true}, nil); err != nil {
+	if err := s.changeProxy("refresh", proxyInput{ID: src.ID, HostDownload: new(true)}, nil); err != nil {
 		t.Fatal(err)
 	}
 	after, _ = managedproxy.Load(s.profile)
@@ -437,12 +437,33 @@ func TestProxyImportURLWithoutAppliedProxyAndBase64Subscription(t *testing.T) {
 	if job.Error == "" || strings.Contains(job.Error, "尚未选择代理节点") || !strings.Contains(job.Error, "host_download") {
 		t.Fatal("download without an applied proxy did not point to the host download", job.Error)
 	}
-	input.HostDownload = true
+	input.HostDownload = new(true)
 	if job = importJob(input); job.Error != "" {
 		t.Fatal(job.Error)
 	}
 	p, _ = managedproxy.Load(s.profile)
 	if len(p.Sources) != 2 || p.Sources[1].URL != input.URL || len(p.Sources[1].Nodes) != 4 {
 		t.Fatal("Base64 subscription was not imported from its url", len(p.Sources))
+	}
+	// The saved subscription must refresh before a Cage proxy has been applied.
+	src := &p.Sources[1]
+	src.Updated = time.Now().Add(-25 * time.Hour)
+	src.Attempted = src.Updated
+	if err := p.Save(s.profile); err != nil {
+		t.Fatal(err)
+	}
+	s.refreshProxySubscriptions()
+	if job := awaitJobIdle(t, &s.jobs); job.Error != "" {
+		t.Fatalf("scheduled refresh without a Cage proxy: %s", job.Error)
+	}
+	after, err := managedproxy.Load(s.profile)
+	if err != nil || !after.Sources[1].Updated.After(src.Updated) {
+		t.Fatal("scheduled refresh did not update the saved subscription", err)
+	}
+	if job := refreshProxyJob(t, s, proxyInput{ID: src.ID}); job.Error != "" {
+		t.Fatalf("manual refresh without a Cage proxy: %s", job.Error)
+	}
+	if job := refreshProxyJob(t, s, proxyInput{ID: src.ID, HostDownload: new(false)}); !strings.Contains(job.Error, "host_download") {
+		t.Fatalf("manual refresh explicitly using a Cage proxy: %s", job.Error)
 	}
 }
