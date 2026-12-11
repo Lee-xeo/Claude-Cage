@@ -634,9 +634,15 @@ func (s *Server) stopEnvironment() (returned error) {
 		}
 	}()
 	s.setMessage("正在停止 Cage 环境…")
-	if (explicitStop || s.jobs.snapshot().Kind == "storage") && cage.InstanceJobID(filepath.Join(s.profile, "state"), "base-building") != "" {
-		if err := s.runCage("stop", "--keep-proxy", "base-building"); err != nil {
+	if explicitStop || s.jobs.snapshot().Kind == "storage" {
+		stopBuild, err := s.baseBuildNeedsStop()
+		if err != nil {
 			return err
+		}
+		if stopBuild {
+			if err := s.runCage("stop", "--keep-proxy", baseBuildInstance); err != nil {
+				return err
+			}
 		}
 	}
 	if client, err := s.gateClient(); err == nil {
@@ -672,6 +678,46 @@ func (s *Server) stopEnvironment() (returned error) {
 		return err
 	}
 	return nil
+}
+
+// baseBuildInstance is the reserved Lima instance a first setup builds in.
+// Only the trusted path under this profile's state is read.
+const baseBuildInstance = vmname.Building
+
+// baseBuildNeedsStop decides whether an explicit stop or storage operation
+// must also stop the reserved base-building instance. A record owned by a
+// Workbench job is stopped as before. A setup started outside a Workbench job
+// records no job ID (#1702); its hostagent is stopped only when the record's
+// PID is still the recorded process. The PID itself is never signalled: the
+// named stop leaves the disk for a later setup to continue. Container
+// profiles keep the job-owned behavior only.
+func (s *Server) baseBuildNeedsStop() (bool, error) {
+	state := filepath.Join(s.profile, "state")
+	if containerenv.Configured(s.profile) {
+		return cage.InstanceJobID(state, baseBuildInstance) != "", nil
+	}
+	running, jobID, err := cage.InstanceOwnerRunning(state, baseBuildInstance)
+	if err != nil {
+		return false, fmt.Errorf("无法确认首次准备留下的基础环境构建实例是否仍在运行，未停止环境：%w", err)
+	}
+	return running || jobID != "", nil
+}
+
+// untrackedBaseBuild describes a verified running base-building hostagent no
+// Workbench job owns, such as one left by a setup that exited after boot.
+// Unknown or job-owned states report nothing.
+func untrackedBaseBuild(profile string) map[string]string {
+	if containerenv.Configured(profile) {
+		return nil
+	}
+	running, jobID, err := cage.InstanceOwnerRunning(filepath.Join(profile, "state"), baseBuildInstance)
+	if err != nil || !running || jobID != "" {
+		return nil
+	}
+	return map[string]string{
+		"instance": baseBuildInstance,
+		"message":  "首次准备实例仍在后台运行，未由工作台作业追踪。可停止环境并保留磁盘，或继续准备。",
+	}
 }
 
 // proxyDNSOutdated reports whether the core was configured with other DNS
