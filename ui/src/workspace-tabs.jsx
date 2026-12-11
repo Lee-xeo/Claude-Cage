@@ -424,6 +424,9 @@ export function WorkspaceTabs({
                 {tab.claudeLabel && <small className="claude-tab-profile">{tab.claudeLabel}</small>}
                 {saved[tab.id]?.pinned && <Pin size={11} className="tab-pin" />}
                 {tab.sessionPaused && <small className="session-paused-label">{tr("已暂停")}</small>}
+                {!horizontal && !vertical && tab.kind === "terminal" && !tab.historySession && (tab.closed
+                  ? <small className="terminal-state-label">{tr("已结束")}</small>
+                  : tab.host_input && <small className="terminal-state-label">{tr("本机控制")}</small>)}
                 {!tab.sessionPaused && !horizontal && !vertical && (opening || tab.sessionActive && !runningElsewhere) &&
                   <LoaderCircle size={13} className="spin session-activity" role="img" aria-label={opening ? tr("正在打开会话") : tr("会话正在运行")} />}
               </button>
