@@ -118,6 +118,39 @@ class TerminalJobShutdownTest(unittest.TestCase):
         self.assertEqual(self.job.child, 123)
 
 
+class WorktreeShellTest(unittest.TestCase):
+    def test_shell_after_worktree_launch_never_uses_the_base_tree(self):
+        module = runpy.run_path(str(SOURCE / "terminal_job.py"))
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            project = home / "project"
+            tree = project / ".claude/worktrees/feature-a"
+            (tree / "src").mkdir(parents=True)
+            root = home / "channels"
+            (root / "connection").mkdir(parents=True)
+            read_json = lambda path, default: json.loads(path.read_text()) if path.is_file() else default
+            channel = {"ROOT": root, "identifier": str, "read_json": read_json}
+            request = {"id": "connection", "worktree": "feature-a"}
+            def reported(workspace):
+                (root / "connection/state.json").write_text(json.dumps({"workspace": str(workspace)}))
+                with mock.patch.object(Path, "cwd", return_value=project):
+                    return module["worktree_shell_directory"](channel, request)
+            self.assertEqual(reported(tree), str(tree))
+            self.assertEqual(reported(tree / "src"), str(tree / "src"))
+            # Never entered, another worktree, or removed by the official CLI on exit.
+            self.assertIsNone(reported(project))
+            self.assertIsNone(reported(project / ".claude/worktrees/feature-ab"))
+            self.assertIsNone(reported(project / ".claude/worktrees/other"))
+            elsewhere = home / "other-project/.claude/worktrees/feature-a"
+            elsewhere.mkdir(parents=True)
+            self.assertIsNone(reported(elsewhere))
+            (tree / "src").rmdir()
+            tree.rmdir()
+            self.assertIsNone(reported(tree))
+            (root / "connection/state.json").unlink()
+            self.assertIsNone(module["worktree_shell_directory"](channel, request))
+
+
 class TerminalJobTest(unittest.TestCase):
     def start_job(self, *, block_hangup=False):
         self.temp = tempfile.TemporaryDirectory()
