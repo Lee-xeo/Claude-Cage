@@ -8,9 +8,16 @@ keywords: Agent CLI JSON 自动化 配置 接口 安装 诊断 修复 capabiliti
 
 你可以把下面这段话交给自己的 Agent，让它根据你的目标准备 Cage。你只需提供自己的代理来源、选择工作环境，并在操作系统要求时完成授权。Cage 账户密码、Claude 登录、许可证确认和项目共享范围由你决定。
 
-> 请阅读 https://claude-cage.com/agent.md ，协助我安装、配置并验证 Cage。先检查本机安装和接口能力，再按实际状态操作；完成后告诉我环境是否就绪、网络是否通过检查，以及还需要我完成什么。保留所有现有账户、项目和虚拟机数据。
+> 请阅读 https://claude-cage.com/agent.md ，协助我安装、配置并验证 Cage。先在本平台默认位置查找已安装的 Cage CLI 并运行 `agent capabilities`；没有可用 CLI 时，再使用官方 Release 安装包，安装后重新探测。从源码构建前先征得我的同意。完成后告诉我环境是否就绪、网络是否通过检查，以及还需要我完成什么。保留所有现有账户、项目和虚拟机数据。
 
-本页是当前源码与开发构建的接口说明。公开 Release 可能尚未包含 `cage agent`。安装后必须先运行能力探测；遇到未知命令时，使用该版本的界面和发行说明，或安装用户授权的较新构建。不要仅凭版本字符串推断接口已存在。
+`cage agent` 在 v0.1.7 系列（自 v0.1.7-rc.1 起）引入；其中 Windows 官方安装包 0.2.5 已单独验证过，`cage agent capabilities` 会返回 `protocol: 1` 和 `status: completed`。本页按当前源码编写，所以较早的构建可能缺少后文提到的操作或字段。所装 CLI 的 `agent capabilities` 返回的 `protocol` 和 `data.operations` 在各平台和各版本上都是判断依据，不要只看版本字符串就推断某项接口存在或不存在。
+
+## 启动顺序
+
+1. **探测已有安装。** 按下表找到本平台的默认 CLI，Windows 以注册表记录的安装目录为准，然后运行 `agent capabilities`。满足以下条件时直接使用这个安装，不用重新下载或构建：stdout 是单个 JSON 对象，`status` 为 `completed`，`protocol` 是本页描述的版本（当前为 `1`），并且 `data.operations` 包含后续要用的操作。
+2. **必要时安装官方版本。** 找不到 CLI、命令未知、协议不符或缺少所需操作时，按[下载、校验与安装](#下载校验与安装)用下载助手获取官方 Release 安装包，核对 `SHA256SUMS` 和签名状态后，在用户授权的上下文中安装或升级。升级前先保存并停止任务，保留所有数据。
+3. **重新探测。** 安装后对实际安装路径再运行一次 `agent capabilities`。仍不满足时，向用户报告版本、路径和错误摘要，由用户决定下一步。
+4. **按需从源码构建。** 当用户要求从源码构建，或所需功能还没进入已发布版本且用户同意时，按[构建说明](https://github.com/Lee-xeo/Claude-Cage/blob/main/.github/CONTRIBUTING.md#工作台构建)操作。构建完成后同样先运行 `agent capabilities`。
 
 ## Agent 从哪里开始
 
