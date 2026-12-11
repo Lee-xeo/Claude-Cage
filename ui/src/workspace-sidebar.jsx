@@ -31,7 +31,8 @@ import claudeLogo from "./claude-logo.svg";
 import { dropAfter, isClientProjectPath, moveItem, orderedProjects as sortProjects, projectAppearance, projectName } from "./workspace-state.mjs";
 import { ProjectAppearanceDialog, ProjectIcon } from "./project-appearance";
 import { WorkspaceTabs } from "./workspace-tabs";
-import { SESSION_PREVIEW_LIMIT, previewSessionRows, projectSessionRows, sessionKey, unassignedTerminalTabs } from "./session-order.mjs";
+import { SESSION_PREVIEW_LIMIT, endedTerminalTargets, previewSessionRows, projectSessionRows, runningTerminalTargets, sessionKey, terminalCounts, unassignedTerminalTabs } from "./session-order.mjs";
+import "./terminal-overview.css";
 import { AccountMenu } from "./account";
 import { useSSHNavigation } from "./remote-hosts";
 import { useTranslation } from "./interface-language.mjs";
@@ -255,6 +256,8 @@ export function WorkspaceSidebar({
   onClose,
   onRename,
   onPin,
+  onDismissEndedTerminals,
+  onStopRunningTerminals,
   onSessionReorder,
   splitDrag,
   onNewTerminal,
@@ -349,6 +352,9 @@ export function WorkspaceSidebar({
   const healthy = ready && network.mode === "open";
   // Terminals whose project was removed still count toward the host limit and must stay closable.
   const otherTerminals = projectSessionRows(unassignedTerminalTabs(tabs, projects, projectGroups), [], saved, undefined, sessionBaseline.current);
+  const terminalSummary = terminalCounts(tabs);
+  const dismissableTerminals = endedTerminalTargets(tabs).length;
+  const stoppableTerminals = runningTerminalTargets(tabs).length;
   const mainSidebar = (
     <aside className="workspace-sidebar" aria-label={tr("项目与终端")} inert={plugins?.open}>
       <div className="sidebar-top">
@@ -481,6 +487,28 @@ export function WorkspaceSidebar({
             </button>
           </span>
         </div>
+        {terminalSummary.running + terminalSummary.ended > 0 && (
+          <div className="terminal-overview">
+            <p role="status">
+              {tr("运行中 {0} · Claude {1} · 本机控制 {2} · 已结束 {3}", terminalSummary.running,
+                terminalSummary.claude, terminalSummary.hostControlled, terminalSummary.ended)}
+            </p>
+            <div className="terminal-overview-actions">
+              {onDismissEndedTerminals && (
+                <button type="button" disabled={busy || !dismissableTerminals} onClick={() => onDismissEndedTerminals()}>
+                  {tr("清除已结束的终端")}
+                </button>
+              )}
+              {onStopRunningTerminals && (
+                <button type="button" disabled={busy || !stoppableTerminals}
+                  onClick={(event) => onStopRunningTerminals(event.currentTarget)}>
+                  <Power size={13} aria-hidden="true" />
+                  {tr("停止全部运行中的终端")}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         {sessionError && (
           <div className="sidebar-session-error">
             <div role="alert">

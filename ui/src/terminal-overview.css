@@ -1,0 +1,6 @@
+.terminal-overview { display: grid; gap: 6px; margin: 0 2px 8px; padding: 0 8px; font-size: .8571rem; color: var(--muted); }
+.terminal-overview > p { margin: 0; overflow-wrap: anywhere; }
+.terminal-overview-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.terminal-overview-actions > button { display: inline-flex; align-items: center; gap: 4px; font: inherit; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; background: var(--paper); padding: 3px 8px; cursor: pointer; }
+.terminal-overview-actions > button:disabled { opacity: .55; cursor: default; }
+.terminal-state-label { flex: none; font-size: .8em; color: var(--muted); }

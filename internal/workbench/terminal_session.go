@@ -20,6 +20,10 @@ type terminalPTY interface {
 	Kill() error
 }
 
+// normalExit is set only when the process ended by itself with status 0; a
+// stop, host disconnect, lock or input failure closes the PTY first.
+// hostStarted records launch provenance. hostInput is cleared when the host
+// terminal detaches, so it cannot identify the launcher afterwards.
 type terminalSession struct {
 	programStatus         terminalProgramStatus
 	backgroundLogin       bool
@@ -48,10 +52,13 @@ type terminalSession struct {
 	viewStream            uint64
 	replay                *terminalReplay
 	loginNotice           string
+	loginStopped          bool
 	dismissed             bool
 	exitOK                bool
 	exitCode              int
+	normalExit            bool
 	hostInput             bool
+	hostStarted           bool
 	closed                bool
 	clients               map[chan []byte]bool
 	done                  chan struct{}
@@ -86,7 +93,7 @@ func (t *terminalSession) ended() bool {
 func (t *terminalSession) replaceable() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.closed && !t.dismissed && t.kind == "claude-login"
+	return t.closed && !t.dismissed && !t.loginStopped && t.kind == "claude-login"
 }
 
 func (t *terminalSession) ownsConversation() bool {
@@ -113,7 +120,10 @@ func (t *terminalSession) summary() map[string]any {
 	}
 	return map[string]any{"id": t.id, "title": t.title, "closed": closed, "workspace": t.workspace, "kind": t.kind,
 		"claude_account_id": t.claudeAccountID, "claude_account_source": t.claudeAccountSource, "cli_session_id": t.sharedID, "paused": t.paused,
-		"background_login": t.backgroundLogin, "login_notice": t.loginNotice, "cli_starting": t.cliStartupPendingLocked(), "host_input": t.hostInput}
+		"background_login": t.backgroundLogin, "login_notice": t.loginNotice, "cli_starting": t.cliStartupPendingLocked(), "host_input": t.hostInput,
+		// generation distinguishes a login tab from the terminal that later
+		// replaces it under the same ID; bulk actions name both values.
+		"host_started": t.hostStarted, "generation": t.creationOrder}
 }
 
 func (t *terminalSession) cliStartupPendingLocked() bool {
@@ -307,6 +317,11 @@ func (t *terminalSession) run() {
 	writerDone := make(chan struct{})
 	go func() { defer close(writerDone); t.writeInput() }()
 	t.read()
+	// Any stopPTY before the output ended came from outside the process: a
+	// user stop, a host disconnect, shutdown or an input failure.
+	t.mu.Lock()
+	stopped := t.closed
+	t.mu.Unlock()
 	// An SSH process can remain alive after its output side closes. Once no
 	// output can be read, terminate and reap it before completing the session.
 	t.stopPTY()
@@ -319,6 +334,7 @@ func (t *terminalSession) run() {
 	}
 	t.mu.Lock()
 	t.exitOK = waitErr == nil
+	t.normalExit = t.exitOK && !stopped
 	t.exitCode = hostCLIExitCode(waitErr)
 	for channel := range t.clients {
 		close(channel)
