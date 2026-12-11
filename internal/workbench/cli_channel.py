@@ -1143,8 +1143,47 @@ def continue_terminal(request):
         return {"error": "terminal_unavailable"}
 
 
+WORKTREE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def worktree_arguments(request):
+    # The host sends a worktree only for a fresh official Claude launch. The
+    # name is one literal argv element; nothing here reaches a shell.
+    name = request.get("worktree")
+    if name is None:
+        return []
+    if not isinstance(name, str) or not WORKTREE_NAME.fullmatch(name) or name.isdigit():
+        raise ValueError("独立工作树名称无效，未启动 Claude Code")
+    if request.get("resume") or request.get("resume_transcript") or request.get("ccs_profile") or request["prefix"][0] == "ccs":
+        raise ValueError("恢复会话或 CCS 启动不能新建独立工作树，未启动 Claude Code")
+    root = Path.cwd().resolve()
+    git_directory = root / ".git"
+    if not git_directory.is_dir() or git_directory.is_symlink():
+        raise ValueError("独立工作树需要在 Git 仓库根目录打开的项目中使用；当前项目不是 Git 仓库根目录，未启动 Claude Code")
+    parent = root / ".claude" / "worktrees"
+    if parent.resolve() != parent:
+        raise ValueError("独立工作树目录通过链接指向其他位置，未启动 Claude Code")
+    if os.path.lexists(parent / name):
+        raise ValueError("同名独立工作树已存在，未启动 Claude Code。请使用其他名称新建终端")
+    # Claude Code can repoint a prior worktree branch even after its directory
+    # has been removed. Keep that branch and ask for a different name.
+    branch = "refs/heads/worktree-" + name
+    try:
+        result = subprocess.run(["git", "--git-dir", str(git_directory), "show-ref", "--verify", "--quiet", branch], cwd=root,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError("无法检查现有工作树分支，未启动 Claude Code") from error
+    if result.returncode == 0:
+        raise ValueError("同名独立工作树分支已存在，未启动 Claude Code。请使用其他名称新建终端")
+    if result.returncode != 1:
+        raise ValueError("无法检查现有工作树分支，未启动 Claude Code")
+    return ["--worktree", name]
+
+
 def launch(request):
     _runtime = client_runtime()
+    worktree = worktree_arguments(request)
     if os.name == "nt" and request.get("ccs_profile"):
         return _platform["launch_ccs_parent"](request, globals())
     policy_available = migrate_cage_policy()
@@ -1238,6 +1277,7 @@ def launch(request):
         args += ["--resume", _runtime["path"](expected), "--fork-session", "--session-id", session_id]
     else:
         args += ["--resume", session_id] if request.get("resume") else ["--session-id", session_id]
+    args += worktree
     if state.get("handoff_permission_mode") == "manual":
         args += ["--permission-mode", "manual"]
     if os.name == "nt":

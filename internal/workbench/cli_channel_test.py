@@ -303,6 +303,97 @@ class ChannelTests(unittest.TestCase):
                 channel.launch({"id": str(uuid.uuid4()), "prefix": ["claude"], "additional_directories": [str(directory / "missing")]})
             execute.assert_not_called()
 
+    def enter_repository(self, git=True):
+        repository = Path(self.project)
+        repository.mkdir(exist_ok=True)
+        if git:
+            subprocess.run(["git", "init", "--quiet", str(repository)], check=True)
+        previous = os.getcwd()
+        os.chdir(repository)
+        self.addCleanup(os.chdir, previous)
+        return repository
+
+    def test_launch_adds_worktree_pair_only_for_a_fresh_git_root_launch(self):
+        repository = self.enter_repository()
+        connection = str(uuid.uuid4())
+        with patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute:
+            channel.launch({"id": connection, "session_id": self.session, "prefix": ["claude"], "worktree": "feature-a"})
+        args = execute.call_args.args[1]
+        self.assertEqual(args.count("--worktree"), 1)
+        self.assertEqual(args[args.index("--worktree") + 1], "feature-a")
+        self.assertEqual(args[args.index("--session-id") + 1], self.session)
+        self.assertNotIn("--resume", args)
+        # The CLI starts from the base tree; its SessionStart hook moves the record.
+        self.assertEqual(channel.read_json(self.root / connection / "state.json")["workspace"], str(repository))
+        # Ordinary and resumed launches are unchanged.
+        with patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute:
+            channel.launch({"id": str(uuid.uuid4()), "prefix": ["claude"]})
+        self.assertNotIn("--worktree", execute.call_args.args[1])
+        with patch.object(channel, "migrate_cage_policy"), patch.object(channel, "active_session", return_value=False), \
+                patch.object(channel.os, "execvpe") as execute:
+            channel.launch({"id": str(uuid.uuid4()), "resume": self.session, "prefix": ["claude"]})
+        self.assertNotIn("--worktree", execute.call_args.args[1])
+        self.assertEqual(execute.call_args.args[1][execute.call_args.args[1].index("--resume") + 1], self.session)
+
+    def test_launch_refuses_unsafe_worktree_requests_without_starting(self):
+        repository = self.enter_repository()
+        (repository / ".claude/worktrees/taken").mkdir(parents=True)
+        requests = [{"worktree": name} for name in (
+            "", "-x", "--help", "#12", "12", "https://github.com/o/r/pull/1", "a/b", "../x", "..", "a.b",
+            "a b", "a;b", "$(id)", "`id`", "x" * 65, 7, ["feature"])]
+        requests += [
+            {"worktree": "feature-a", "resume": self.session},
+            {"worktree": "feature-a", "resume_transcript": "/tmp/history.jsonl", "switch_id": str(uuid.uuid4())},
+            {"worktree": "feature-a", "prefix": ["ccs", "work"]},
+            {"worktree": "taken"},
+        ]
+        for extra in requests:
+            connection = str(uuid.uuid4())
+            request = {"id": connection, "prefix": ["claude"], **extra}
+            with self.subTest(extra=extra), patch.object(channel, "migrate_cage_policy"), \
+                    patch.object(channel, "active_session", return_value=False), patch.object(channel.os, "execvpe") as execute:
+                with self.assertRaises(ValueError):
+                    channel.launch(request)
+                execute.assert_not_called()
+                self.assertFalse((self.root / connection).exists())
+
+    def test_launch_refuses_worktree_outside_a_main_git_root(self):
+        repository = self.enter_repository(git=False)
+        for marker in (None, "file"):
+            if marker == "file":
+                (repository / ".git").write_text("gitdir: /elsewhere\n")
+            with patch.object(channel, "migrate_cage_policy"), patch.object(channel.os, "execvpe") as execute:
+                with self.assertRaisesRegex(ValueError, "Git 仓库根目录"):
+                    channel.launch({"id": str(uuid.uuid4()), "prefix": ["claude"], "worktree": "feature-a"})
+                execute.assert_not_called()
+
+    def test_worktree_preserves_branch_when_previous_directory_is_gone(self):
+        repository = self.enter_repository()
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--quiet", "--allow-empty", "-m", "Original work"], cwd=repository, check=True)
+        subprocess.run(["git", "branch", "worktree-archived"], cwd=repository, check=True)
+        with self.assertRaisesRegex(ValueError, "同名独立工作树分支已存在"):
+            channel.worktree_arguments({"prefix": ["claude"], "worktree": "archived"})
+        self.assertEqual(channel.worktree_arguments({"prefix": ["claude"], "worktree": "fresh"}), ["--worktree", "fresh"])
+
+    @unittest.skipIf(os.name == "nt", "fixture uses POSIX symbolic links")
+    def test_worktree_requires_parent_inside_the_project_without_redirect(self):
+        repository = self.enter_repository()
+        elsewhere = self.home / "different"
+        elsewhere.mkdir()
+        (repository / ".claude").symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "通过链接指向其他位置"):
+            channel.worktree_arguments({"prefix": ["claude"], "worktree": "feature-a"})
+
+    def test_session_start_records_the_worktree_directory(self):
+        connection = str(uuid.uuid4())
+        tree = self.project + "/.claude/worktrees/feature-a"
+        channel.save(self.root / connection / "state.json", {"cli_id": self.session, "workspace": self.project})
+        payload = {"hook_event_name": "SessionStart", "session_id": self.session, "cwd": tree}
+        with patch.object(channel.sys, "stdin", io.StringIO(json.dumps(payload))):
+            channel.hook(connection)
+        self.assertEqual(channel.read_json(self.root / connection / "state.json")["workspace"], tree)
+
     @unittest.skipIf(os.name == "nt", "POSIX executable fixture")
     def test_bound_directory_reaches_isolated_child_and_host_write(self):
         default = Path(self.project)
