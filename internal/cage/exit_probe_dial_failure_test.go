@@ -58,7 +58,40 @@ func dialFailureRecord(stage, cause, hop string) string {
 	if hop != "" {
 		record += " hop=" + hop
 	}
+	if stage == managedproxy.DialStageResolve {
+		record += " server=domain"
+	}
 	return record
+}
+
+func TestTargetDNSDoesNotOutvoteHandshakeTimeout(t *testing.T) {
+	store := useDiagnosticStore(t)
+	stream := managedproxy.CoreLogStream(store, t.TempDir(), "warn")
+	const dial = "[TCP] dial CAGE (match InUser/cage) 127.0.0.1:5000 --> site.example:443 error: "
+	for _, reason := range []string{
+		"dns resolve failed: context deadline exceeded",
+		"context deadline exceeded",
+		"dns resolve failed: context deadline exceeded",
+	} {
+		if _, err := stream.Write([]byte(dial + reason + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Older cores could have left a marker without any node-domain evidence.
+	if err := store.Record("warn", "proxy", "cage-dial-failure=resolve/unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	failure, onlyTimeouts := coreDialFailure(time.Now().Add(-time.Minute))
+	if failure == nil || !onlyTimeouts || failure.Stage != managedproxy.DialStageHandshake || failure.Cause != "timeout" {
+		t.Fatalf("expected only a handshake timeout, got %+v, timeouts=%v", failure, onlyTimeouts)
+	}
+	err := dialFailureError(failure, nil, "", onlyTimeouts)
+	if usererror.Code(err) != "node.handshake.timeout" || !ExitProbeTransient(err) || !strings.Contains(err.Error(), "UDP") {
+		t.Fatalf("unexpected diagnosis or retry policy: %v", err)
+	}
 }
 
 func TestExitProbeReportsCoreRealityAuthFailure(t *testing.T) {
