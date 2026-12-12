@@ -265,15 +265,6 @@ func TestDesktopServicesAPTWaitsForLockAndReports(t *testing.T) {
 	if strings.Contains(guestServices, "apt-get install") {
 		t.Fatal("desktop services call apt-get without the bounded lock wait")
 	}
-	start := strings.Index(guestTools, "cage_apt_get() {")
-	if start < 0 {
-		t.Fatal("cage_apt_get missing")
-	}
-	end := strings.Index(guestTools[start:], "\n}\n")
-	if end < 0 {
-		t.Fatal("cage_apt_get missing")
-	}
-	function := guestTools[start : start+end+3]
 	for _, tc := range []struct {
 		name, want string
 		fail       bool
@@ -285,7 +276,7 @@ func TestDesktopServicesAPTWaitsForLockAndReports(t *testing.T) {
 			dir := t.TempDir()
 			os.WriteFile(filepath.Join(dir, "sudo"), []byte("#!/bin/sh\nexec \"$@\"\n"), 0755)
 			os.WriteFile(filepath.Join(dir, "apt-get"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$FIXTURE/args\"\n[ \"$FAIL\" != 1 ] || { echo 'E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (apt-get)' >&2; exit 100; }\n"), 0755)
-			cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+function+"cage_apt_get install -y xdg-utils\necho continued")
+			cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+APTFunctions+"cage_apt_get install -y xdg-utils\necho continued")
 			fail := "0"
 			if tc.fail {
 				fail = "1"
@@ -303,10 +294,67 @@ func TestDesktopServicesAPTWaitsForLockAndReports(t *testing.T) {
 	}
 }
 
+func TestGuestAPTListsLockSharesDeadlineWithInstall(t *testing.T) {
+	skipGuestScriptOnWindows(t)
+	for _, tc := range []struct {
+		mode, calls string
+		ok          bool
+	}{
+		{"released", "2\n1\n1\n", true},
+		{"held", "2\n1\n0\n", false},
+		{"denied", "2\n", false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir := t.TempDir()
+			// Use a deterministic clock, without sleeping or invoking real sudo.
+			cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+APTFunctions+`
+unset SECONDS
+SECONDS=0
+cage_apt_lock_wait=2
+sleep() { SECONDS=$((SECONDS + $1)); }
+sudo() {
+  for arg in "$@"; do
+    case "$arg" in
+      DPkg::Lock::Timeout=*) printf '%s\n' "${arg#*=}" >> "$FIXTURE/calls";;
+      install) return 0;;
+    esac
+  done
+  if [[ $MODE == released && $SECONDS -ge 1 ]]; then return 0; fi
+  if [[ $MODE == denied ]]; then
+    echo 'E: Could not open lock file /var/lib/apt/lists/lock - open (13: Permission denied)' >&2
+  else
+    echo 'E: Could not get lock /var/lib/apt/lists/lock. It is held by process 812 (apt-get)' >&2
+  fi
+  echo 'E: Unable to lock directory /var/lib/apt/lists/' >&2
+  return 100
+}
+cage_apt_get update
+cage_apt_get install -y xdg-utils
+`)
+			cmd.Env = append(os.Environ(), "FIXTURE="+dir, "MODE="+tc.mode)
+			out, err := cmd.CombinedOutput()
+			calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+			if (err == nil) != tc.ok || string(calls) != tc.calls {
+				t.Fatalf("deadlines %q, err %v: %s", calls, err, out)
+			}
+			if strings.Contains(string(out), "APT_FAILED exit=100 command=apt-get update") == tc.ok {
+				t.Fatalf("unexpected failure evidence: %s", out)
+			}
+		})
+	}
+}
+
 func TestGuestInstallEntrypointsCheckAPTFirst(t *testing.T) {
 	for name, script := range map[string]string{"lima": DebianPrepareScript, "services": GuestSetup, "start": DefaultConfig().StartScript(), "tools": ToolsUpdateScript()} {
 		gate := strings.Index(script, "CAGE_APT_BOOTSTRAP")
-		install := strings.Index(script, "apt-get install")
+		install := strings.Index(script, "cage_apt_get install")
+		if name != "lima" {
+			helper := strings.Index(script, "cage_apt_get() {")
+			refresh := strings.Index(script, "cage_apt_get update")
+			if helper < 0 || refresh < helper || install < helper || strings.Count(script, "cage_apt_get() {") != 1 {
+				t.Fatalf("%s must load the APT helper once before the first refresh and installation", name)
+			}
+		}
 		if gate < 0 || (install >= 0 && gate > install) {
 			t.Fatalf("%s installs before APT check", name)
 		}

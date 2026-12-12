@@ -149,11 +149,53 @@ printf '%s\\n' "$@"
             with self.subTest(observations=observations), patch.dict(os.environ, self.env), patch.object(helper, "identity", side_effect=observations):
                 self.assertFalse(helper.recover_login("claude", target, SECOND, self.subject)["logged_in"])
                 self.assertFalse(destination.exists())
-        destination.write_bytes(b"concurrent original login")
-        with patch.dict(os.environ, self.env), patch.object(helper, "identity", side_effect=[{"logged_in": False}, reading]):
+
+        # The original login finishes while the duplicate is being verified.
+        observations = iter([{"logged_in": False}])
+
+        def concurrent_login(*args, **kwargs):
+            first = next(observations, None)
+            if first is not None:
+                return first
+            destination.write_bytes(b"concurrent original login")
+            return reading
+
+        with patch.dict(os.environ, self.env), patch.object(helper, "identity", side_effect=concurrent_login):
             with self.assertRaises(FileExistsError):
                 helper.recover_login("claude", target, SECOND, self.subject)
         self.assertEqual(destination.read_bytes(), b"concurrent original login")
+
+    def test_duplicate_login_replaces_credentials_the_cli_reported_signed_out(self):
+        # #1475: an expired .credentials.json left in the account blocked every re-authorization.
+        target, source, credential, reading = self.recovery_profiles()
+        destination = target / "config/.credentials.json"
+        destination.write_bytes(b"expired credentials")
+        destination.chmod(0o600)
+        with patch.dict(os.environ, self.env), patch.object(helper, "identity", side_effect=[{"logged_in": False}, reading, reading]):
+            self.assertEqual(helper.recover_login("claude", target, SECOND, self.subject), reading)
+        self.assertEqual(destination.read_bytes(), credential.read_bytes())
+        self.assertEqual(destination.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in destination.parent.iterdir()], [".credentials.json"])
+
+    def test_duplicate_login_keeps_a_login_that_replaced_the_expired_credentials(self):
+        target, source, credential, reading = self.recovery_profiles()
+        destination = target / "config/.credentials.json"
+        destination.write_bytes(b"expired credentials")
+
+        observations = iter([{"logged_in": False}])
+
+        def concurrent_login(*args, **kwargs):
+            first = next(observations, None)
+            if first is not None:
+                return first
+            destination.write_bytes(b"concurrent original login")
+            return reading
+
+        with patch.dict(os.environ, self.env), patch.object(helper, "identity", side_effect=concurrent_login):
+            with self.assertRaises(FileExistsError):
+                helper.recover_login("claude", target, SECOND, self.subject)
+        self.assertEqual(destination.read_bytes(), b"concurrent original login")
+        self.assertEqual([p.name for p in destination.parent.iterdir()], [".credentials.json"])
 
     def test_duplicate_login_recovery_preserves_credentials_on_failed_verification(self):
         target, source, credential, reading = self.recovery_profiles()
@@ -537,6 +579,39 @@ printf '%s\\n' "$@"
         result = subprocess.run(runtime["command"](probe), env=runtime["environment"](self.env),
                                 text=True, capture_output=True, check=True)
         self.assertEqual(json.loads(result.stdout), {"flags": [], "subject": self.subject})
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("unshare"), "noexec mounts need a Linux mount namespace")
+    def test_browser_launcher_runs_when_tmp_is_mounted_noexec(self):
+        # Container engines mount /tmp noexec; the login BROWSER launcher must
+        # still run there or the authorization page never opens (#1652).
+        tmp = self.scratch / "tmp"
+        tmp.mkdir()
+        probe = self.scratch / "probe.py"
+        probe.write_text(
+            "import os, runpy, subprocess, sys\n"
+            "runtime = runpy.run_path(sys.argv[1], init_globals={'_controller_context': {}})\n"
+            "launcher = runtime['launcher']('/bin/true', executable=True)\n"
+            "print(subprocess.run([launcher]).returncode, launcher.startswith(sys.argv[2]))\n")
+        script = 'mount -t tmpfs -o noexec tmpfs "$1" && exec "$2" -I "$3" "$4" "$1"'
+        env = {**self.env, "HOME": str(self.home), "TMPDIR": str(tmp)}
+        if subprocess.run(["unshare", "-rm", "sh", "-c", 'mount -t tmpfs -o noexec tmpfs "$1"', "sh", str(tmp)],
+                          capture_output=True).returncode != 0:
+            self.skipTest("unprivileged mount namespaces are unavailable")
+        result = subprocess.run(["unshare", "-rm", "sh", "-c", script, "sh", str(tmp), sys.executable, str(probe),
+                                 str(source.with_name("client_runtime.py"))], env=env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ["0", "False"])
+
+    def test_unrunnable_browser_launcher_reports_the_cause(self):
+        runtime = runpy.run_path(source.with_name("client_runtime.py"), init_globals={"_controller_context": self.env})
+        with patch.object(os, "access", return_value=False):
+            with self.assertRaises(runtime["LauncherNotExecutable"]):
+                runtime["launcher"]("/bin/true", executable=True)
+        with patch.object(helper, "main", side_effect=helper._runtime["LauncherNotExecutable"]()):
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(helper.entrypoint(["login", FIRST]), 1)
+        self.assertIn("noexec", output.getvalue())
 
     def test_installed_account_symlink_finds_its_versioned_runtime(self):
         installed = self.home / "version"

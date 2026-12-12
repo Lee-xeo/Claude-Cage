@@ -12,13 +12,13 @@ keywords: Clash Mihomo YAML VLESS REALITY ML-KEM SOCKS5 SSH 私钥 住宅 IP DNS
 
 ## 从本机代理软件导入
 
-首次安装的代理页，以及本机“设置 → 网络与代理”，会自动查找当前用户配置目录里的 Clash Verge Rev、Clash Neo、Clash Party（原 Mihomo Party）、Clash Nyanpasu、Clash Verge、Clash/ClashX、Mihomo、FlClash、SS/SSR 配置，Windows 上的 Clash Mi（`%APPDATA%\clashmi\clashmi`），以及 macOS 上的 ClashX Meta（`~/.config/clash.meta`）与 Surge 配置。找到后会显示软件名称、配置名称和可导入节点数。点击“导入此配置”，再在下方选出口、点击“应用代理”。无需启动原软件，也无需填写它的本地端口。
+首次安装的代理页，以及本机“设置 → 网络与代理”，会自动查找当前用户配置目录里的 Clash Verge Rev、Clash Neo、Clash Party（原 Mihomo Party）、Clash Nyanpasu、Clash Verge、Clash/ClashX、Mihomo、FlClash、SS/SSR 配置，Windows 上的 Clash Mi（`%APPDATA%\clashmi\clashmi`），以及 macOS 上的 ClashX Meta（`~/.config/clash.meta`）、飞鸟加速（`~/Library/Application Support/com.fnjs.clash/clash/config.yaml`）与 Surge 配置。找到后会显示软件名称、配置名称和可导入节点数。点击“导入此配置”，再在下方选出口、点击“应用代理”。无需启动原软件，也无需填写它的本地端口。
 
 Clash/ClashX 的自动查找只覆盖传统配置目录（`~/.config/clash`）。macOS 上从 App Store 安装的 Clash（应用标识 `com.hako.network`，在访达中同样显示为 Clash）不在查找范围内：请在它的“配置库”中打开要使用的配置，用“导出…”保存为 YAML，再在 Cage 中通过“添加来源 → 节点配置”选择这个文件。若导出的文件只引用远程 provider、不含具体节点，请改用包含节点的配置，例如服务商提供的订阅。导出方法见 [Clash Mac 使用指南](https://clash.md/zh/guide/macos#%E7%AE%A1%E7%90%86-profile)。
 
 Cage 会复制节点及认证参数，由内置核心独立连接；原软件的配置、分组、分流规则、系统代理和监听端口保持原样。Clash Verge 的订阅记录如果带有 HTTPS 链接，也会保留，可在 Cage 的“订阅”页手动更新；导入本身读取本地副本，不下载订阅。当前生效配置会包含已缓存的 provider 节点；未缓存或不兼容的节点会提示，Cage 不执行原软件的配置脚本。Clash Neo 的 `nexo` 和 Clash Verge Ninja 的 `ninja` 是这些客户端专用核心的私有协议，随附的标准 Mihomo 核心无法解析，这类节点会在预览和导入结果中列为跳过并说明原因；请向服务商获取同一出口的标准 Mihomo 兼容节点后再导入。
 
-Surge 配置读取 `[Proxy]` 和 `[Proxy Group]` 中的节点，跟随同目录下的本地 `#!include`，`underlying-proxy` 会转成代理链。VLESS（含 REALITY 与 `flow`）会转换为对应节点。远程 `#!include` 不会下载，相关节点需在 Surge 中导出完整配置后再导入；WireGuard、Snell v4 及以上、使用钥匙串私钥的 SSH、非 Shadowsocks 的 ShadowTLS、`encryption` 不是 `none` 的 VLESS，以及链到多成员分组的节点，会在预览中列为未导入。
+Surge 配置读取 `[Proxy]` 和 `[Proxy Group]` 中的节点，跟随同目录下的本地 `#!include`，`underlying-proxy` 会转成代理链。VLESS（含 REALITY 与 `flow`）会转换为对应节点。远程 `#!include` 不会下载，相关节点需在 Surge 中导出完整配置后再导入；WireGuard、Snell v4 及以上、使用钥匙串私钥的 SSH、非 Shadowsocks 的 ShadowTLS、`encryption` 不是 `none` 的 VLESS，以及链到多成员分组的节点，会在预览中列为未导入。Clash/Mihomo YAML 里的 `type: wireguard`（含 `amnezia-wg-option`）可以导入，`private-key` 须是内联的 32 字节标准 Base64。
 
 自动查找限于软件常用的数据目录。如果检测到 `FlClash for oixCloud` 等使用 `age` 加密保存的配置文件，Cage 不会解密私有配置，会在列表中标出客户端名称及不可直接导入的原因；请先从原软件或服务商导出含节点的明文 Clash/Mihomo 配置，再通过“添加来源”导入或手动添加节点。Windows 上的 FlClash for oixCloud 也可能装在 `%APPDATA%\com.follow\FlClash for oixCloud`，配置以 `FLEN` 开头的私有加密格式保存，Cage 同样只标出不可直接导入的原因，请从服务商用户中心或客户端的导出入口取得兼容的 Clash/Mihomo 订阅或 YAML。macOS 上，蓝天云和 SakuraCat 可能共用 `~/.config/com.vortex.helper/config.yaml`。Cage 仅检查该文件是否存在，并显示共享目录提示。私有缓存不能直接导入；如服务商提供兼容的明文配置或订阅，请参见[把原客户端的代理链迁到 Cage](#把原客户端的代理链迁到-cage)。Windows 上的 SakuraCat（`%APPDATA%\SakuraCat\SakuraCat`）以私有格式保存配置，Cage 只会在列表中标出它并说明迁移方法：通过 SakuraCat 支持的导出入口或服务商用户中心取得个人 Clash/Mihomo 订阅、YAML 或节点分享链接，再通过“添加来源”导入；它的本机代理端口不能直接作为节点。便携版、自定义目录或其他格式同样可通过“添加来源”导入。远程连接不读取服务器上的代理软件配置；请手动上传要使用的配置。
 
@@ -61,7 +61,7 @@ Clash/Mihomo 节点通过 `dialer-proxy` 指定中转。分组只有一个本来
 
 如果分组通过 `include-all`、`use` 或过滤规则决定成员，或多成员分组需要手动选择，出口会提示“请在代理链中为此节点配置中转”。在代理链中先添加中转节点，再把该出口设为最后一跳并应用。单独引用 `DIRECT`、缺失节点或循环的单成员分组仍会列在跳过原因中。
 
-普通节点参数保留并交给 Cage 随附的 Mihomo 核心校验。例如，从 FlClash 复制的 VLESS 节点可以保留 `xudp: true`，无需手动改成其他字段。内核可能忽略未知字段；配置校验通过后，仍需应用节点并检查实际出口。环境公网 UDP 的阻断规则不受这些协议选项影响。
+普通节点参数保留并交给 Cage 随附的 Mihomo 核心校验。例如，从 FlClash 复制的 VLESS 节点可以保留 `xudp: true`，无需手动改成其他字段。内核可能忽略未知字段；配置校验通过后，仍需应用节点并检查实际出口。部分客户端把 VLESS 或 VMess 的用户 ID 写在 `uid` 而不是 `uuid`。导入时如果节点没有 `uuid`，且 `uid` 是非空字符串，Cage 会把它写入 `uuid` 再交给核心；节点已经带有 `uuid` 时不会改写。环境公网 UDP 的阻断规则不受这些协议选项影响。
 
 分享链接与 YAML 的边界不同：分享链接需要由 Cage 转换为核心参数，只转换上表列出的传输方式，`xhttp`、`kcp`、`quic` 等链接会列在跳过原因中；Clash/Mihomo YAML 节点的传输参数原样交给随附核心。无论从哪种格式导入，未设置 `client-fingerprint` 的 REALITY 节点都会使用 `chrome` 指纹，与 Shadowrocket、Surge 等客户端的默认行为一致；已设置的指纹保持不变。随附 Mihomo 支持 VLESS 的 `network: xhttp`，因此 YAML 中的 XHTTP 节点可以导入，例如 `xhttp-opts: {mode: stream-one, path: /路径}`；核心不接受的参数组合（例如当前版本中 `stream-one` 再加 `download-settings`）会在“导入并验证”时整体校验失败，原配置保持不变。
 

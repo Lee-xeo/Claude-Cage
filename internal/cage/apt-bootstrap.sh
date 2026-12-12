@@ -15,7 +15,8 @@ fi
 # with a lock error. Wait a bounded time for that process to finish. The lock
 # is never removed and the other process is never stopped. Any other dpkg
 # failure stops at once with the marker the host reads.
-lock_wait=300
+lock_wait=${CAGE_APT_LOCK_WAIT:-${cage_apt_lock_wait:?}}
+lock_deadline=$(($(date +%s) + lock_wait))
 lock_poll=5
 if [ -n "$(ls -A /var/lib/dpkg/updates 2>/dev/null)" ]; then
   printf 'Finishing an interrupted package installation...\n'
@@ -60,9 +61,11 @@ if [ -s /etc/ssl/certs/ca-certificates.crt ]; then
   schemes='https http'
 fi
 apt_bootstrap_run() {
+  remaining=$((lock_deadline - $(date +%s)))
+  if [ "$remaining" -lt 0 ]; then remaining=0; fi
   env DEBIAN_FRONTEND=noninteractive apt-get \
     -o Acquire::Retries=0 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
-    -o DPkg::Lock::Timeout="$lock_wait" -o APT::Update::Error-Mode=any \
+    -o DPkg::Lock::Timeout="$remaining" -o APT::Update::Error-Mode=any \
     -o Dir::Etc::sourcelist="$stage/security.list" -o Dir::Etc::sourceparts=- \
     -o Dir::State::lists="$stage/lists" "$@" </dev/null
 }

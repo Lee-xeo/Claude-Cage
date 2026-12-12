@@ -53,10 +53,8 @@ sudo systemctl stop browser-session || true
 if ! dpkg-query -W -f='${Status}' chromium-l10n 2>/dev/null | grep -qx 'install ok installed'; then
   # APT can reuse an empty Packages file after an InRelease cache hit. Clear
   # empty package indexes under APT's lists lock so they are fetched again.
-  sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get \
-    -o 'APT::Update::Pre-Invoke::=find /var/lib/apt/lists -maxdepth 1 -type f -name "*_Packages*" -empty -delete' \
-    -o APT::Update::Error-Mode=any update </dev/null
-  sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get install -y --no-install-recommends --no-remove chromium-l10n </dev/null
+  cage_apt_get update
+  cage_apt_get install -y --no-install-recommends --no-remove chromium-l10n
 fi
 # Publish per-VM control credentials for the browser process and SSH owner only.
 sudo env CAGE_DISPLAY_SCALE="${CAGE_DISPLAY_SCALE:-2}" CAGE_WORKSPACE="$PWD" CAGE_USER_HOME="$HOME" python3 - <<'PYCONTROL'
@@ -123,8 +121,11 @@ if p.exists() and not isinstance(loaded, dict) and p.stat().st_size > 0:
     os.replace(p, backup)
 if not isinstance(d.get("intl"), dict):
     d["intl"] = {}
-d["intl"]["accept_languages"] = os.environ["BROWSER_LANG"]
-d["intl"]["selected_languages"] = os.environ["BROWSER_LANG"]
+# A stock Chromium lists the base language after a regional tag (en-US, en).
+language = os.environ["BROWSER_LANG"]
+languages = ",".join(dict.fromkeys([language, language.split("-")[0]]))
+d["intl"]["accept_languages"] = languages
+d["intl"]["selected_languages"] = languages
 if not isinstance(d.get("translate"), dict):
     d["translate"] = {}
 d["translate"]["enabled"] = False

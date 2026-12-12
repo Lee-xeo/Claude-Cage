@@ -193,7 +193,7 @@ const (
 	// PackageManagerBusyRecovery is Job.Recovery for that failure.
 	PackageManagerBusyRecovery = "package-manager-busy"
 	aptLockBusyCode            = "package.lock.busy"
-	aptLockBusyReason          = "环境中另一个软件包管理进程（例如首次开机的系统自动更新）在限定等待时间内仍未释放 dpkg 锁"
+	aptLockBusyReason          = "环境中另一个软件包管理进程（例如首次开机的系统自动更新）在限定等待时间内仍未释放 APT 或 dpkg 锁"
 	aptLockBusyNext            = "该进程结束后锁会自动释放，请稍等几分钟后重新启动环境；Cage 不会删除锁文件或结束该进程，请不要手动删除。"
 )
 
@@ -204,6 +204,19 @@ func finalPackageLockError(lines []string) bool {
 		line := strings.ToLower(strings.TrimSpace(lines[i]))
 		if !strings.HasPrefix(line, "e:") && !strings.HasPrefix(line, "dpkg: error:") {
 			continue
+		}
+		// APT appends this summary to both contention and permission errors.
+		// Require the preceding specific lists-lock diagnostic, not a stale wait.
+		if line == "e: unable to lock directory /var/lib/apt/lists/" {
+			for j := i - 1; j >= 0; j-- {
+				line = strings.ToLower(strings.TrimSpace(lines[j]))
+				if strings.HasPrefix(line, "e:") {
+					break
+				}
+			}
+			if !strings.HasPrefix(line, "e: could not get lock /var/lib/apt/lists/lock") {
+				return false
+			}
 		}
 		return strings.Contains(line, "lock") && (strings.Contains(line, "held by process") || strings.Contains(line, "is another process using it") || strings.Contains(line, " lock was locked by ") || strings.Contains(line, "resource temporarily unavailable"))
 	}

@@ -41,16 +41,19 @@ func TestPackageInstallFailureClassification(t *testing.T) {
 	}
 }
 
-// Issue #1448: only a dpkg lock held by another live process is recoverable by
+// Issue #1448: only a package-manager lock held by another live process is recoverable by
 // waiting. Interrupted or broken package state and missing permissions keep the
 // plain, non-retryable failure.
 func TestPackageInstallFailureLockBusyIsRecoverable(t *testing.T) {
 	const services = "APT_FAILED exit=100 command=apt-get install -y --no-install-recommends tigervnc-standalone-server xdg-utils\n"
+	const update = "APT_FAILED exit=100 command=apt-get update\n"
 	const replay = "APT_FAILED exit=2 command=dpkg --configure -a\n"
 	for _, tc := range []struct {
 		name, log, reason string
 		busy              bool
 	}{
+		{"lists-lock", "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 812 (apt-get)\nN: Be aware that removing the lock file is not a solution and may break your system.\nE: Unable to lock directory /var/lib/apt/lists/\n" + update, aptLockBusyReason, true},
+		{"lists-permission", "E: Could not open lock file /var/lib/apt/lists/lock - open (13: Permission denied)\nE: Unable to lock directory /var/lib/apt/lists/\n" + update, "没有取得软件包管理所需的系统权限", false},
 		{"frontend-lock", "Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (unattended-upgr)\nE: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (unattended-upgr)\nN: Be aware that removing the lock file is not a solution and may break your system.\nE: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?\n" + services, aptLockBusyReason, true},
 		{"old-wait-then-missing", "Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812\nE: Unable to locate package fixture\n" + services, "软件源中找不到", false},
 		{"legacy-lock", "E: Could not get lock /var/lib/dpkg/lock-frontend - open (11: Resource temporarily unavailable)\n" + services, aptLockBusyReason, true},

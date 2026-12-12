@@ -149,6 +149,15 @@ def recover_login(binary, target, source_id, expected, *, archive=False):
         raise ValueError("recovery requires distinct private profiles")
     source = profile(source_id)
     env = cli_environment(target)
+    destination = config_directory(target) / ".credentials.json"
+    # Credentials the CLI is about to report as signed out, such as an expired
+    # login. Only these exact bytes may be replaced below.
+    stale = None
+    if not archive and not destination.is_symlink():
+        try:
+            stale = destination.read_bytes()
+        except FileNotFoundError:
+            pass
     # auth status itself initializes .claude.json in an empty profile. A new
     # archive needs to publish its verified identity before the CLI first runs.
     if not archive or any(config_directory(target).iterdir()):
@@ -161,7 +170,6 @@ def recover_login(binary, target, source_id, expected, *, archive=False):
     if not expected or subject(authenticated) != expected:
         return {"logged_in": False}
     credential = config_directory(source) / ".credentials.json"
-    destination = config_directory(target) / ".credentials.json"
     paths = [target, config_directory(target), credential]
     if source_id != DEFAULT:
         paths += [source, config_directory(source)]
@@ -198,7 +206,28 @@ def recover_login(binary, target, source_id, expected, *, archive=False):
             shutil.copyfileobj(stream, temporary)
         temporary.flush()
         os.fsync(temporary.fileno())
-        os.link(temporary.name, destination)
+        try:
+            os.link(temporary.name, destination)
+        except FileExistsError as exists:
+            if stale is None:
+                raise
+            # Take whatever is there now out of the way in one step, then
+            # publish with the same link that never overwrites a login.
+            aside = temporary.name + ".expired"
+            os.rename(destination, aside)
+            if Path(aside).read_bytes() == stale:
+                try:
+                    os.link(temporary.name, destination)
+                finally:
+                    os.unlink(aside)
+            else:
+                # A login finished after the signed-out reading: put it back.
+                try:
+                    os.link(aside, destination)
+                except FileExistsError:
+                    pass
+                os.unlink(aside)
+                raise exists
     # The CLI can refresh or replace this path independently of the controller.
     # Retain published credentials on failure: checking file identity before an
     # unlink cannot prevent deleting a concurrent login's replacement.
@@ -2834,6 +2863,8 @@ def entrypoint(args):
         print("未找到官方 Claude Code CLI，请先在环境中安装后重试。", file=sys.stderr)
     except _runtime["RuntimePathConflict"]:
         print("终端运行路径发生冲突，原数据已保留，请同步环境组件后重试。", file=sys.stderr)
+    except _runtime["LauncherNotExecutable"]:
+        print("无法打开授权页：临时目录和主目录缓存都不允许执行程序，请检查它们的挂载选项（noexec）后重试；现有登录信息已保留。", file=sys.stderr)
     except (OSError, ValueError, subprocess.SubprocessError, TypeError) as error:
         # Record only the exception class and OS error name. The raw exception
         # can contain user paths, credentials, CLI arguments or callback URLs.
