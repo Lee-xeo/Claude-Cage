@@ -634,8 +634,8 @@ func (s *Server) stopEnvironment() (returned error) {
 		}
 	}()
 	s.setMessage("正在停止 Cage 环境…")
-	if (explicitStop || s.jobs.snapshot().Kind == "storage") && cage.InstanceJobID(filepath.Join(s.profile, "state"), "base-building") != "" {
-		if err := s.runCage("stop", "--keep-proxy", "base-building"); err != nil {
+	if (explicitStop || s.jobs.snapshot().Kind == "storage") && !containerenv.Configured(s.profile) {
+		if err := s.stopBaseBuild(); err != nil {
 			return err
 		}
 	}
@@ -672,6 +672,49 @@ func (s *Server) stopEnvironment() (returned error) {
 		return err
 	}
 	return nil
+}
+
+// baseBuildInstance is the reserved Lima instance a first setup builds in.
+// Only the trusted path under this profile's state is read.
+const baseBuildInstance = vmname.Building
+
+// The named stop keeps the image for a subsequent setup. Check the owner
+// again before reporting success or allowing the proxy to be stopped.
+func (s *Server) stopBaseBuild() error {
+	state := filepath.Join(s.profile, "state")
+	running, _, err := cage.InstanceOwnerRunning(state, baseBuildInstance)
+	if err != nil {
+		return fmt.Errorf("无法确认首次准备实例 %s 是否仍在运行：%w", baseBuildInstance, err)
+	}
+	if !running {
+		return nil
+	}
+	if err := s.runCage("stop", "--keep-proxy", baseBuildInstance); err != nil {
+		return fmt.Errorf("停止首次准备实例 %s 失败：%w", baseBuildInstance, err)
+	}
+	if running, _, err := cage.InstanceOwnerRunning(state, baseBuildInstance); err != nil {
+		return fmt.Errorf("无法确认首次准备实例 %s 已停止：%w", baseBuildInstance, err)
+	} else if running {
+		return fmt.Errorf("首次准备实例 %s 仍在运行，请重试停止环境", baseBuildInstance)
+	}
+	return nil
+}
+
+// untrackedBaseBuild describes a verified running base-building hostagent no
+// Workbench job owns, such as one left by a setup that exited after boot.
+// Unknown or job-owned states report nothing.
+func untrackedBaseBuild(profile string) map[string]string {
+	if containerenv.Configured(profile) {
+		return nil
+	}
+	running, jobID, err := cage.InstanceOwnerRunning(filepath.Join(profile, "state"), baseBuildInstance)
+	if err != nil || !running || jobID != "" {
+		return nil
+	}
+	return map[string]string{
+		"instance": baseBuildInstance,
+		"message":  "首次准备实例仍在后台运行，未由工作台作业追踪。可停止环境并保留磁盘，或继续准备。",
+	}
 }
 
 // proxyDNSOutdated reports whether the core was configured with other DNS
