@@ -132,7 +132,7 @@ func desktopAppInstallScript(t desktopAppTarget) (string, error) {
 }
 
 func desktopAppRemoveScript(t desktopAppTarget) string {
-	return "set -euo pipefail\napp_id=" + t.id + "\n" + linuxAppRemove
+	return "set -euo pipefail\napp_id=" + t.id + "\n" + cage.APTFunctions + linuxAppRemove
 }
 
 func desktopAppTargetKey(t desktopAppTarget) string {
