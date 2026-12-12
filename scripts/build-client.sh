@@ -23,6 +23,8 @@ destination="$output_root/build-$(date +%Y%m%d-%H%M%S)-$suffix"
 
 if [[ "$platform" == macos ]]; then
   source scripts/macos-build-env.sh
+  # npm ci reads ui/package-lock.json only when the UI is built (#1443).
+  [[ "$skip_ui" == true ]] || macos_check_node
   macos_prepare_caches
   macos_check_toolchain
 fi
@@ -46,7 +48,7 @@ if [[ "$platform" == macos ]]; then
   mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
   xcrun swiftc ${swift_flags[@]+"${swift_flags[@]}"} -O -target "$(uname -m)-apple-macosx14.0" -parse-as-library \
     -framework Cocoa -framework WebKit -framework Security -framework LocalAuthentication -framework UserNotifications \
-    desktop/Cage.swift desktop/InterfaceLanguage.swift desktop/MacKeyboard.swift desktop/NativeInput.swift desktop/Updates.swift desktop/AccountDevice.swift \
+    desktop/Cage.swift desktop/InterfaceLanguage.swift desktop/MacKeyboard.swift desktop/NativeInput.swift desktop/SharedClipboard.swift desktop/Updates.swift desktop/AccountDevice.swift \
     -o "$bundle/Contents/MacOS/Cage"
   node scripts/bundle-cloud-kit.mjs "$bundle/Contents/Resources"
   cp "$stage/cage" "$bundle/Contents/Resources/cage"

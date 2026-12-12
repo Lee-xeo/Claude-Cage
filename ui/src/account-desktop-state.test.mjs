@@ -1,18 +1,24 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   CLAUDE_DESKTOP_UPDATE_CONFIRM,
+  activeDesktopPaneID,
+  addDesktopBeside,
   canDeleteDesktop,
   claudeDesktopUpdateEventAction,
   desktopClipboardState,
   desktopMergeNoticeTarget,
   desktopTitle,
+  desktopToolbarStorageKey,
   fallbackDesktopInstance,
   flatDesktopTooltip,
   hasDefaultDesktop,
   isMultiDesktopMode,
   mergedDefaultInstance,
+  readDesktopToolbarCollapsed,
   reconcileAccountDesktopPanes,
+  saveDesktopToolbarCollapsed,
   soleDesktopInstance,
   visibleDesktopCount,
   workbenchAudioEnabled,
@@ -21,6 +27,39 @@ import {
 
 const instanceA = { id: "a".repeat(24), number: 1, label: "工作账号", running: true };
 const instanceB = { id: "b".repeat(24), number: 2, label: "备用账号", running: true };
+const defaultDesktop = { id: "default", number: 0, label: "默认 Desktop", running: true };
+
+test("default and independent Desktop split left/right from either entry without duplicating an instance", () => {
+  assert.deepEqual(addDesktopBeside([], instanceA, defaultDesktop), [defaultDesktop, instanceA]);
+  assert.deepEqual(addDesktopBeside([instanceA], defaultDesktop, defaultDesktop), [defaultDesktop, instanceA]);
+  assert.deepEqual(addDesktopBeside([defaultDesktop, instanceA], instanceA, defaultDesktop), [defaultDesktop, instanceA]);
+  assert.deepEqual(addDesktopBeside([defaultDesktop, instanceA], instanceB, defaultDesktop), [defaultDesktop, instanceB]);
+  assert.deepEqual(addDesktopBeside([], instanceA, null), [instanceA]);
+});
+
+test("catalog refresh keeps the mixed split, drops removed default, and never shows a merged guest twice", () => {
+  const mixed = [defaultDesktop, instanceA];
+  assert.deepEqual(reconcileAccountDesktopPanes(mixed, { instances: [defaultDesktop, instanceA] }), mixed);
+  assert.deepEqual(reconcileAccountDesktopPanes(mixed, { instances: [instanceA] }), mixed);
+  assert.deepEqual(reconcileAccountDesktopPanes(mixed, { instances: [instanceA], redirects: { default: instanceA.id } }), [instanceA]);
+  assert.deepEqual(reconcileAccountDesktopPanes(mixed, { instances: [instanceA], default_removed: true }), [instanceA]);
+  assert.deepEqual(reconcileAccountDesktopPanes(mixed, { instances: [defaultDesktop] }), [defaultDesktop]);
+});
+
+test("mixed split resolves active pane focus and shared clipboard ownership per focused side", () => {
+  const mixed = [defaultDesktop, instanceA];
+  assert.equal(activeDesktopPaneID([], ""), "default");
+  assert.equal(activeDesktopPaneID(mixed, ""), instanceA.id);
+  assert.equal(activeDesktopPaneID(mixed, "default"), "default");
+  assert.equal(activeDesktopPaneID(mixed, instanceA.id), instanceA.id);
+  assert.equal(activeDesktopPaneID([instanceA], "default"), instanceA.id);
+  assert.equal(activeDesktopPaneID([defaultDesktop], instanceA.id), "default");
+
+  const defaultFocused = activeDesktopPaneID(mixed, "default") !== "default";
+  const accountFocused = activeDesktopPaneID(mixed, instanceA.id) !== "default";
+  assert.equal(workbenchYieldsClipboard({ accountDesktopShown: defaultFocused }), false);
+  assert.equal(workbenchYieldsClipboard({ accountDesktopShown: accountFocused }), true);
+});
 
 test("shared audio and microphone stay enabled while viewing numbered account desktops (#1290)", () => {
   const active = {
@@ -35,6 +74,53 @@ test("shared audio and microphone stay enabled while viewing numbered account de
   assert.equal(workbenchAudioEnabled({ ...active, storageRecovery: true }), false);
   assert.equal(workbenchAudioEnabled({ ...active, environmentUpdateRequired: true }), false);
   assert.equal(workbenchAudioEnabled({ ...active, connectionError: "连接中断" }), false);
+});
+
+test("numbered Desktop toolbars default to expanded and remember collapse per instance (#1529)", () => {
+  const values = new Map();
+  const storage = {
+    getItem: (key) => (values.has(key) ? values.get(key) : null),
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key),
+  };
+  const keyA = desktopToolbarStorageKey(instanceA.id);
+  const keyB = desktopToolbarStorageKey(instanceB.id);
+  assert.notEqual(keyA, keyB);
+  assert.equal(readDesktopToolbarCollapsed(keyA, storage), false);
+
+  saveDesktopToolbarCollapsed(keyA, true, storage);
+  assert.equal(readDesktopToolbarCollapsed(keyA, storage), true);
+  assert.equal(readDesktopToolbarCollapsed(keyB, storage), false);
+
+  // Expanding again forgets the instance instead of storing a default.
+  saveDesktopToolbarCollapsed(keyA, false, storage);
+  assert.equal(readDesktopToolbarCollapsed(keyA, storage), false);
+  assert.equal(values.size, 0);
+
+  // Remote viewers keep their own preference through the client storage scope.
+  assert.equal(desktopToolbarStorageKey("x", (key) => `${key}:remote:host`), "cage.desktop-toolbar-collapsed:x:remote:host");
+
+  // Unavailable storage leaves the toolbar expanded and usable.
+  const broken = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); }, removeItem() { throw new Error("denied"); } };
+  assert.equal(readDesktopToolbarCollapsed(keyA, broken), false);
+  assert.doesNotThrow(() => saveDesktopToolbarCollapsed(keyA, true, broken));
+  assert.equal(readDesktopToolbarCollapsed(keyA, null), false);
+  assert.doesNotThrow(() => saveDesktopToolbarCollapsed(keyA, true, null));
+});
+
+test("only numbered account Desktop panes get a collapsible toolbar and the screen is never remounted (#1529)", () => {
+  const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
+  const source = read("./account-desktops.jsx");
+  assert.match(source, /toolbarCollapsible=\{a\.number > 0\}/);
+  assert.match(source, /toolbarCollapsible = false,/);
+  // Plugin desktop apps keep their headerless panes.
+  assert.doesNotMatch(read("./plugin-desktop-app.jsx"), /toolbarCollapsible/);
+  // The screen element stays an unconditional child between the header and
+  // rail slots, so collapsing does not reconnect the remote session.
+  assert.match(
+    source,
+    /\{showHeader && !collapsed && \([\s\S]*?<\/header>\s*\)\}[\s\S]*?<div className="account-desktop-screen" ref=\{box\} \/>\s*\{collapsed && \(\s*<div className="desktop-toolbar-rail">/,
+  );
 });
 
 test("only the desktop in front connects the shared clipboard", () => {

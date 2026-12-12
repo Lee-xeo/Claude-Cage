@@ -3,6 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ "$(uname -s)" != Darwin ]]; then echo 'Cage.app must be built on macOS.' >&2; exit 1; fi
 case "${1:-}" in ''|--install|--intel-macos-test) ;; *) echo 'Usage: scripts/build-app.sh [--install|--intel-macos-test]' >&2; exit 2 ;; esac
+# The Swift launcher targets uname -m; build the Go backend (and so the guest
+# architecture it selects) for the same machine, not a stale go env GOARCH (#1492).
+case "$(uname -m)" in
+  arm64) native_goarch=arm64 ;;
+  x86_64) native_goarch=amd64 ;;
+  *) printf 'Unsupported Mac architecture: %s\n' "$(uname -m)" >&2; exit 1 ;;
+esac
 bundle_id=io.github.lee-xeo.claude-cage
 app_name=Cage
 if [[ "${1:-}" == --intel-macos-test ]]; then
@@ -62,16 +69,22 @@ bash scripts/fetch-proxy-core.sh
 # Build the UI on its own so a frontend failure is not reported as a Go
 # download problem; -o cage-ui then keeps make cage from rebuilding it.
 if ! make cage-ui; then
-  printf 'Building the workbench UI failed (npm --prefix ui ci or vite build). Node.js on PATH: %s at %s; Vite needs %s.\nIf the log shows EBADENGINE or "Cannot find native binding", switch to a supported Node.js and rerun.\n' \
-    "$(node -v 2>/dev/null || echo unknown)" "$(command -v node)" "$macos_node_range" >&2
+  printf 'Building the workbench UI failed (npm --prefix ui ci or vite build). Node.js on PATH: %s at %s; Vite needs %s. npm on PATH: %s at %s.\nIf the log shows EBADENGINE or "Cannot find native binding", switch to a supported Node.js and rerun.\n' \
+    "$(node -v 2>/dev/null || echo unknown)" "$(command -v node)" "$macos_node_range" \
+    "$(npm -v 2>/dev/null || echo unknown)" "$(command -v npm || echo missing)" >&2
   exit 1
 fi
-if ! make -o cage-ui cage VERSION="$version"; then
+if ! make -o cage-ui cage VERSION="$version" GOOS=darwin GOARCH="$native_goarch"; then
   cat >&2 <<'EOF'
 make cage failed. If the error is a Go toolchain or module download (proxy.golang.org, sum.golang.org,
 or the Go 1.27.3 toolchain for tools/tailnet), point Go at reachable mirrors and rerun, for example:
   GOPROXY=https://goproxy.cn,direct GOSUMDB=sum.golang.google.cn bash scripts/build-app.sh
 EOF
+  exit 1
+fi
+backend_arch="$(xcrun lipo -archs _output/bin/cage)"
+if [[ "$backend_arch" != "$(uname -m)" ]]; then
+  printf '_output/bin/cage was built for %s, not this Mac (%s).\n' "$backend_arch" "$(uname -m)" >&2
   exit 1
 fi
 _output/bin/cage verify-web-assets
@@ -92,7 +105,7 @@ cleanup_stages() {
 trap cleanup_stages EXIT
 bundle="$build_stage/Cage.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-xcrun swiftc ${swift_flags[@]+"${swift_flags[@]}"} -O -target "$(uname -m)-apple-macosx14.0" -parse-as-library -framework Cocoa -framework WebKit -framework Security -framework LocalAuthentication -framework UserNotifications desktop/Cage.swift desktop/InterfaceLanguage.swift desktop/MacKeyboard.swift desktop/NativeInput.swift desktop/Updates.swift desktop/AccountDevice.swift -o "$bundle/Contents/MacOS/Cage"
+xcrun swiftc ${swift_flags[@]+"${swift_flags[@]}"} -O -target "$(uname -m)-apple-macosx14.0" -parse-as-library -framework Cocoa -framework WebKit -framework Security -framework LocalAuthentication -framework UserNotifications desktop/Cage.swift desktop/InterfaceLanguage.swift desktop/MacKeyboard.swift desktop/NativeInput.swift desktop/SharedClipboard.swift desktop/Updates.swift desktop/AccountDevice.swift -o "$bundle/Contents/MacOS/Cage"
 xcrun swiftc ${swift_flags[@]+"${swift_flags[@]}"} -O -target "$(uname -m)-apple-macosx14.0" -parse-as-library -framework Cocoa -framework Security desktop/Updates.swift desktop/UpdateInstaller.swift -o "$bundle/Contents/Resources/CageUpdateInstaller"
 cp _output/bin/cage "$bundle/Contents/Resources/cage"
 if [[ "$(uname -m)" == x86_64 ]]; then

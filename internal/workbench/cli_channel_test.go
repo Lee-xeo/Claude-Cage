@@ -357,20 +357,6 @@ func TestMissingCLIKeepsHistoryAndExplainsRecovery(t *testing.T) {
 	}
 }
 
-// The guest helper, the account helper and the workbench must agree on the
-// exact notice: the workbench localizes it as one message key.
-func TestMissingCLINoticeIsSharedByGuestHelpers(t *testing.T) {
-	account, err := os.ReadFile("../cage/claude-account.py")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, source := range map[string]string{"cli_channel.py": cliChannelHelper, "claude-account.py": string(account)} {
-		if !strings.Contains(source, `"`+claudeMissingMessage+`"`) {
-			t.Errorf("%s does not print the shared missing-CLI notice", name)
-		}
-	}
-}
-
 func TestDiscoveryRunningStateUpdatesCatalogAndClearsMissingHistory(t *testing.T) {
 	s, id, project := metadataFixture(t)
 	home, _ := filepath.EvalSymlinks(t.TempDir())
@@ -433,6 +419,9 @@ func TestClearedCLISessionReleasesTerminalFromOldHistory(t *testing.T) {
 	}
 	record.Connection, record.GuestWorkspace, record.Resume = connection, guestPath(project), true
 	record.CustomTitle, record.Pinned, record.MetadataSet = "旧会话命名", true, true
+	// Global scheduling defaults to ask. The cleared session must keep this
+	// terminal's own authorization rather than that default.
+	record.SwitchPolicy = "allow"
 	if err := writePrivate(mobileRecordPath(s.profile, oldID), record); err != nil {
 		t.Fatal(err)
 	}
@@ -509,6 +498,9 @@ else:
 		}
 		if old.CustomTitle != "旧会话命名" || !old.Pinned || !old.UpdatedAt.Equal(time.UnixMilli(1000*1000).UTC()) {
 			t.Fatalf("old history lost metadata or order: %+v", old)
+		}
+		if current.SwitchPolicy != "allow" || old.SwitchPolicy != "allow" {
+			t.Fatalf("cleared session did not keep the terminal switch policy: new=%q old=%q", current.SwitchPolicy, old.SwitchPolicy)
 		}
 		if len(s.terminals.sessions) != 1 || s.terminals.get(terminalID) != terminal || terminal.closed ||
 			terminal.sharedID != newID || terminal.connectionID != connection || terminal.workspace != project || terminal.kind != "claude" {

@@ -544,7 +544,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			return nil, err
 		}
 		s.prepareCLIConnection(session, conversation.ID)
-		s.monitorClaudeAccount(session, conversation.ID)
+		s.monitorClaudeAccount(session)
 		s.notifications.wake()
 	}
 	if err == nil && input.Kind == "claude" && selection.ID != "" {
@@ -615,14 +615,6 @@ func (s *Server) readClaudeReportForSubject(ctx context.Context, id, subject, co
 }
 
 const claudeInstallPendingMessage = "Claude Code 正在安装或更新，请等待完成后重试"
-
-// Cage installs and pins the guest's Claude Code (cage update-tools). The
-// CLI's own background updater replaces its executable in place; interrupted,
-// it leaves no executable and every later open and session listing fails
-// (#1490). Every launch Cage manages in the guest carries this assignment.
-// Only the launched program receives it: the shell a terminal returns to, and
-// an explicit `claude update`, keep the user's own setting.
-const claudeUpdaterGuard = "DISABLE_AUTOUPDATER=1"
 
 // claudeMissingMessage is shown when the guest has no runnable Claude Code
 // and no installer holds its lock. Saved sessions stay listed and readable.
@@ -772,7 +764,7 @@ func managedClaudeTerminalScript(workspace, command, accountID, subject string, 
 		env += `account_data="$HOME/.local/share/workbench"; if [ ! -e "$account_data" ] && [ ! -L "$account_data" ] && [ -d "$HOME/.local/share/cage" ]; then account_data="$HOME/.local/share/cage"; fi; export CLAUDE_CONFIG_DIR="$account_data/claude-accounts/$ACCOUNT_PROFILE_ID/config"; unset account_data; `
 	}
 	env += `export PATH="/usr/local/libexec/claude-wrapper:$PATH"; `
-	body := env + claudeUpdaterGuard + ` eval "$TERMINAL_COMMAND"; unset TERMINAL_COMMAND; exec bash -i`
+	body := env + `eval "$TERMINAL_COMMAND"; unset TERMINAL_COMMAND; exec bash -i`
 	return terminalEnvironment(workspace, terminalID) + "TERMINAL_COMMAND=" +
 		shellescape.Quote(command) + " bash -lic " + shellescape.Quote(body)
 }
@@ -793,7 +785,5 @@ func terminalScript(workspace, kind, command, terminalID string) string {
 	if kind != "claude" {
 		return prefix + "bash -l"
 	}
-	// The assignment applies to the saved command only (after the login
-	// profile, which cannot undo it); the returned shell keeps its own value.
-	return prefix + "TERMINAL_COMMAND=" + shellescape.Quote(command) + " bash -lic " + shellescape.Quote(claudeUpdaterGuard+" eval \"$TERMINAL_COMMAND\"; unset TERMINAL_COMMAND; exec bash -il")
+	return prefix + "TERMINAL_COMMAND=" + shellescape.Quote(command) + " bash -lic " + shellescape.Quote("eval \"$TERMINAL_COMMAND\"; unset TERMINAL_COMMAND; exec bash -il")
 }

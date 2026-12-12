@@ -20,8 +20,9 @@ from urllib.parse import urlsplit
 _controller_context = {**os.environ, **globals().get("_controller_context", {})}
 runtime_source = Path(__file__).resolve()
 runtime_path = runtime_source.with_name("client_runtime.py")
-if not runtime_path.exists():
-    runtime_path = runtime_source.parent.parent / "client_runtime.py"
+# The Debian guest keeps this helper under libexec and the runtime under bin.
+runtime_path = next((path for path in (runtime_path, runtime_source.parent.parent / "bin/client_runtime.py",
+                                       runtime_source.parent.parent / "client_runtime.py") if path.is_file()), runtime_path)
 _runtime = runpy.run_path(runtime_path, init_globals={"_controller_context": _controller_context})
 PRIVATE_MODE = _runtime.get("PRIVATE_MODE", 0o700)
 
@@ -86,11 +87,8 @@ def config_directory(base):
     return Path.home() / ".claude" if base.name == DEFAULT else base / "config"
 
 
-def cli_environment(base, *, updating=False):
+def cli_environment(base):
     env = os.environ.copy()
-    # Cage owns normal guest updates. Keep explicit updater commands available.
-    if sys.platform.startswith("linux") and not updating:
-        env["DISABLE_AUTOUPDATER"] = "1"
     # Executing the real binary must never recurse into the terminal's claude shim.
     path = [p for p in env.get("PATH", os.defpath).split(os.pathsep) if p and p != SHIM]
     env["PATH"] = os.pathsep.join([str(Path.home() / ".local/bin"), *path])
@@ -112,11 +110,6 @@ def cli_environment(base, *, updating=False):
                  "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY"):
         env.pop(name, None)
     return _runtime["environment"](env)
-
-
-def explicit_update(mode, rest):
-    # `claude update` typed in a managed terminal reaches us through the shim.
-    return mode in ("run", "native") and rest[:1] in (["update"], ["upgrade"], ["install"])
 
 
 def identity(binary, env, cwd, settings=(), timeout=10, pass_fds=()):
@@ -160,6 +153,15 @@ def recover_login(binary, target, source_id, expected, *, archive=False):
         raise ValueError("recovery requires distinct private profiles")
     source = profile(source_id)
     env = cli_environment(target)
+    destination = config_directory(target) / ".credentials.json"
+    # Credentials the CLI is about to report as signed out, such as an expired
+    # login. Only these exact bytes may be replaced below.
+    stale = None
+    if not archive and not destination.is_symlink():
+        try:
+            stale = destination.read_bytes()
+        except FileNotFoundError:
+            pass
     # auth status itself initializes .claude.json in an empty profile. A new
     # archive needs to publish its verified identity before the CLI first runs.
     if not archive or any(config_directory(target).iterdir()):
@@ -172,7 +174,6 @@ def recover_login(binary, target, source_id, expected, *, archive=False):
     if not expected or subject(authenticated) != expected:
         return {"logged_in": False}
     credential = config_directory(source) / ".credentials.json"
-    destination = config_directory(target) / ".credentials.json"
     paths = [target, config_directory(target), credential]
     if source_id != DEFAULT:
         paths += [source, config_directory(source)]
@@ -209,7 +210,28 @@ def recover_login(binary, target, source_id, expected, *, archive=False):
             shutil.copyfileobj(stream, temporary)
         temporary.flush()
         os.fsync(temporary.fileno())
-        os.link(temporary.name, destination)
+        try:
+            os.link(temporary.name, destination)
+        except FileExistsError as exists:
+            if stale is None:
+                raise
+            # Take whatever is there now out of the way in one step, then
+            # publish with the same link that never overwrites a login.
+            aside = temporary.name + ".expired"
+            os.rename(destination, aside)
+            if Path(aside).read_bytes() == stale:
+                try:
+                    os.link(temporary.name, destination)
+                finally:
+                    os.unlink(aside)
+            else:
+                # A login finished after the signed-out reading: put it back.
+                try:
+                    os.link(aside, destination)
+                except FileExistsError:
+                    pass
+                os.unlink(aside)
+                raise exists
     # The CLI can refresh or replace this path independently of the controller.
     # Retain published credentials on failure: checking file identity before an
     # unlink cannot prevent deleting a concurrent login's replacement.
@@ -2699,7 +2721,7 @@ def main(args, *, mobile_settings_fd=None, verify_mobile=None):
         return 0
     elif mode == "statusline":
         base.mkdir(mode=PRIVATE_MODE, parents=True, exist_ok=True)
-    env = cli_environment(base, updating=explicit_update(mode, rest))
+    env = cli_environment(base)
     if account_id == DEFAULT:
         directory = env.get("CLAUDE_CONFIG_DIR") or str(config_directory(base))
         endpoint = env.get("ANTHROPIC_BASE_URL", "").rstrip("/")
@@ -2846,6 +2868,8 @@ def entrypoint(args):
         print(CLAUDE_MISSING_MESSAGE + "。", file=sys.stderr)
     except _runtime["RuntimePathConflict"]:
         print("终端运行路径发生冲突，原数据已保留，请同步环境组件后重试。", file=sys.stderr)
+    except _runtime["LauncherNotExecutable"]:
+        print("无法打开授权页：临时目录和主目录缓存都不允许执行程序，请检查它们的挂载选项（noexec）后重试；现有登录信息已保留。", file=sys.stderr)
     except (OSError, ValueError, subprocess.SubprocessError, TypeError) as error:
         # Record only the exception class and OS error name. The raw exception
         # can contain user paths, credentials, CLI arguments or callback URLs.

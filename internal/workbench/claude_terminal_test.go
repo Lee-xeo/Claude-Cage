@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 
@@ -39,72 +38,17 @@ func TestClaudeTerminalRunsSavedCommandOnceAndReturnsToShell(t *testing.T) {
 	}
 }
 
-// #1490: Claude Code's background updater, interrupted while replacing its
-// executable, left the guest without one. Every launch Cage manages carries
-// the guard, even against a login profile; the shell left afterwards (where a
-// user may run an explicit `claude update`) and ordinary shells keep their own.
-func TestManagedClaudeLaunchesSuppressBackgroundSelfUpdate(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("guest Bash integration runs on Unix")
+// The guest helper, the account helper and the workbench must agree on the
+// exact notice: the workbench localizes it as one message key.
+func TestMissingCLINoticeIsSharedByGuestHelpers(t *testing.T) {
+	account, err := os.ReadFile("../cage/claude-account.py")
+	if err != nil {
+		t.Fatal(err)
 	}
-	const probe = `sh -c 'printf %s "${DISABLE_AUTOUPDATER-unset}"' > launched`
-	const after = "printf %s \"${DISABLE_AUTOUPDATER-unset}\" > shell\nexit\n"
-	for _, tc := range []struct{ name, profile, shell string }{
-		{"unset", "", "unset"},
-		{"profile", "export DISABLE_AUTOUPDATER=0\n", "0"},
-	} {
-		for kind, script := range map[string]func(string) string{
-			"direct": func(work string) string { return terminalScript(work, "claude", probe, "") },
-			"managed": func(work string) string {
-				return managedClaudeTerminalScript(work, probe, "default", "expected", false, "")
-			},
-		} {
-			t.Run(tc.name+"/"+kind, func(t *testing.T) {
-				home, work := t.TempDir(), t.TempDir()
-				if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte(tc.profile), 0600); err != nil {
-					t.Fatal(err)
-				}
-				cmd := exec.Command("bash", "-c", script(work))
-				cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
-				cmd.Stdin = strings.NewReader(after)
-				if out, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("%v: %s", err, out)
-				}
-				for file, want := range map[string]string{"launched": "1", "shell": tc.shell} {
-					if b, err := os.ReadFile(filepath.Join(work, file)); err != nil || string(b) != want {
-						t.Fatalf("%s saw DISABLE_AUTOUPDATER=%q, want %q: %v", file, b, want, err)
-					}
-				}
-			})
+	for name, source := range map[string]string{"cli_channel.py": cliChannelHelper, "claude-account.py": string(account)} {
+		if !strings.Contains(source, `"`+claudeMissingMessage+`"`) {
+			t.Errorf("%s does not print the shared missing-CLI notice", name)
 		}
-	}
-	if strings.Contains(terminalScript("/work", "shell", "claude", ""), "DISABLE_AUTOUPDATER") {
-		t.Fatal("an ordinary shell terminal received the managed updater guard")
-	}
-}
-
-// New, resumed and verification turns from the phone all start through the
-// identity launcher; each carries the guard after the guest login shell.
-func TestMobileLaunchesSuppressBackgroundSelfUpdate(t *testing.T) {
-	official := []string{"env", "ACCOUNT_SUBJECT=" + strings.Repeat("a", 64), "/usr/local/libexec/claude-account", "run", "default"}
-	for _, prefix := range [][]string{{"claude"}, {"ccs", "work"}, official} {
-		for _, args := range [][]string{{"--session-id", "x"}, {"--resume", "x"}, {"--cage-verify", "--resume", "x"}} {
-			got := mobileIdentityCommand(prefix, args)
-			if len(got) < 3 || got[0] != "env" || got[1] != "DISABLE_AUTOUPDATER=1" || !slices.Equal(got[len(got)-len(args):], args) {
-				t.Fatalf("%v %v: %q", prefix, args, got[:min(len(got), 3)])
-			}
-		}
-	}
-	if got := mobileIdentityCommand(official, nil); got[2] != official[1] || !slices.Contains(got, "official") {
-		t.Fatalf("managed identity lost its subject: %q", got[:3])
-	}
-	if runtime.GOOS == "windows" {
-		return
-	}
-	argv := mobileIdentityCommand([]string{"sh", "-c", `printf %s "$DISABLE_AUTOUPDATER"`}, nil)
-	out, err := exec.Command(argv[0], argv[1:]...).Output()
-	if err != nil || string(out) != "1" {
-		t.Fatalf("launched CLI saw %q: %v", out, err)
 	}
 }
 

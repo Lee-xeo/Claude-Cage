@@ -176,6 +176,72 @@ class ChannelTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertFalse((self.root.parent/"cli-account-switches"/switch_id/"history.jsonl").exists())
 
+    def test_account_switch_ignores_api_request_blob_snapshots(self):
+        tool_id = "toolu_01done"
+        tool = {"type": "tool_use", "id": tool_id, "name": "Bash", "input": {"command": "already completed"}}
+        blob_only = {"type": "tool_use", "id": "toolu_blob_only", "name": "Bash", "input": {"command": "blob-command-secret"}}
+        path = self.home / ".claude/projects/project" / (self.session + ".jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {"type": "api-request-blob", "hash": "user-first", "sessionId": self.session,
+             "message": {"role": "user", "content": "blob-user-secret"}},
+            {"type": "user", "cwd": self.project, "uuid": str(uuid.uuid4()),
+             "message": {"role": "user", "content": "perform task"}},
+            {"type": "assistant", "cwd": self.project, "uuid": str(uuid.uuid4()),
+             "message": {"role": "assistant", "content": [tool]}},
+            {"type": "api-request-blob", "hash": "before-result", "sessionId": self.session,
+             "message": {"role": "assistant", "content": [tool, {"type": "text", "text": "blob-before-secret"}]}},
+            {"type": "user", "cwd": self.project, "uuid": str(uuid.uuid4()),
+             "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": "done"}]}},
+            {"type": "api-request-blob", "hash": "after-result", "sessionId": self.session, "uuid": str(uuid.uuid4()),
+             "message": {"role": "assistant", "content": [tool, blob_only, {"type": "text", "text": "blob-after-secret"}]}},
+            {"type": "api-request-blob", "hash": "system", "sessionId": self.session,
+             "message": {"role": "system", "content": "blob-system-secret"}},
+            {"type": "assistant", "isSidechain": True, "cwd": self.project, "uuid": str(uuid.uuid4()),
+             "message": {"content": [{"type": "tool_use", "id": "side-tool", "name": "Bash", "input": {}}]}},
+        ]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        connection, switch_id, target = [str(uuid.uuid4()) for _ in range(3)]
+        request = {"cli_id": self.session, "config": str(self.home / ".claude"), "connection": connection,
+                   "workspace": self.project, "target_cli_id": target, "switch_id": switch_id}
+        channel.save(self.root / connection / "state.json",
+                     {"cli_id": self.session, "config": request["config"], "workspace": self.project, "busy": False})
+        completed = type("Result", (), {"returncode": 0, "stdout": "[]"})()
+        original = path.read_bytes()
+        with patch.object(channel, "active_sessions", return_value=[]), patch.object(channel.subprocess, "run", return_value=completed):
+            result = channel.prepare_account_switch(request)
+        self.assertEqual(Path(result["transcript"]).read_bytes(), original)
+        view = channel.view(self.home / ".claude", self.session)
+        self.assertEqual([turn["prompt"] for turn in view["turns"]], ["perform task"])
+        self.assertEqual(view["turns"][0]["text"], "")
+        self.assertEqual([(item["id"], item["status"]) for item in view["turns"][0]["tools"]], [(tool_id, "completed")])
+        self.assertEqual(view["title"], "perform task")
+        rendered = json.dumps(view)
+        for secret in ("blob-user-secret", "blob-before-secret", "blob-after-secret", "blob-system-secret", "blob-command-secret", "toolu_blob_only", "side-tool"):
+            self.assertNotIn(secret, rendered)
+        workspace, title = channel.history_summary(path)
+        self.assertEqual((workspace, title), (self.project, "perform task"))
+
+        # A tool_result that exists only inside a snapshot does not complete the tool.
+        open_session = str(uuid.uuid4())
+        open_path = self.home / ".claude/projects/project" / (open_session + ".jsonl")
+        open_rows = [
+            {"type": "assistant", "cwd": self.project, "uuid": str(uuid.uuid4()),
+             "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_open", "name": "Bash", "input": {}}]}},
+            {"type": "api-request-blob", "hash": "result-only", "sessionId": open_session,
+             "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_open", "content": "not a turn"}]}},
+        ]
+        open_path.write_text("".join(json.dumps(row) + "\n" for row in open_rows))
+        open_connection, open_switch, open_target = [str(uuid.uuid4()) for _ in range(3)]
+        open_request = {"cli_id": open_session, "config": request["config"], "connection": open_connection,
+                        "workspace": self.project, "target_cli_id": open_target, "switch_id": open_switch}
+        channel.save(self.root / open_connection / "state.json",
+                     {"cli_id": open_session, "config": request["config"], "workspace": self.project, "busy": False})
+        with patch.object(channel, "active_sessions", return_value=[]), patch.object(channel.subprocess, "run", return_value=completed):
+            with self.assertRaisesRegex(ValueError, "历史仍有结果未确认的工具，不能自动接续"):
+                channel.prepare_account_switch(open_request)
+        self.assertFalse((self.root.parent / "cli-account-switches" / open_switch / "history.jsonl").exists())
+
     def test_failure_hook_reports_kind_and_new_turn_clears_it(self):
         payload={"hook_event_name":"StopFailure","session_id":self.session,"error":"rate_limit","error_details":"private upstream diagnostic"}
         with patch.object(channel.sys,"stdin",io.StringIO(json.dumps(payload))):channel.hook(self.session)
@@ -223,20 +289,7 @@ class ChannelTests(unittest.TestCase):
         self.assertNotIn("cage", json.dumps(settings).lower())
         self.assertFalse(any(key.upper().startswith("CAGE_") for key in execute.call_args.args[2]))
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Cage pins the CLI only in its Linux guest")
-    def test_launches_and_session_queries_suppress_background_self_update(self):
-        # #1490: an interrupted background self-update removed the executable.
-        for request in ({"prefix": ["claude"]}, {"prefix": ["claude"], "resume": self.session}):
-            with patch.object(channel, "migrate_cage_policy"), patch.object(channel, "active_session", return_value=False), \
-                    patch.object(channel.os, "execvpe") as execute:
-                channel.launch({"id": str(uuid.uuid4()), **request})
-            self.assertEqual(execute.call_args.args[2].get("DISABLE_AUTOUPDATER"), "1", request)
-        listed = subprocess.CompletedProcess([], 0, "[]", "")
-        with patch.object(channel.subprocess, "run", return_value=listed) as run:
-            channel.running_sessions(str(self.home / ".claude"))
-        self.assertEqual(run.call_args.kwargs["env"]["DISABLE_AUTOUPDATER"], "1")
-
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Cage pins the CLI only in its Linux guest")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "missing CLI diagnostics are specific to the Linux guest")
     def test_missing_cli_is_explained_and_saved_history_stays_readable(self):
         empty = self.home / "no-tools"
         empty.mkdir()
@@ -262,7 +315,7 @@ class ChannelTests(unittest.TestCase):
                 channel.running_sessions(str(self.home / ".claude"))
             self.assertEqual(installing.exception.code, 76)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Cage pins the CLI only in its Linux guest")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "missing CLI diagnostics are specific to the Linux guest")
     def test_missing_cli_exit_status_reaches_the_controller(self):
         empty = self.home / "no-tools"
         empty.mkdir()
@@ -595,8 +648,17 @@ class ChannelTests(unittest.TestCase):
             self.assertTrue(registry.called)
         channel.save(path, state)
         with patch.object(channel, "running_sessions", return_value=[{"sessionId": self.session, "pid": child.pid}]):
-            self.assertTrue(channel.view(config, self.session)["paused"])
-            self.assertTrue(channel.active_session_state(self.session, str(config))["paused"])
+            # waitpid has already reported the stop. On a busy macOS runner,
+            # ps can still answer late or time out once and look like "running".
+            deadline = time.monotonic() + 6
+            observed = None
+            while True:
+                observed = channel.process_status(child.pid)
+                paused = channel.view(config, self.session)["paused"] and channel.active_session_state(self.session, str(config))["paused"]
+                if paused or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+            self.assertTrue(paused, f"stopped pid {child.pid} last process status {observed}")
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX job control")
     def test_paused_manually_reopened_session_blocks_handoff_and_switch(self):

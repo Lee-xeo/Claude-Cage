@@ -77,16 +77,6 @@ class ClaudeMissing(FileNotFoundError):
         super().__init__(CLAUDE_MISSING_MESSAGE)
 
 
-def guest_cli_environment(values):
-    # Cage pins the guest's Claude Code. Its background self-update replaces
-    # the executable in place and, interrupted, leaves none (#1490). Every
-    # managed guest launch and query carries the guard; host platforms keep theirs.
-    env = dict(values)
-    if sys.platform.startswith("linux"):
-        env["DISABLE_AUTOUPDATER"] = "1"
-    return env
-
-
 def missing_cli(error):
     if os.name != "nt" and not shutil.which("claude") and client_runtime()["claude_installing"]():
         # The controller distinguishes this from transport and CLI failures.
@@ -305,6 +295,13 @@ def auto_title_from_row(row):
     return candidate[:40] if candidate.strip() else ""
 
 
+def conversation_turn(row):
+    # Claude Code appends api-request-blob snapshots that repeat message.role
+    # and content, including tool_use blocks that already have a tool_result.
+    # Dialogue state comes only from assistant and user turns.
+    return row.get("type") in ("assistant", "user")
+
+
 def update_tools(turn, role, content):
     if not isinstance(content, list):
         return
@@ -380,6 +377,8 @@ def transcript(path):
             if not key or key in seen:
                 continue
             seen.add(key)
+            if not conversation_turn(row):
+                continue
             message = row.get("message") or {}
             if turns:
                 update_tools(turns[-1], row.get("type"), message.get("content"))
@@ -809,7 +808,7 @@ def active_sessions(session_id, config=""):
 
 
 def running_sessions(config=""):
-    env = guest_cli_environment(os.environ)
+    env = dict(os.environ)
     if config:
         env["CLAUDE_CONFIG_DIR"] = config
     try:
@@ -941,7 +940,7 @@ def prepare_account_switch(request):
     # Any other live worker in this account can represent a background
     # child of the source. The registry does not expose a complete ancestry.
     try:
-        listing = subprocess.run(["claude", "agents", "--json"], env={**guest_cli_environment(os.environ), "CLAUDE_CONFIG_DIR": str(config)},
+        listing = subprocess.run(["claude", "agents", "--json"], env={**os.environ, "CLAUDE_CONFIG_DIR": str(config)},
                                  capture_output=True, text=True, timeout=10)
     except FileNotFoundError as error:
         missing_cli(error)
@@ -1002,6 +1001,8 @@ def prepare_account_switch(request):
         # project; history from an unrelated project is still refused.
         if row.get("cwd") and not workspace_within(row["cwd"], workspace):
             raise ValueError("历史项目与当前项目不一致")
+        if not conversation_turn(row):
+            continue
         blocks = (row.get("message") or {}).get("content", [])
         if not isinstance(blocks, list):
             continue
@@ -1173,9 +1174,6 @@ def launch(request):
     connection = identifier(request["id"])
     folder = ROOT / connection
     os.environ["LOGIN_CONNECTION"] = connection
-    # New, resumed and account-switched sessions, direct or through the
-    # account helper, all inherit the guard from this process.
-    os.environ.update(guest_cli_environment({}))
     folder.mkdir(parents=True, exist_ok=True, mode=PRIVATE_MODE)
     prefix = request["prefix"]
     if os.name == "nt":

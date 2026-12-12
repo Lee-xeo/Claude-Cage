@@ -2,9 +2,24 @@
 set -euo pipefail
 sudo ln -sf "/usr/share/zoneinfo/$CAGE_TZ" /etc/localtime
 printf '%s\n' "$CAGE_TZ" | sudo tee /etc/timezone >/dev/null
-if ! locale -a | tr '[:upper:]' '[:lower:]' | grep -qx "${CAGE_LOCALE,,}" && ! locale -a | grep -q "${CAGE_LOCALE%%.*}.utf8"; then
-  printf '%s UTF-8\n' "$CAGE_LOCALE" | sudo tee -a /etc/locale.gen >/dev/null
-  sudo locale-gen >/dev/null
+# Match the generated name from locale -a exactly, then check that libc
+# can load the configured locale. locale-gen can succeed without it.
+cage_locale_available() {
+  local available
+  available=$(LC_ALL=C locale -a 2>/dev/null) || return 1
+  grep -qxF "${CAGE_LOCALE%%.*}.utf8" <<< "$available" || return 1
+  LC_ALL=C python3 -I -c 'import locale, sys; locale.setlocale(locale.LC_ALL, sys.argv[1])' "$CAGE_LOCALE" 2>/dev/null
+}
+if ! cage_locale_available; then
+  if ! grep -qxF "$CAGE_LOCALE UTF-8" /etc/locale.gen 2>/dev/null; then
+    printf '%s UTF-8\n' "$CAGE_LOCALE" | sudo tee -a /etc/locale.gen >/dev/null
+  fi
+  sudo env LC_ALL=C locale-gen >/dev/null
+  if ! cage_locale_available; then
+    printf 'Guest locale %s unavailable after locale-gen. Expected %s in locale -a and a locale libc can load.\n' \
+      "$CAGE_LOCALE" "${CAGE_LOCALE%%.*}.utf8" >&2
+    exit 1
+  fi
 fi
 sudo install -d -m 0755 /etc/workbench
 printf 'TZ=%s\nLANG=%s\nLC_ALL=%s\nBROWSER=/usr/local/bin/xdg-open\n' "$CAGE_TZ" "$CAGE_LOCALE" "$CAGE_LOCALE" | sudo tee /etc/workbench/environment >/dev/null
