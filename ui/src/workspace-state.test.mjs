@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   isClientProjectPath,
+  canCollapseBrowserHeaders,
   mergeBrowserTabs,
   mergeTabs,
   orderedProjects,
@@ -15,6 +16,16 @@ import {
   tabName,
   togglePinnedProject,
 } from "./workspace-state.mjs";
+
+test("compact headers require an opt-in and keep both panes' notices visible", () => {
+  const web = { kind: "web" }, editor = { kind: "editor" };
+  assert.equal(canCollapseBrowserHeaders(false, [web], false), false);
+  assert.equal(canCollapseBrowserHeaders(true, [web, editor], false), true);
+  assert.equal(canCollapseBrowserHeaders(true, [web], true), false);
+  for (const notice of [{ incognito: true }, { login: true }, { resumeAuthorization: true }, { kind: "browser-settings" }]) {
+    assert.equal(canCollapseBrowserHeaders(true, [web, { ...web, ...notice }], false), false);
+  }
+});
 
 test("tabName translates the default Claude sign-in title and preserves custom titles", () => {
   const title = "Claude 账号登录";

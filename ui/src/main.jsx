@@ -85,6 +85,7 @@ import {
   mergeTabs,
   mergeBrowserTabs,
   shouldShowBrowserError,
+  canCollapseBrowserHeaders,
 } from "./workspace-state.mjs";
 import { SafetyPanel, interruptionReason } from "./safety";
 import { SafetyChecklistContext, SafetyMessage } from "./safety-message";
@@ -195,6 +196,8 @@ function App() {
     [browserTabLayout, setBrowserTabLayout] = useState(
       readLocal(clientStorageKey("cage-browser-tab-layout"), "horizontal"),
     ),
+    [compactBrowser, setCompactBrowser] = useState(() =>
+      readLocal(clientStorageKey("cage-browser-compact"), false) === true),
     [selectedProject, setSelectedProject] = useState(""),
     [savedProjectOrder, setSavedProjectOrder] = useState(() =>
       readLocal(clientStorageKey("cage-sidebar-project-order"), {})),
@@ -2347,7 +2350,7 @@ function App() {
                       sidebarButton={sidebarButton(paneSide(webPanes[0]?.id))}
                       onSelect={select} onClose={closeTab} onRename={renameTab} onPin={pinTab} onReorder={reorder}
                       onNew={newPage} />}
-                    <div className="browser-headers">{webPanes.map(tab =>
+                    <div className="browser-headers" data-compact={canCollapseBrowserHeaders(compactBrowser, webPanes, busy)}>{webPanes.map(tab =>
                       <div key={paneSide(tab.id) || "single"} className="browser-header-cell" data-focused={active === tab.id}
                         onPointerDownCapture={() => focusHeader(tab)} onFocusCapture={() => focusHeader(tab)}>
                         {browserHeader(tab)}
@@ -2359,6 +2362,7 @@ function App() {
                         key={`${liveBrowser.id}:${browserSettingsRevision}`} tab={liveBrowser} tabs={tabs}
                         currentHome={settings.browser_home_url} layout={browserTabLayout}
                         onLayoutChange={value => persist("cage-browser-tab-layout", value, setBrowserTabLayout)}
+                        compact={compactBrowser} onCompactChange={value => persist("cage-browser-compact", value, setCompactBrowser)}
                         onSectionChange={openBrowserSettings}
                         onSaved={next => setSettings(previous => ({ ...previous, ...next }))}
                         onInternal={openInternalPage} onOpenPage={openSettingsPageResult} onConfirm={confirm} />}

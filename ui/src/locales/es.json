@@ -1329,6 +1329,8 @@
   "标签名称": "Nombre de la pestaña",
   "标签操作": "Acciones de pestaña",
   "标签栏布局": "Diseño de la barra de pestañas",
+  "紧凑模式": "Modo compacto",
+  "自动收起顶部工具栏。将指针移到内容区顶部或聚焦地址栏即可展开。": "Oculta la barra superior automáticamente. Para mostrarla, mueve el puntero al borde superior de la página o enfoca la barra de direcciones.",
   "标签页": "Pestañas",
   "标识符": "Identificador",
   "核对实际配置、浏览器身份和图形能力。结果用于排查不一致，不作为物理设备或匿名性认证。": "Comprueba la configuración real, la identidad del navegador y las capacidades gráficas. El resultado sirve para detectar incoherencias; no certifica un dispositivo físico ni el anonimato.",

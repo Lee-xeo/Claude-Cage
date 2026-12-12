@@ -3635,6 +3635,38 @@ svg {
 .browser-headers { display: flex; min-width: 0; background: var(--chrome); }
 .browser-header-cell { flex: 1; min-width: 0; }
 .browser-header-cell:first-child:has(+ .browser-header-cell) { flex: 0 0 var(--split-left); }
+/* Keep the hot edge in the layout and let the controls overlay the page.
+ * Revealing them must not resize the guest or move a split's pointer target.
+ * Keyboard focus can still reach the address bar and the tab strip. */
+@media (hover: hover) and (pointer: fine) {
+  .browser-headers[data-compact="true"] {
+    position: relative;
+    z-index: 5;
+    flex: none;
+    height: 6px;
+    align-items: flex-start;
+    background: var(--chrome);
+  }
+  .browser-headers[data-compact="true"]::before {
+    content: "";
+    position: absolute;
+    inset: 2px 0;
+    width: 36px;
+    margin-inline: auto;
+    border-radius: 2px;
+    background: var(--muted);
+  }
+  .browser-headers[data-compact="true"] > .browser-header-cell {
+    opacity: 0;
+    pointer-events: none;
+    box-shadow: var(--shadow-md);
+  }
+  .browser-headers[data-compact="true"]:is(:hover, :has(:focus-visible, input:focus, [aria-expanded="true"], .is-dragging)) > .browser-header-cell,
+  body:has([data-browser-dialog], .workspace-tab-menu) .browser-headers[data-compact="true"] > .browser-header-cell {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
 /* The paired headers keep the same physical left/right order as the browser view. */
 html[dir="rtl"] .browser-headers:has(.browser-header-cell + .browser-header-cell) { direction: ltr; }
 html[dir="rtl"] .browser-header-cell { direction: rtl; }

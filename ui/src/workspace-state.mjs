@@ -6,6 +6,13 @@ export function readLocal(key, fallback) {
   }
 }
 
+// Both sides of a browser split share one header row. Keep authorization,
+// private-window notices and operation progress visible across the whole row.
+export function canCollapseBrowserHeaders(enabled, panes, busy) {
+  return enabled && !busy && panes.length > 0 &&
+    panes.every(tab => !tab.incognito && !tab.login && !tab.resumeAuthorization && tab.kind !== "browser-settings");
+}
+
 export function orderedTabs(tabs, saved) {
   const order = saved.order || [];
   return [...tabs].sort((a, b) => {
