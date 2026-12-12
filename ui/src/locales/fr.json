@@ -1,4 +1,6 @@
 {
+  "隐藏 Claude 账号名和邮箱": "Masquer les noms et adresses e-mail des comptes Claude",
+  "请先显示账号名以确认接续账号。": "Affichez les noms pour confirmer le compte de reprise.",
   "browser.ssh.forward": "Échec de la connexion au navigateur : l’environnement est joint, mais le composant navigateur n’a pas accepté la redirection ; il est peut-être encore en cours de démarrage ou arrêté. Attendez la fin du démarrage de l’environnement, puis reconnectez le navigateur ; si l’échec persiste, redémarrez l’environnement.",
   "browser.ssh.host_key": "Échec de la connexion au navigateur : la clé d’hôte SSH de l’environnement n’a pas été validée. Relancez la vérification de l’environnement dans les paramètres ; si l’échec persiste, exportez un paquet de diagnostic.",
   "browser.ssh.auth": "Échec de la connexion au navigateur : l’environnement a refusé l’authentification SSH. Relancez la vérification de l’environnement dans les paramètres ou redémarrez-le ; si l’échec persiste, exportez un paquet de diagnostic.",
