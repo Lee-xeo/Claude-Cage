@@ -1256,7 +1256,7 @@ func (s *Server) requestStop(w http.ResponseWriter, r *http.Request, logout bool
 		return
 	}
 	initiator := requestInitiator(r)
-	for _, name := range []string{cage.InstanceName(s.profile, s.environmentDir()), "base-building"} {
+	for _, name := range []string{cage.InstanceName(s.profile, s.environmentDir()), vmname.Building} {
 		if owner := cage.InstanceJobID(filepath.Join(s.profile, "state"), name); owner != "" {
 			_ = cage.RequestJobStop(s.profile, owner)
 		}

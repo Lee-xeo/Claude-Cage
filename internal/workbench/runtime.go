@@ -634,15 +634,9 @@ func (s *Server) stopEnvironment() (returned error) {
 		}
 	}()
 	s.setMessage("正在停止 Cage 环境…")
-	if explicitStop || s.jobs.snapshot().Kind == "storage" {
-		stopBuild, err := s.baseBuildNeedsStop()
-		if err != nil {
+	if (explicitStop || s.jobs.snapshot().Kind == "storage") && !containerenv.Configured(s.profile) {
+		if err := s.stopBaseBuild(); err != nil {
 			return err
-		}
-		if stopBuild {
-			if err := s.runCage("stop", "--keep-proxy", baseBuildInstance); err != nil {
-				return err
-			}
 		}
 	}
 	if client, err := s.gateClient(); err == nil {
@@ -684,23 +678,26 @@ func (s *Server) stopEnvironment() (returned error) {
 // Only the trusted path under this profile's state is read.
 const baseBuildInstance = vmname.Building
 
-// baseBuildNeedsStop decides whether an explicit stop or storage operation
-// must also stop the reserved base-building instance. A record owned by a
-// Workbench job is stopped as before. A setup started outside a Workbench job
-// records no job ID (#1702); its hostagent is stopped only when the record's
-// PID is still the recorded process. The PID itself is never signalled: the
-// named stop leaves the disk for a later setup to continue. Container
-// profiles keep the job-owned behavior only.
-func (s *Server) baseBuildNeedsStop() (bool, error) {
+// The named stop keeps the image for a subsequent setup. Check the owner
+// again before reporting success or allowing the proxy to be stopped.
+func (s *Server) stopBaseBuild() error {
 	state := filepath.Join(s.profile, "state")
-	if containerenv.Configured(s.profile) {
-		return cage.InstanceJobID(state, baseBuildInstance) != "", nil
-	}
-	running, jobID, err := cage.InstanceOwnerRunning(state, baseBuildInstance)
+	running, _, err := cage.InstanceOwnerRunning(state, baseBuildInstance)
 	if err != nil {
-		return false, fmt.Errorf("无法确认首次准备留下的基础环境构建实例是否仍在运行，未停止环境：%w", err)
+		return fmt.Errorf("无法确认首次准备实例 %s 是否仍在运行：%w", baseBuildInstance, err)
 	}
-	return running || jobID != "", nil
+	if !running {
+		return nil
+	}
+	if err := s.runCage("stop", "--keep-proxy", baseBuildInstance); err != nil {
+		return fmt.Errorf("停止首次准备实例 %s 失败：%w", baseBuildInstance, err)
+	}
+	if running, _, err := cage.InstanceOwnerRunning(state, baseBuildInstance); err != nil {
+		return fmt.Errorf("无法确认首次准备实例 %s 已停止：%w", baseBuildInstance, err)
+	} else if running {
+		return fmt.Errorf("首次准备实例 %s 仍在运行，请重试停止环境", baseBuildInstance)
+	}
+	return nil
 }
 
 // untrackedBaseBuild describes a verified running base-building hostagent no
