@@ -7,9 +7,11 @@ import crabIcon from "./claude-account-crab.svg";
 import "./claude-accounts.css";
 import { activeInterfaceLanguage, translate, useTranslation } from "./interface-language.mjs";
 import { localizeBackendMessage } from "./backend-message.mjs";
+import { AccountPrivacyToggle, accountCaption, useAccountPrivacy } from "./account-privacy";
 
 // Ordinary reads never start an upstream usage query.
 export function useClaudeAccounts() {
+  const hideNames = useAccountPrivacy();
   const [registry, setRegistry] = useState(null);
   const [error, setError] = useState("");
   const generation = useRef(0);
@@ -37,7 +39,7 @@ export function useClaudeAccounts() {
     }
   }, []);
   useEffect(() => { load(); return () => { generation.current++; }; }, [load]);
-  return { accounts: registry?.accounts ?? null, detected: registry?.detected,
+  return { hideNames, accounts: registry?.accounts ?? null, detected: registry?.detected,
     detectionStatus: registry?.detection_status, detectionError: registry?.detection_error,
     usageRunning: registry?.usage_panel_running, usageUnavailable: registry?.usage_unavailable_reason,
     scheduling: registry?.scheduling || {mode:"balanced",switch_policy:"ask"}, loginNotice: registry?.login_notice, error, load };
@@ -227,18 +229,20 @@ function UsageRefreshControl({ profile, usage, disabled }) {
 
 function DetectedProfile({ profile, usageEnvironment, busy, join, perform, change }) {
   const tr = useTranslation();
+  const hideNames = useAccountPrivacy();
+  const caption = hideNames ? tr("普通终端账号") : profile.email;
   const usage = useUsageCheck(profile, usageEnvironment, perform, change);
-  return <article className="claude-profile claude-detected" aria-label={profile.email}>
+  return <article className="claude-profile claude-detected" aria-label={caption}>
     <div className="claude-profile-heading">
       <span className="claude-profile-avatar" aria-hidden="true"><img src={crabIcon} alt="" /></span>
       <div className="claude-profile-identity">
         <div className="claude-profile-name">
-          <h4 title={profile.email}>{profile.email}</h4>
+          <h4 title={caption}>{caption}</h4>
           {profile.plan && <span className="claude-profile-plan">{profile.plan}</span>}
         </div>
         <div className="claude-profile-meta">
           <span className="claude-profile-status">{tr("普通终端 · 已发现，未加入")}</span>
-          {profile.organization && <span className="claude-profile-email" title={profile.organization}>{profile.organization}</span>}
+          {!hideNames && profile.organization && <span className="claude-profile-email" title={profile.organization}>{profile.organization}</span>}
         </div>
       </div>
     </div>
@@ -281,11 +285,6 @@ function ProfileNotices({ notices }) {
 
 const accountNumber = number => "#" + String(number).padStart(2, "0");
 
-function accountCaption(profile) {
-  const label = profile.label || profile.email;
-  return profile.number ? `${accountNumber(profile.number)} ${label}` : label;
-}
-
 function AccountNameForm({ profile, busy, perform, change }) {
   const tr = useTranslation();
   const [draft, setDraft] = useState(null);
@@ -317,7 +316,9 @@ function ProfileCard({ proxySources, desktopNetwork, profile, index, total, reor
   const [label, setLabel] = useState("");
   const [group, setGroup] = useState(profile.handoff_group || "");
   useEffect(() => { setGroup(profile.handoff_group || ""); }, [profile.handoff_group]);
-  const displayName = profile.label || profile.email;
+  const hideNames = useAccountPrivacy();
+  const caption = accountCaption(profile, hideNames, tr);
+  const displayName = hideNames ? caption : profile.label || profile.email;
   const fromTerminal = profile.source === "default";
   const isDraft = !fromTerminal && !profile.email && ["pending", "signed_out", "duplicate"].includes(profile.status);
   const savedLabel = label.trim() || profile.email;
@@ -341,7 +342,7 @@ function ProfileCard({ proxySources, desktopNetwork, profile, index, total, reor
   const dropPos = dragState?.overId === profile.id && dragState.fromId !== profile.id ? dragState.position : undefined;
   return <article
     className={`claude-profile${canDrag ? " is-reorderable" : ""}${isDragging ? " is-dragging" : ""}`}
-    aria-label={accountCaption(profile)}
+    aria-label={caption}
     data-enabled={profile.enabled}
     data-drop-position={dropPos}
     draggable={canDrag}
@@ -374,7 +375,7 @@ function ProfileCard({ proxySources, desktopNetwork, profile, index, total, reor
       )}
       <span className="claude-profile-avatar" aria-hidden="true"><img src={crabIcon} alt="" /></span>
       <div className="claude-profile-identity">
-        {renaming ? <form className="claude-profile-rename" onSubmit={(e) => {
+        {renaming && !hideNames ? <form className="claude-profile-rename" onSubmit={(e) => {
           e.preventDefault();
           perform(async () => { await change({ action: "update", id: profile.id, label: savedLabel }); setRenaming(false); });
         }}>
@@ -382,17 +383,17 @@ function ProfileCard({ proxySources, desktopNetwork, profile, index, total, reor
           <button disabled={busy || !savedLabel} aria-label={tr("保存备注")}><Check size={15} /></button>
           <button type="button" disabled={busy} onClick={() => setRenaming(false)}>{tr("取消")}</button>
         </form> : <div className="claude-profile-name">
-          <h4 title={accountCaption(profile)}>{accountCaption(profile)}</h4>
+          <h4 title={caption}>{caption}</h4>
           {profile.plan && <span className="claude-profile-plan">{profile.plan}</span>}
           {active > 0 && <span className="claude-profile-active-chip" title={active + " " + tr("个终端仍在运行")}>{active} {tr("运行中")}</span>}
-          <button type="button" className="icon-button claude-profile-edit" disabled={busy} aria-label={tr("修改 {0} 的备注", (displayName))}
+          {!hideNames && <button type="button" className="icon-button claude-profile-edit" disabled={busy} aria-label={tr("修改 {0} 的备注", (displayName))}
             title={tr("账号备注")}
-            onClick={() => { setLabel(profile.label === profile.email ? "" : profile.label || ""); setRenaming(true); }}><Pencil size={13} /></button>
+            onClick={() => { setLabel(profile.label === profile.email ? "" : profile.label || ""); setRenaming(true); }}><Pencil size={13} /></button>}
         </div>}
         <div className="claude-profile-meta">
           <span className="claude-status-pill" data-ready={!profile.code_unlinked && profile.status === "ready"} title={codeStatusTitle}>{profile.code_unlinked ? codeStatusTitle : "Code"}</span>
           <span className="claude-status-pill" data-ready={profile.desktop_status === "ready"} title={desktopStatusTitle}>Desktop</span>
-          {profile.email && (profile.email !== displayName || profile.organization) && <span className="claude-profile-email" title={[profile.email, profile.organization].filter(Boolean).join(" · ")}>
+          {!hideNames && profile.email && (profile.email !== displayName || profile.organization) && <span className="claude-profile-email" title={[profile.email, profile.organization].filter(Boolean).join(" · ")}>
             {[profile.email !== displayName && profile.email, profile.organization].filter(Boolean).join(" · ")}
           </span>}
         </div>
@@ -403,10 +404,10 @@ function ProfileCard({ proxySources, desktopNetwork, profile, index, total, reor
         <span className="claude-switch-track" aria-hidden="true" />
       </label>
     </div>
-    <p className="claude-profile-command">
+    {!hideNames && <p className="claude-profile-command">
       <span>{tr(profile.name ? "终端" : "账号命令名")}</span>
       {profile.name ? <code dir="ltr">cage {profile.name}</code> : <span>{tr("未设置")}</span>}
-    </p>
+    </p>}
     <ProfileUsage quota={profile.quota} state={usage.state} />
     {hasRoutingConfig && !configOpen && (
       <div className="claude-config-chips">
@@ -426,10 +427,10 @@ function ProfileCard({ proxySources, desktopNetwork, profile, index, total, reor
       <div className="claude-profile-config">
         <dl className="claude-account-details">
           {!!profile.number && <div><dt>{tr("Cage 编号")}</dt><dd><bdi>{accountNumber(profile.number)}</bdi></dd></div>}
-          <div><dt>{tr("Cage ID")}</dt><dd><code dir="ltr">{profile.id}</code></dd></div>
-          <div><dt>{tr("Claude 邮箱")}</dt><dd>{profile.email ? <bdi>{profile.email}</bdi> : "—"}</dd></div>
+          {!hideNames && <div><dt>{tr("Cage ID")}</dt><dd><code dir="ltr">{profile.id}</code></dd></div>}
+          {!hideNames && <div><dt>{tr("Claude 邮箱")}</dt><dd>{profile.email ? <bdi>{profile.email}</bdi> : "—"}</dd></div>}
         </dl>
-        <AccountNameForm profile={profile} busy={busy} perform={perform} change={change} />
+        {!hideNames && <AccountNameForm profile={profile} busy={busy} perform={perform} change={change} />}
         {desktopNetwork && <label className="claude-config-field"><span>{tr("账号出口")}</span>
           <InlineSelect aria-label={displayName + " " + tr("的代理节点")}
             value={profile.proxy_node_id || (profile.desktop_dedicated_network ? "legacy" : "")} disabled={busy}
@@ -608,7 +609,7 @@ export function ClaudeAccountsPanel({ proxySources, desktopNetwork, store, runni
   };
   const cancelDraft = async (profile) => {
     const last = accounts.length === 1;
-    if (await onConfirm({ title: translate("撤销添加「{0}」？", profile.label),
+    if (await onConfirm({ title: translate("撤销添加「{0}」？", store.hideNames ? accountCaption(profile, true, tr) : profile.label),
       body: last
         ? "这是列表中的最后一个账号。撤销后，新建 Claude 终端会沿用环境原有的登录。虚拟机中的资料会保留。"
         : "此账号会从列表中移除，虚拟机中的资料会保留。",
@@ -618,7 +619,7 @@ export function ClaudeAccountsPanel({ proxySources, desktopNetwork, store, runni
   };
   const removeAccount = async (profile, anchor) => {
     const last = accounts.length === 1;
-    const displayName = profile.label || profile.email;
+    const displayName = store.hideNames ? accountCaption(profile, true, tr) : profile.label || profile.email;
     const hasIsolatedDesktop = Boolean(profile.desktop_instance_id && profile.desktop_instance_id !== "default");
     await onConfirm({
       title: translate("删除账号「{0}」？", displayName),
@@ -654,6 +655,7 @@ export function ClaudeAccountsPanel({ proxySources, desktopNetwork, store, runni
         )}
       </div>
       <div className="claude-toolbar-actions">
+        <AccountPrivacyToggle />
         <button type="button" className={`claude-scheduling-trigger ${schedulingOpen ? "open" : ""}`} aria-expanded={schedulingOpen} onClick={() => setSchedulingOpen(!schedulingOpen)}>
           <SlidersHorizontal size={14} />
           <span>{store.scheduling.mode === "sequential" ? tr("顺序优先") : tr("均衡分配")}</span>
