@@ -134,6 +134,9 @@ func TestProxyRouteAPIIsAtomicAndSurvivesRefresh(t *testing.T) {
 			if job.Error != "" {
 				t.Fatal(job.Error)
 			}
+			if !strings.Contains(job.Message, "启动 Cage 环境后完成联网检查") || !job.SettingsSaved {
+				t.Fatalf("an applied chain without a running VM must report the pending check: %+v", job)
+			}
 			break
 		}
 		if time.Now().After(deadline) {

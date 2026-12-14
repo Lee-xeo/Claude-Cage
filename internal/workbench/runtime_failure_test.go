@@ -234,6 +234,7 @@ func TestRunCageExplainsCommonFailure(t *testing.T) {
 		{"Error: QEMU 启动失败：cannot set up guest memory 'pc.ram': Cannot allocate memory\nError: Failed to start base VM", "虚拟机内存分配失败。" + guestMemoryFailureHint(runtime.GOOS)},
 		{"qemu[stderr]: cannot set up guest memory 'pc.ram'\nDriver stopped due to error: exit status 1", "虚拟机内存分配失败"},
 		{"Error: " + cage.WindowsStartupMemoryLow, "释放内存后重试"},
+		{"Error: " + (cage.HostMemory{Physical: 2560 << 20, Commit: 19046 << 20, CommitKnown: true}).StartupShortfall().Error(), "内存上限 2 GiB 并保存，但电脑可能会卡顿"},
 		{"Error: " + cage.WindowsCommitLow + "（本次瞬时采样：可用物理内存 17.8 GiB，系统提交余量（提交上限减已提交量）2.1 GiB）", cage.WindowsCommitLow + "。" + windowsCommitLowHint},
 		{"curl: (28) Operation timed out", "超时"},
 		{"E: No space left on device", "空间不足"},

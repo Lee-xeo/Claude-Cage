@@ -958,12 +958,8 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.url === "/audit") {
-      if (typeof input.timezone !== "string" || input.timezone.length > 128) {
-        const invalid = classifyAuditFailure(new Error("诊断时区无效"));
-        res.writeHead(invalid.status);
-        res.end(JSON.stringify({ error: invalid.error, stage: invalid.stage, code: invalid.code }));
-        return;
-      }
+      if (typeof input?.timezone !== "string" || !input.timezone || input.timezone.length > 128)
+        throw new Error("诊断时区无效");
       // Settings-only monitoring reads the profile. It does not need to run
       // while a user tab is still being created; that race is what times the
       // sample out and looks like a timezone failure.
@@ -972,20 +968,9 @@ const server = http.createServer(async (req, res) => {
           () => openingTargets > 0,
           (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         );
-        if (stillOpening) {
-          const busy = classifyAuditFailure(Object.assign(new Error("tab open"), { code: "browser_busy" }));
-          res.writeHead(busy.status);
-          res.end(JSON.stringify({ error: busy.error, stage: busy.stage, code: busy.code }));
-          return;
-        }
+        if (stillOpening) throw Object.assign(new Error("tab open"), { code: "browser_busy" });
       }
-      try {
-        res.end(JSON.stringify(await auditBrowser(auditCDP, auditExclusions, input.network === true, input.timezone, input.device === true)));
-      } catch (error) {
-        const failure = classifyAuditFailure(error);
-        res.writeHead(failure.status);
-        res.end(JSON.stringify({ error: failure.error, stage: failure.stage, code: failure.code }));
-      }
+      res.end(JSON.stringify(await auditBrowser(auditCDP, auditExclusions, input.network === true, input.timezone, input.device === true)));
       return;
     }
     const result = await mutate(async () => {
@@ -1178,13 +1163,12 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ code: "disk_full" }));
       return;
     }
-    // This catch serves every route, not only /audit. A CDP command that
-    // timed out means the controller did not answer, so it is 503 here as
-    // well as on /audit. Other failures stay HTTP 400 with their own message.
-    const timeout = classifyAuditFailure(error);
-    if (timeout.code === "cdp_timeout") {
-      res.writeHead(timeout.status);
-      res.end(JSON.stringify({ error: timeout.error, stage: timeout.stage, code: timeout.code }));
+    // Readiness and body parsing can fail before the audit route is reached.
+    // Do not echo JSON parse errors: they may quote part of the request.
+    const failure = classifyAuditFailure(error);
+    if (req.url === "/audit" || (req.url === "/health" && !ready) || failure.code === "cdp_timeout") {
+      res.writeHead(failure.status);
+      res.end(JSON.stringify({ error: failure.error, stage: failure.stage, code: failure.code }));
       return;
     }
     res.writeHead(400);

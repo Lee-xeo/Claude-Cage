@@ -289,6 +289,44 @@ class ChannelTests(unittest.TestCase):
         self.assertNotIn("cage", json.dumps(settings).lower())
         self.assertFalse(any(key.upper().startswith("CAGE_") for key in execute.call_args.args[2]))
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "missing CLI diagnostics are specific to the Linux guest")
+    def test_missing_cli_is_explained_and_saved_history_stays_readable(self):
+        empty = self.home / "no-tools"
+        empty.mkdir()
+        self.history(self.session, self.project, [{"type": "user", "message": {"content": "kept across the update"}}])
+        (self.home / ".claude/sessions").mkdir(parents=True)
+        with patch.dict(os.environ, {"PATH": str(empty)}), patch.dict(channel.client_runtime(), {"claude_installing": lambda: False}):
+            with self.assertRaises(channel.ClaudeMissing) as raised:
+                channel.running_sessions(str(self.home / ".claude"))
+            self.assertEqual(str(raised.exception), channel.CLAUDE_MISSING_MESSAGE)
+            # Discovery and opening surface it; the controller maps the exit.
+            with self.assertRaises(channel.ClaudeMissing):
+                channel.discover({"accounts": ["default"], "workspaces": [self.project]})
+            # A new terminal says the same instead of a bare "No such file".
+            with patch.object(channel, "migrate_cage_policy"), self.assertRaises(channel.ClaudeMissing):
+                channel.launch({"id": str(uuid.uuid4()), "prefix": ["claude"]})
+            # The saved transcript stays readable without the CLI.
+            item = channel.view(self.home / ".claude", self.session)
+            self.assertEqual([turn["prompt"] for turn in item["turns"]], ["kept across the update"])
+            self.assertFalse(item["running"])
+        # While the installer holds its lock the existing notice still applies.
+        with patch.dict(os.environ, {"PATH": str(empty)}), patch.dict(channel.client_runtime(), {"claude_installing": lambda: True}):
+            with self.assertRaises(SystemExit) as installing:
+                channel.running_sessions(str(self.home / ".claude"))
+            self.assertEqual(installing.exception.code, 76)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "missing CLI diagnostics are specific to the Linux guest")
+    def test_missing_cli_exit_status_reaches_the_controller(self):
+        empty = self.home / "no-tools"
+        empty.mkdir()
+        request = {"accounts": ["default"], "workspaces": [self.project]}
+        self.history(self.session, self.project, [{"type": "user", "message": {"content": "kept"}}])
+        result = subprocess.run([sys.executable, "-I", str(source), "discover", json.dumps(request)],
+                                env={**self.env, "PATH": str(empty)}, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, channel.CLAUDE_MISSING_EXIT, result.stderr)
+        self.assertIn(channel.CLAUDE_MISSING_MESSAGE, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_launch_adds_bound_directories_as_literal_arguments(self):
         directory = self.home / "backend ' $literal"
         directory.mkdir()
@@ -837,6 +875,24 @@ class ChannelTests(unittest.TestCase):
         self.assertFalse(child.parent.parent.exists())
         self.assertTrue(other.exists())
         self.assertEqual(project_file.read_text(), "project content")
+
+    def test_purge_finishes_terminal_session_that_never_wrote_history(self):
+        # Claude Code writes <id>.jsonl only after the first turn. A terminal
+        # opened and closed without a conversation leaves only its channel.
+        config = channel.config_directory("default").resolve()
+        (config / "projects").mkdir(parents=True)
+        state = self.root / str(uuid.uuid4()) / "state.json"
+        channel.save(state, {"cli_id": self.session, "config": str(config), "workspace": self.project, "closed": True})
+        request = {"cli_id": self.session, "account": "default", "workspace": self.project, "expect_history": True}
+        other = self.home / "other-config"
+        (other / "projects").mkdir(parents=True)
+        with patch.object(channel, "active_session", return_value=False):
+            # The channel proves only its own config; another one still fails.
+            with self.assertRaisesRegex(ValueError, "未找到原始会话"):
+                channel.purge_session({**request, "config": str(other)})
+            self.assertEqual(channel.purge_session(request), {"ok": True})
+            self.assertEqual(channel.purge_session(request), {"ok": True})
+        self.assertFalse(state.parent.exists())
 
     def test_only_cage_default_policy_is_migrated(self):
         policy = self.home / "managed-settings.json"

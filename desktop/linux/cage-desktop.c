@@ -1129,7 +1129,7 @@ static gboolean start_smoke(gpointer data) {
         "stage='status';const stateResponse=await fetch('/api/status',scoped);const state=await stateResponse.json();"
         "stage='settings';const settingsResponse=await fetch('/api/settings',scoped);await settingsResponse.json();"
         "const root=document.getElementById('root');"
-        "const rendered=!!root&&root.innerText.trim().length>40&&root.querySelectorAll('button').length>3;"
+        "const rendered=window.devicePixelRatio>0&&window.innerWidth>0&&window.innerHeight>0&&!!root&&root.innerText.trim().length>40&&root.querySelectorAll('button').length>3;"
         "const success=rendered&&accountResponse.ok&&account.unlocked===true&&stateResponse.ok&&settingsResponse.ok&&native.supported===false&&update.phase==='manual'&&unauthenticatedBridgeDenied&&storageMarkerMatched;"
         "return {success,nativeBridgeReady:true,authenticated:accountResponse.ok,accountUnlocked:account.unlocked===true,"
         "workbenchRendered:rendered,workbenchReadyAcknowledged:true,statusReceived:stateResponse.ok,settingsReceived:settingsResponse.ok,unauthenticatedBridgeDenied,"
@@ -1796,6 +1796,15 @@ static void create_window(void) {
     g_signal_connect(app.window, "notify::scale-factor", G_CALLBACK(display_scale_changed), NULL);
     GtkSettings *gtk_settings = gtk_settings_get_default();
     g_object_get(gtk_settings, "gtk-application-prefer-dark-theme", &app.initial_dark, NULL);
+    /* Without XSettings, WebKitGTK can use the negative "unset" DPI as
+     * a device scale. Keep any existing desktop or screen resolution. */
+    gint xft_dpi = -1;
+    g_object_get(gtk_settings, "gtk-xft-dpi", &xft_dpi, NULL);
+    GdkScreen *screen = gtk_widget_get_screen(app.window);
+    if (xft_dpi <= 0 && screen && gdk_screen_get_resolution(screen) <= 0) {
+        g_object_set(gtk_settings, "gtk-xft-dpi", 96 * 1024, NULL);
+        gdk_screen_set_resolution(screen, 96.0);
+    }
     g_signal_connect(gtk_settings, "notify::gtk-xft-dpi", G_CALLBACK(display_scale_changed), NULL);
     GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(app.window), layout);

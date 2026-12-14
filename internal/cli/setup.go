@@ -437,6 +437,12 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 	if os.Getenv("CLAUDE_CAGE_CONFIG") != "" {
 		previous, err := b.Get(ctx, building)
 		resume = err == nil && previous != nil
+		// Begun by another build of agent-vm (#1653): its driver would not
+		// start this disk. Built again, as when not resuming.
+		if resume && previous.DiskFromOtherDriver() {
+			fmt.Fprintf(e.io.Stderr, "The unfinished base VM has a %s disk the %s driver cannot start: building it again.\n", previous.DiskFormat, previous.VMType)
+			resume = false
+		}
 	}
 	if !resume && !e.deleteVM(ctx, building) {
 		return 1
@@ -519,6 +525,7 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 	// The choices as export lines, then the script, on stdin. Without them it
 	// installs the default set.
 	fmt.Fprintln(e.io.Stdout, "Installing packages inside VM...")
+	fmt.Fprintln(log, "Installing packages inside VM...")
 	if !windowed(func(w io.Writer) error {
 		code, err := b.Shell(ctx, building, vm.ShellOpts{Args: []string{"bash", "-l"},
 			Stdin: strings.NewReader(cageInstallEnv() + in.exports() + agentvm.SetupScript), Stdout: w, Stderr: w})
@@ -539,10 +546,14 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 			// Cage owns this script and its Bash functions. A guest's default
 			// login shell must not change their syntax or reserved variables.
 			shell = "bash"
+			// Write the stage before entering the guest so it survives a
+			// killed caller. Avoid recording custom script content or paths.
+			fmt.Fprintln(log, "Starting second-stage guest setup")
 		}
 		code, err := b.Shell(ctx, building, vm.ShellOpts{Args: []string{shell, "-l"},
 			Stdin: strings.NewReader(env.StripCR(user)), Stdout: e.io.Stdout, Stderr: e.io.Stderr})
 		if err != nil || code != 0 {
+			fmt.Fprintln(log, "Second-stage guest setup failed")
 			fmt.Fprintln(e.io.Stderr, "Error: Custom setup script failed.")
 			stopBase()
 			return 1
@@ -550,6 +561,7 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 	}
 
 	// Ready only once stopped: Lima clones only a stopped instance.
+	fmt.Fprintln(log, "Guest setup complete. Stopping base-building...")
 	if !e.stopVM(ctx, building) {
 		fmt.Fprintf(e.io.Stderr, "Error: the new base VM is set up but did not stop: 'agent-vm stop %s', then 'agent-vm setup' again. The base from before is untouched.\n", building)
 		return 1

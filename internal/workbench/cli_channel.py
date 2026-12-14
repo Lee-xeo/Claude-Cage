@@ -64,6 +64,28 @@ def terminate_cli(pid, force=False):
         return _platform["terminate_cli"](pid, force)
     return os.kill(int(pid), signal.SIGKILL if force else signal.SIGTERM)
 
+# Exit status when the guest has no runnable Claude Code and no installer holds
+# its lock; the controller shows CLAUDE_MISSING_MESSAGE, localized (#1490).
+CLAUDE_MISSING_EXIT = 77
+CLAUDE_MISSING_MESSAGE = "未找到官方 Claude Code CLI，可能是后台自动更新中断。请在“版本与组件”中点击“更新环境工具”重新安装；会话历史已保留"
+
+
+class ClaudeMissing(FileNotFoundError):
+    # A FileNotFoundError, so a reader that tolerates a missing CLI (a session
+    # view) keeps showing the saved history.
+    def __init__(self):
+        super().__init__(CLAUDE_MISSING_MESSAGE)
+
+
+def missing_cli(error):
+    if os.name != "nt" and not shutil.which("claude") and client_runtime()["claude_installing"]():
+        # The controller distinguishes this from transport and CLI failures.
+        raise SystemExit(76)
+    if sys.platform.startswith("linux"):
+        raise ClaudeMissing() from error
+    raise error
+
+
 ROOT = Path(_controller_context["CAGE_CLI_STATE_ROOT"]) if os.name == "nt" else (Path.home() / ".local/share/cage" if not os.path.lexists(Path.home() / ".local/share/workbench") and (Path.home() / ".local/share/cage").is_dir() else Path.home() / ".local/share/workbench") / "cli-channels"
 PROMPT_LIMIT = 32 << 10
 REPLY_LIMIT = 128 << 10
@@ -791,11 +813,8 @@ def running_sessions(config=""):
         env["CLAUDE_CONFIG_DIR"] = config
     try:
         listing = subprocess.run(["claude", "agents", "--json"], env=env, capture_output=True, text=True, timeout=10)
-    except FileNotFoundError:
-        if os.name != "nt" and not shutil.which("claude") and client_runtime()["claude_installing"]():
-            # The controller distinguishes this from transport and CLI failures.
-            raise SystemExit(76)
-        raise
+    except FileNotFoundError as error:
+        missing_cli(error)
     if listing.returncode != 0:
         raise ValueError("无法检查原会话是否仍在运行")
     return [row for row in json.loads(listing.stdout) if live(row.get("pid"))]
@@ -920,7 +939,11 @@ def prepare_account_switch(request):
             save(ROOT / connection / "state.json", state)
     # Any other live worker in this account can represent a background
     # child of the source. The registry does not expose a complete ancestry.
-    listing = subprocess.run(["claude", "agents", "--json"], env={**os.environ, "CLAUDE_CONFIG_DIR": str(config)}, capture_output=True, text=True, timeout=10)
+    try:
+        listing = subprocess.run(["claude", "agents", "--json"], env={**os.environ, "CLAUDE_CONFIG_DIR": str(config)},
+                                 capture_output=True, text=True, timeout=10)
+    except FileNotFoundError as error:
+        missing_cli(error)
     if listing.returncode != 0:
         raise ValueError("无法确认后台任务，未切换账号")
     agents = json.loads(listing.stdout)
@@ -1080,7 +1103,10 @@ def purge_session(request):
             raise ValueError("会话历史与已授权项目不一致")
         if path.is_symlink():
             verified_links[str(path)] = str(path.readlink())
-    if not paths and request.get("expect_history") and not receipt.exists():
+    # Claude Code writes no transcript before the first turn. This guest's own
+    # channel for the session under this config proves the config is right,
+    # so an empty terminal session has nothing left to verify.
+    if not paths and request.get("expect_history") and not receipt.exists() and not connection_for(session_id, config)[0]:
         raise ValueError("当前账号配置中未找到原始会话，请核对主机配置后重试")
     # The SDK's delete_session removes the transcript and its sibling session
     # directory. Keep a content-free receipt so a lost response can be retried.
@@ -1245,7 +1271,13 @@ def launch(request):
     # Managed account wrappers need their private launch state until they reach
     # the official executable; the ordinary direct launch crosses that boundary here.
     managed = len(request["prefix"]) == 5 and request["prefix"][3] == "run"
-    os.execvpe(args[0], args, os.environ if managed else _runtime["environment"](os.environ))
+    try:
+        os.execvpe(args[0], args, os.environ if managed else _runtime["environment"](os.environ))
+    except FileNotFoundError as error:
+        if args[0] != "claude":
+            raise
+        # The terminal shows this instead of a bare "No such file" for claude.
+        missing_cli(error)
 
 
 def rpc(request):
@@ -1482,4 +1514,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main() or 0)
+    try:
+        sys.exit(main() or 0)
+    except ClaudeMissing as error:
+        print(str(error), file=sys.stderr, flush=True)
+        sys.exit(CLAUDE_MISSING_EXIT)

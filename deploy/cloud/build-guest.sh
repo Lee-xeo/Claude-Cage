@@ -89,7 +89,8 @@ read -r cage_cpu_quota cage_cpu_period < "/sys/fs/cgroup$cage_parent/cpu.max"
 }
 cage_network_id=$(engine network create --label "cn.cage.image-build=$cage_build_id" "$cage_network")
 mkdir "$cage_stage/context"
-cp deploy/cloud/Dockerfile.guest deploy/cloud/restore-apt-sources.sh internal/cage/apt-bootstrap.sh "$cage_stage/context/"
+cp deploy/cloud/Dockerfile.guest deploy/cloud/restore-apt-sources.sh "$cage_stage/context/"
+cat internal/cage/apt-lock.sh internal/cage/apt-bootstrap.sh > "$cage_stage/context/apt-bootstrap.sh"
 DOCKER_BUILDKIT=0 engine build --cgroup-parent "$cage_slice" --network "$cage_network" \
   "${cage_base_args[@]}" --file "$cage_stage/context/Dockerfile.guest" --tag "$cage_base" "$cage_stage/context" > "$cage_stage/base-build.log" 2>&1
 cage_container_id=$(engine create --name "$cage_builder" --label "cn.cage.image-build=$cage_build_id" \
@@ -128,10 +129,13 @@ test ! -e /home/cage/.claude/.credentials.json
 test ! -e /home/cage/.claude.json
 test ! -e /home/cage/.claude-cage/account.json
 sh /usr/local/lib/cage-image-restore-sources
-systemctl stop ssh cage-audio.socket cage-audio.service
+systemctl stop ssh
+# systemctl stop exits 5 when a unit is not loaded; only that status is
+# ignored (#1596).
+systemctl stop audio-output.socket audio-output.service || [ $? -eq 5 ]
 systemctl stop systemd-journald@cage.service systemd-journald@cage.socket systemd-journald-dev-log@cage.socket 2>/dev/null || true
 systemctl stop systemd-journald.service systemd-journald.socket systemd-journald-dev-log.socket systemd-journald-audit.socket 2>/dev/null || true
-if systemctl is-active --quiet ssh cage-audio.socket cage-audio.service systemd-journald@cage.service; then exit 1; fi
+if systemctl is-active --quiet ssh audio-output.socket audio-output.service systemd-journald@cage.service; then exit 1; fi
 rm -f /etc/ssh/ssh_host_* /etc/ssh/cage_authorized_keys
 rm -rf /home/cage/.cache/cage/downloads /home/cage/.cache/mise /home/cage/.npm /home/cage/.config/code-server /home/cage/.config/pulse
 rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /var/log/journal/* /run/log/journal/*

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/deploy/cloud"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -137,7 +138,7 @@ func cloudEntryWithPayloadDir(ctx context.Context, client *ssh.Client, p HostPro
 			arch = "arm64"
 		}
 		if payloadDir == "" {
-			binary, err := os.Executable()
+			binary, err := host.Executable()
 			if err != nil {
 				return nil, err
 			}

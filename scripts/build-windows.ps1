@@ -66,6 +66,7 @@ try {
     try { $actualSdk = (& $dotnet '--version' | Select-Object -Last 1) }
     catch { throw "Install .NET SDK $sdk from global.json before building. $($_.Exception.Message)" }
     if ($actualSdk -ne $sdk) { throw "Expected .NET SDK $sdk from global.json; found $actualSdk." }
+    if ($IsWindows) { Assert-WindowsCSharpCompiler $dotnet $sdk }
     foreach ($module in @('.', 'tools/tailnet')) {
         Push-Location $module
         try {
@@ -77,7 +78,7 @@ try {
     $qemuBuilt = & (Join-Path $PSScriptRoot 'build-qemu-windows.ps1') -DependencyCache $DependencyCache -UseFingerprintCache
     Invoke-BuildTool $node @('scripts/bundle-cloud-kit.mjs', '--prefetch')
     if (-not $SkipUI) {
-        Invoke-BuildTool $tools['npm'] @('--prefix', 'ui', 'ci', '--no-audit', '--no-fund')
+        Invoke-BuildTool $tools['npm'] @('--prefix', 'ui', 'ci', '--include=dev', '--no-audit', '--no-fund')
         Invoke-BuildTool $tools['npm'] @('run', '--prefix', 'ui', 'build')
     } else {
         Invoke-BuildTool $node @('ui/scripts/verify-build.mjs')

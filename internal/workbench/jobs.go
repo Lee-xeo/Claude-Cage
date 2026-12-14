@@ -20,21 +20,30 @@ const (
 	jobInitiatorSetup   = "setup"
 )
 
+// Detailed node diagnostics stay in proxy.status, out of every status poll.
+type ProxyImportResult struct {
+	SourceID string `json:"source_id"`
+	Imported int    `json:"imported"`
+	Skipped  int    `json:"skipped"`
+}
+
 type Job struct {
-	Canceled           bool           `json:"canceled,omitempty"`
-	NetworkCheckFailed bool           `json:"network_check_failed,omitempty"`
-	SettingsSaved      bool           `json:"settings_saved,omitempty"`
-	SetupProgress      *SetupProgress `json:"setup_progress,omitempty"`
-	ID                 string         `json:"id"`
-	Kind               string         `json:"kind"`
-	Target             string         `json:"target,omitempty"`
-	Initiator          string         `json:"initiator,omitempty"`
-	Running            bool           `json:"running"`
-	Message            string         `json:"message"`
-	Error              string         `json:"error,omitempty"`
-	Recovery           string         `json:"recovery,omitempty"`
-	Workspace          string         `json:"workspace,omitempty"`
-	Log                string         `json:"log,omitempty"`
+	ProxyImport        *ProxyImportResult `json:"proxy_import,omitempty"`
+	ProxyCheckPending  bool               `json:"proxy_check_pending,omitempty"`
+	Canceled           bool               `json:"canceled,omitempty"`
+	NetworkCheckFailed bool               `json:"network_check_failed,omitempty"`
+	SettingsSaved      bool               `json:"settings_saved,omitempty"`
+	SetupProgress      *SetupProgress     `json:"setup_progress,omitempty"`
+	ID                 string             `json:"id"`
+	Kind               string             `json:"kind"`
+	Target             string             `json:"target,omitempty"`
+	Initiator          string             `json:"initiator,omitempty"`
+	Running            bool               `json:"running"`
+	Message            string             `json:"message"`
+	Error              string             `json:"error,omitempty"`
+	Recovery           string             `json:"recovery,omitempty"`
+	Workspace          string             `json:"workspace,omitempty"`
+	Log                string             `json:"log,omitempty"`
 	// SupersededBy names the job that replaced this one; a running job
 	// replaced by a stop is recorded as canceled.
 	SupersededBy string `json:"superseded_by,omitempty"`
@@ -259,6 +268,15 @@ func (m *jobManager) finishLocked(execution *jobExecution, err error) {
 		diagnostics.Log("error", "task", fmt.Sprintf("%s: %v; cause=%v", m.state.Kind, err, errors.Unwrap(err)))
 	default:
 		m.state.Message = "已完成"
+		if m.state.Kind == "proxy" {
+			m.state.ProxyImport = execution.proxyImport
+			m.state.ProxyCheckPending = execution.proxyCheckPending
+			if r := m.state.ProxyImport; r != nil && r.Skipped > 0 {
+				m.state.Message = fmt.Sprintf("已导入 %d 个节点，跳过 %d 个", r.Imported, r.Skipped)
+			} else if m.state.ProxyCheckPending {
+				m.state.Message = "节点已应用；启动 Cage 环境后完成联网检查"
+			}
+		}
 		diagnostics.Log("info", "task", m.state.Kind+" completed")
 	}
 }
@@ -374,6 +392,9 @@ type jobExecution struct {
 	pauseVersion    uint64
 	log             *diagnostics.Stream
 	progressUpdated time.Time
+	// The running operation sets these. Only publish them on successful completion.
+	proxyImport       *ProxyImportResult
+	proxyCheckPending bool
 }
 
 func (e *jobExecution) message(message string) {

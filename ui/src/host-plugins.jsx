@@ -430,17 +430,20 @@ export function PluginPagesNav({ pages, selected, floatingOpen = [], desktopRunn
     const isSelected = !page.floating && selected === page.key;
     const isFloatingOpen = page.floating && floatingOpen.includes(page.key);
     if (page.kind === "desktop-app") {
-      const isRunning = Boolean(desktopRunning[page.key]);
+      const isRunning = !page.unsupported && Boolean(desktopRunning[page.key]);
       return (
         <div key={page.key} className={`account-desktop-row ${isSelected ? "active" : ""}`}>
           <button
             className="sidebar-link"
             aria-current={isSelected ? "page" : undefined}
             onClick={() => onOpen(page)}
-            aria-label={tr("打开 {0}", (page.title))}
+            disabled={page.unsupported}
+            title={page.unsupported ? tr("此环境不支持") : undefined}
+            aria-label={page.unsupported ? undefined : tr("打开 {0}", page.title)}
           >
             <PluginPageIcon key={page.icon} src={page.icon} />
             {page.title}
+            {page.unsupported && <small>{tr("此环境不支持")}</small>}
             {isRunning ? <span className="account-desktop-status" aria-hidden="true">●</span> : null}
           </button>
           {isRunning && onDesktopStop && (

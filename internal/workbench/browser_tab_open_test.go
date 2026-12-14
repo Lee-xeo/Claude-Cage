@@ -135,6 +135,13 @@ func TestTabOpenKeepsEgressWhenBrowserControlBlips(t *testing.T) {
 			wantReason: "浏览器控制暂时无响应",
 		},
 		{
+			name:       "audit command failure while a tab is opening",
+			status:     500,
+			body:       `{"error":"浏览器检测未能完成","stage":"attach_target","code":"internal"}`,
+			opening:    true,
+			wantReason: "HTTP 500",
+		},
+		{
 			name:       "unclassified failure while a tab is opening",
 			status:     400,
 			body:       `{"error":"secret-token"}`,

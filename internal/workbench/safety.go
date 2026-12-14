@@ -72,6 +72,7 @@ type guestObservation struct {
 	PublicDNSAnswered   bool               `json:"public_dns_answered"`
 	PrivateFile         string             `json:"private_file"`
 	SharedFile          bool               `json:"shared_file"`
+	SharedFileStatus    string             `json:"shared_file_status,omitempty"`
 	Egress              networkObservation `json:"egress"`
 	DNS                 networkObservation `json:"dns"`
 
@@ -103,6 +104,10 @@ func (s *Server) gateClient() (*cage.GateClient, error) {
 }
 
 func (s *Server) publishGate(state cage.GateStatus) {
+	s.publishGateWithWait(state, "")
+}
+
+func (s *Server) publishGateWithWait(state cage.GateStatus, wait string) {
 	s.mu.Lock()
 	old := s.safety.Gate
 	if old != nil && old.RunID == state.RunID && old.Epoch > state.Epoch {
@@ -110,6 +115,11 @@ func (s *Server) publishGate(state cage.GateStatus) {
 		return
 	}
 	event := s.observeInterruptionLocked(old, state)
+	// A concurrent status poll can publish the same closure first. Attach
+	// its reason to the accepted incident without racing a later transition.
+	if wait != "" && state.Mode == cage.GateClosed && s.safety.interruption != nil {
+		s.safety.interruption.Wait = wait
+	}
 	s.safety.Gate = &state
 	if state.Mode == cage.GateOpen && state.Report != nil {
 		s.safety.Report = state.Report
@@ -118,8 +128,11 @@ func (s *Server) publishGate(state cage.GateStatus) {
 			s.safety.Error = ""
 			s.safety.monitorError = ""
 			s.exitProbeError = ""
-			s.proxyNetworkLost = false
-			s.proxyNetworkRetry = time.Time{}
+			s.clearProxyOutageLocked()
+			// A fresh grant supersedes any recovery promise queued for the
+			// previous closure. Leaving it behind makes a later sleep/wake
+			// lease expiry think a recovery is already scheduled and skip it.
+			s.recovery = networkRecovery{}
 		}
 	}
 	s.mu.Unlock()
@@ -300,7 +313,7 @@ func (s *Server) safetyCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) pauseNetwork(w http.ResponseWriter, r *http.Request) {
-	if err := s.pauseNetworkNow("已手动暂停外网；离线终端和文件仍可使用"); err != nil {
+	if err := s.revokeNetwork("已手动暂停外网；离线终端和文件仍可使用", true, true); err != nil {
 		requestError(w, err)
 		return
 	}
@@ -312,13 +325,21 @@ func (s *Server) pauseNetworkNow(reason string) error {
 }
 
 func (s *Server) revokeNetworkNow(reason string, pause bool) error {
+	return s.revokeNetwork(reason, pause, false)
+}
+
+// manual marks the user's own pause request, the only caller that may treat a
+// stopped environment without a gate record as already paused.
+func (s *Server) revokeNetwork(reason string, pause, manual bool) error {
 	var intentErr error
+	var generation uint64
 	s.mu.Lock()
 	if pause {
 		s.safety.interruption = nil
 		s.recovery = networkRecovery{}
 		s.networkPaused = true
 		s.safety.pauseVersion++
+		generation = s.safety.pauseVersion
 		intentErr = s.saveNetworkIntentLocked(true)
 	}
 	if s.checkCancel != nil {
@@ -332,6 +353,9 @@ func (s *Server) revokeNetworkNow(reason string, pause bool) error {
 	defer s.safetyOp.Unlock()
 	client, err := s.gateClient()
 	if err != nil {
+		if manual && pause && intentErr == nil && errors.Is(err, os.ErrNotExist) && s.pausedWithoutEnvironment(generation) {
+			return nil
+		}
 		return errors.Join(intentErr, err)
 	}
 	state, err := client.Close(context.Background(), reason)
@@ -339,6 +363,31 @@ func (s *Server) revokeNetworkNow(reason string, pause bool) error {
 		s.publishGate(state)
 	}
 	return errors.Join(intentErr, err)
+}
+
+// pausedWithoutEnvironment reports whether a saved pause has no gate to close.
+// It requires the pause to be the current intent, no lifecycle operation that
+// could start the environment, an authoritative stopped state and a still
+// absent gate record. A failed status probe is not a stopped environment:
+// vmRunning collapses such failures to false. The caller holds safetyOp.
+func (s *Server) pausedWithoutEnvironment(generation uint64) bool {
+	// Jobs take op before safetyOp, so never wait for it here.
+	if !s.op.TryLock() {
+		return false
+	}
+	defer s.op.Unlock()
+	s.mu.Lock()
+	current := !s.closing && s.networkPaused && s.networkIntentError == "" && s.safety.pauseVersion == generation
+	s.mu.Unlock()
+	// An admitted job may not hold op yet.
+	if !current || s.busy() {
+		return false
+	}
+	if running, err := controllerVMState(s.profile); err != nil || running {
+		return false
+	}
+	_, err := s.gateClient()
+	return errors.Is(err, os.ErrNotExist)
 }
 
 func (s *Server) safetyExport(w http.ResponseWriter, r *http.Request) {
@@ -364,6 +413,42 @@ func boundaryProbeInput(port int, nonce, privateFile, sharedFile, challenge stri
 
 func filesystemBoundaryVerified(layout bool, boundary guestObservation, data, challenge string) bool {
 	return layout && boundary.PrivateFile == "unreachable" && boundary.SharedFile && data == challenge+":guest"
+}
+
+// filesystemBoundaryFailure separates a share that disappeared from a share
+// whose scope is wrong. A missing probe, while the configured mount is still
+// confined, is an unmount: the guest never saw the file the host just wrote.
+// A mount layout or a readable private directory is a scope error.
+func filesystemBoundaryFailure(layout bool, boundary guestObservation, data, challenge string) (evidence, remedy string) {
+	const (
+		scopeEvidence     = "挂载范围不符合预期"
+		scopeRemedy       = "检查共享目录；不要共享主目录或 Cage 配置目录"
+		unmountedEvidence = "基础共享已脱挂：客机看不到宿主刚写入的共享探针，期间写入会落在环境自己的磁盘上"
+		unmountedRemedy   = "请先保存工作，停止环境后重新启动以重新挂载；本次检查不会重启正在运行的环境"
+	)
+	switch {
+	case !layout:
+		return scopeEvidence, scopeRemedy
+	case boundary.PrivateFile == "readable":
+		return "宿主私有目录探针可读", "不要共享主目录、Cage 配置目录或包含配置的上级目录"
+	case shareUnmounted(boundary, data, challenge):
+		return unmountedEvidence, unmountedRemedy
+	case boundary.PrivateFile != "unreachable":
+		return "宿主私有目录探针未能确认不可读", "重新检测；不要共享主目录或 Cage 配置目录"
+	case boundary.SharedFileStatus == "readonly":
+		return "共享探针可见但客机无法写入", "确认共享目录可写后重新检测"
+	default:
+		return "共享读写探针未完成往返", "确认共享目录仍挂载且可写后重新检测"
+	}
+}
+
+func shareUnmounted(boundary guestObservation, data, challenge string) bool {
+	if boundary.SharedFileStatus == "missing" {
+		return true
+	}
+	// A probe that does not name a status still shows an unmount when the
+	// guest neither sees nor rewrites the file the host just created.
+	return boundary.SharedFileStatus == "" && !boundary.SharedFile && data == challenge
 }
 
 func (s *Server) guestObservation(ctx context.Context, input map[string]any) (guestObservation, error) {
@@ -1154,7 +1239,8 @@ func (s *Server) runSafetyCheck() (returned error) {
 		if filesystemBoundaryVerified(shares, boundary, string(sharedData), challenge) {
 			set("filesystem_boundary", cage.CheckPassed, "共享读写探针往返成功；宿主私有目录探针不可读；环境基础共享目录与明确打开的项目使用受目录约束的传输，项目内允许 Git 读写", "")
 		} else {
-			set("filesystem_boundary", cage.CheckFailed, "共享读写、私有目录探针或挂载范围未符合预期", "检查共享目录；不要共享主目录或 Cage 配置目录")
+			evidence, remedy := filesystemBoundaryFailure(shares, boundary, string(sharedData), challenge)
+			set("filesystem_boundary", cage.CheckFailed, evidence, remedy)
 		}
 		if after.PolicyVerified && networkLayout && after.Configuration == cfg.Fingerprint() && !boundary.PublicConnected && after.Counters.TCPDenied > state.Counters.TCPDenied {
 			set("egress_policy", cage.CheckPassed, "运行中策略检查符合预期；未配置额外网卡；检查期间的公网 TCP 请求被 环境外网络层拒绝", "")
@@ -1441,7 +1527,8 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 		recheckClosed := state.Reason == "检查或监测授权已到期"
 		if state.Mode == cage.GateClosed && recheckClosed && state.Report != nil {
 			s.mu.Lock()
-			pending := s.recovery.RunID != ""
+			pending := s.recovery.RunID == state.RunID && s.recovery.Epoch == state.Epoch &&
+				s.recovery.Configuration == state.Configuration && !s.networkPaused
 			s.mu.Unlock()
 			if !pending {
 				s.scheduleNetworkRecovery(state)
@@ -1449,7 +1536,7 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 		}
 		return
 	}
-	var issue string
+	var issue, closeWait string
 	var recoverable bool
 	cfg, err := loadConfig(s.configPath)
 	if err != nil || cfg.Fingerprint() != state.Configuration {
@@ -1458,6 +1545,10 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 	if issue == "" {
 		if err = state.Report.Authorizes(state.RunID, state.Configuration, time.Now()); err != nil {
 			issue = err.Error()
+			// A report that merely aged out is a monitoring boundary, not a
+			// configuration or evidence failure. Let the monitor schedule a
+			// full recheck instead of leaving the gate closed forever.
+			recoverable = errors.Is(err, cage.ErrReportExpired)
 		}
 	}
 	timing.stage("configuration_report")
@@ -1510,7 +1601,10 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 			if probe, ok := errors.AsType[browserProbeError](e); ok {
 				issue += "。原因：" + probe.reason()
 			}
+			timing.detail = browserObservationFailureDetail(s.instanceDir(), e)
+			_ = diagnostics.New(s.profile).Record("warn", "safety-probe", "stage=browser_settings result=observation_failed "+timing.detail)
 			recoverable = true
+			closeWait = "browser_check"
 		} else if mismatch := browserSettingsMismatch(browser, cfg); mismatch != "" {
 			issue = "浏览器配置检查未通过：" + mismatch
 		}
@@ -1518,7 +1612,7 @@ func (s *Server) monitorSafetyWithProbe(probe func(context.Context, cage.Config)
 	if issue != "" {
 		timing.result = "observation_failed"
 	}
-	s.finishSafetyObservation(ctx, client, state, ip, issue, recoverable)
+	s.finishSafetyObservation(ctx, client, state, ip, issue, recoverable, closeWait)
 	timing.stage("finish_observation")
 }
 
@@ -1658,10 +1752,10 @@ func (s *Server) deferTimedOutExitProbe(ctx context.Context, client *cage.GateCl
 
 // Recheck the user operation and configuration at the actual lease write.
 func (s *Server) finishSafetyMonitor(ctx context.Context, client *cage.GateClient, state cage.GateStatus, ip, issue string) {
-	s.finishSafetyObservation(ctx, client, state, ip, issue, false)
+	s.finishSafetyObservation(ctx, client, state, ip, issue, false, "")
 }
 
-func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateClient, state cage.GateStatus, ip, issue string, recoverable bool) {
+func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateClient, state cage.GateStatus, ip, issue string, recoverable bool, wait string) {
 	timing := s.startMonitorTiming()
 	timing.until = state.Until
 	defer s.recordMonitorTiming("renewal", timing)
@@ -1678,7 +1772,7 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 	current, e := loadConfig(s.configPath)
 	if e != nil || current.Fingerprint() != state.Configuration {
 		issue = "运行配置已变化，请重新应用设置"
-		recoverable = false
+		recoverable, wait = false, ""
 	}
 	timing.stage("configuration")
 	if issue != "" {
@@ -1689,7 +1783,7 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 			return
 		}
 		if e == nil {
-			s.publishGate(closed)
+			s.publishGateWithWait(closed, wait)
 			if recoverable {
 				s.scheduleNetworkRecovery(closed)
 			}

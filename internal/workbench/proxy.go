@@ -62,6 +62,7 @@ type proxyInput struct {
 // subscription can contain node credentials and must not be sent to the UI.
 type pendingProxyRefresh struct {
 	jobID, sourceID, sourceURL, revision string
+	localHandle                          string // Only import-local may confirm a snapshot read from the host.
 	updated                              time.Time
 	data                                 []byte
 	usage                                string
@@ -221,7 +222,8 @@ var proxyCoreActions = map[string]bool{"import": true, "import-local": true, "re
 // workbench keep their wording, and translation. Checks against saved sources
 // and nodes stay in changeProxy, which runs serialized with other operations.
 func checkProxyInput(action string, in proxyInput) error {
-	if in.ConfirmRefresh != "" && (action != "refresh" || in.Content != "" || in.URL != "" || in.HostDownload != nil && *in.HostDownload) {
+	if in.ConfirmRefresh != "" && ((action != "refresh" && action != "import-local") ||
+		in.Content != "" || in.URL != "" || in.HostDownload != nil && *in.HostDownload) {
 		return errors.New("确认更新时仅需提供来源 id 和首次更新的作业 confirm_refresh")
 	}
 	switch action {
@@ -370,12 +372,21 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		return err
 	}
 	ctx := s.operationContext()
+	var localHandle string
 	if action == "import-local" {
+		localHandle = in.ID
 		// Resolve the content-bound handle again inside the serialized job.
 		// Never accept a path, subscription URL, or raw node secrets from the UI.
+		confirm := in.ConfirmRefresh
 		in, err = s.localProxyConfig(in.ID)
 		if err != nil {
 			return err
+		}
+		if confirm != "" {
+			// Re-importing a saved local source that dropped a hop of the applied
+			// route is confirmed like a source refresh: the reviewed content of
+			// that job replaces the source and the route is cleared (#1574).
+			action, in = "refresh", proxyInput{ID: in.ID, ConfirmRefresh: confirm}
 		}
 	}
 	if action == "stop" {
@@ -516,7 +527,7 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 			src := p.Sources[index]
 			if in.ConfirmRefresh != "" {
 				pending := s.pendingProxyRefresh
-				if pending == nil || pending.jobID != in.ConfirmRefresh || pending.sourceID != src.ID ||
+				if pending == nil || pending.localHandle != localHandle || pending.jobID != in.ConfirmRefresh || pending.sourceID != src.ID ||
 					pending.sourceURL != src.URL || !pending.updated.Equal(src.Updated) || pending.revision != p.Revision {
 					return errors.New("这次更新的确认已过期，请重新更新来源")
 				}
@@ -573,23 +584,26 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 		}
 		if prunedRelayNodes, err = importSource(in.Name, in.URL, data, in.ID, in.Interval, usage); err != nil {
 			var removed *managedproxy.RouteRemovedError
-			if action == "refresh" && resumeVersion != nil && errors.As(err, &removed) {
+			if (action == "refresh" || action == "import-local") && index >= 0 && resumeVersion != nil && errors.As(err, &removed) {
 				src := p.Sources[index]
 				s.pendingProxyRefresh = &pendingProxyRefresh{
-					jobID: s.jobs.execution().id, sourceID: src.ID, sourceURL: src.URL,
+					localHandle: localHandle, jobID: s.jobs.execution().id, sourceID: src.ID, sourceURL: src.URL,
 					updated: src.Updated, revision: p.Revision, data: data, usage: usage,
 				}
 			}
 			s.proxySourceFailure(in.ID, err)
 			return err
 		}
+		added := p.Sources[len(p.Sources)-1]
+		if index >= 0 && in.ID != "" {
+			added = p.Sources[index]
+		}
+		if resumeVersion != nil {
+			s.jobs.execution().proxyImport = &ProxyImportResult{SourceID: added.ID, Imported: len(added.Nodes), Skipped: len(added.Skipped)}
+		}
 		candidate := p
 		if _, ok := candidate.Find(candidate.Selected); !ok || migrating {
 			// Validate new nodes without switching the saved environment chain.
-			added := p.Sources[len(p.Sources)-1]
-			if index >= 0 && in.ID != "" {
-				added = p.Sources[index]
-			}
 			candidate = p.ForNodeValidation(added.Nodes[0].ID)
 		}
 		if err = validateProxyCore(ctx, s.profile, candidate); err != nil {
@@ -742,8 +756,7 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 	// Only a user request may resume networking, and a later pause wins even
 	// when it arrived while subscription download or core startup was pending.
 	paused := s.networkPaused
-	s.proxyNetworkLost = false
-	s.proxyNetworkRetry = time.Time{}
+	s.clearProxyOutageLocked()
 	s.exitProbeError = ""
 	s.locationError = ""
 	s.location = nil
@@ -768,7 +781,9 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 	if restartVM {
 		return s.startEnvironment(false)
 	}
-	s.setMessage("节点已应用；启动 Cage 环境后完成联网检查")
+	if resumeVersion != nil {
+		s.jobs.execution().proxyCheckPending = true
+	}
 	return nil
 }
 
@@ -861,6 +876,10 @@ func (s *Server) proxyDelay(w http.ResponseWriter, r *http.Request) {
 		}
 		delay, target, err := measureProxyDelay(r.Context(), s.profile, in.NodeID)
 		if err != nil {
+			var failure *managedproxy.DelayFailure
+			if errors.As(err, &failure) {
+				w.Header().Set("X-Cage-Proxy-Delay", failure.Code)
+			}
 			requestError(w, err)
 			return
 		}

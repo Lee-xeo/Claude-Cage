@@ -220,3 +220,47 @@ test("settings audit does not open a new window on unrelated createTarget errors
   assert.equal(calls, 1);
   assert.equal(excluded.size, 0);
 });
+
+test("non-timeout CDP errors identify the settings operation without disclosing page text", async () => {
+  for (const [method, stage] of [["Target.createTarget", "create_target"], ["Target.attachToTarget", "attach_target"], ["Runtime.evaluate", "read_settings"]]) {
+    const b = browser(method, "settings");
+    await assert.rejects(auditBrowser(b.cdp, b.excluded, false, "UTC"), error => {
+      assert.deepEqual(classifyAuditFailure(error), {
+        status: 500, stage, code: "internal", error: "浏览器检测未能完成",
+      });
+      return true;
+    });
+    assert.equal(b.pages.size, 0);
+    assert.equal(b.excluded.size, 0);
+  }
+});
+
+test("readiness and unrecognized errors do not reflect the raw CDP message", () => {
+  const closed = classifyAuditFailure(new Error("no browser is open /home/private token=secret"));
+  assert.equal(closed.status, 503);
+  assert.equal(closed.stage, "readiness");
+  assert.doesNotMatch(JSON.stringify(closed), /private|secret/);
+  for (const name of ["constructor", "__proto__", "toString"]) {
+    assert.equal(classifyAuditFailure(new Error(name)).code, "internal");
+  }
+});
+
+test("an invalid timezone is a bad request, not a renderer failure", async () => {
+  const b = browser();
+  const cdp = async (method, params, ...args) => {
+    if (method !== "Runtime.evaluate") return b.cdp(method, params, ...args);
+    try {
+      return { result: { value: await vm.runInNewContext(params.expression) } };
+    } catch {
+      return { exceptionDetails: {} };
+    }
+  };
+  await assert.rejects(auditBrowser(cdp, b.excluded, false, "Invalid/Zone"), error => {
+    assert.deepEqual(classifyAuditFailure(error), {
+      status: 400, stage: "request", code: "invalid_timezone", error: "诊断时区无效",
+    });
+    return true;
+  });
+  assert.equal(b.pages.size, 0);
+  assert.equal(b.excluded.size, 0);
+});

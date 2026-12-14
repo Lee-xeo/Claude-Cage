@@ -90,6 +90,9 @@ test("device diagnostics translate check labels and preserve observed hardware f
 test("localizeBackendMessage translates ErrLocalProxyNode and dynamic backend errors across all 14 languages", () => {
   const errLocalNode = "本机代理端口不能用作节点。请导入原客户端的具体节点，在 Cage 中按中转到最终出口的顺序重新配置并应用";
   const samples = [
+    "Windows 可用物理内存不足 3 GiB（本次瞬时采样：可用物理内存 2.5 GiB，系统提交余量（提交上限减已提交量）18.6 GiB）。自动模式为 Windows 和虚拟机进程预留 1 GiB。请先关闭占用内存的应用。也可在“计算资源”中手动重新输入内存上限 2 GiB 并保存，但电脑可能会卡顿。",
+    "准备 Debian 13 镜像失败：Windows 可用物理内存不足 3 GiB。自动模式为 Windows 和虚拟机进程预留 1 GiB。请先关闭占用内存的应用。也可在“计算资源”中手动重新输入内存上限 2 GiB 并保存，但电脑可能会卡顿。",
+    "启动环境失败：Windows 可用物理内存不足 3 GiB。自动模式为 Windows 和虚拟机进程预留 1 GiB。请先关闭占用内存的应用。也可在“计算资源”中手动重新输入内存上限 2 GiB 并保存，但电脑可能会卡顿。",
     "Windows 系统提交余量不足 3 GiB（本次瞬时采样：可用物理内存 17.8 GiB，系统提交余量（提交上限减已提交量）2.1 GiB）",
     "启动 Linux 基础环境失败：虚拟机内存分配失败。请关闭占用内存的应用，或在“计算资源”中调低内存上限后重试。",
     "准备 Linux 环境失败：Windows 可用物理内存不足 3 GiB。请关闭占用内存的应用，释放内存后重试。",
@@ -103,6 +106,7 @@ test("localizeBackendMessage translates ErrLocalProxyNode and dynamic backend er
     `没有可导入的节点，已跳过 1 个；第 1 个节点 "warp"：MASQUE 节点暂不支持：Cage 目前不能导入 masque 协议节点，请向服务商获取同一出口的其他协议节点后重新导入`,
     `没有可导入的节点，已跳过 1 个；第 1 个节点 "neo"：Clash Neo 专用的 nexo 协议，Cage 随附的标准 Mihomo 核心无法解析，请向服务商获取同一出口的标准 Mihomo 节点后重新导入`,
     `订阅更新移除或跳过了当前出口或中转节点 "HK-01"：节点未包含在更新中；原配置已保留，请先应用其他节点再更新`,
+    "已导入 18 个节点，跳过 34 个",
     "订阅服务器返回 HTTP 403",
     "测速失败：代理核心返回 HTTP 504",
     "测速失败：节点未载入核心；请先应用节点以载入当前列表",
@@ -119,8 +123,11 @@ test("localizeBackendMessage translates ErrLocalProxyNode and dynamic backend er
     "启动环境失败：代理出口预检未通过，首跳状态未确定，请检查宿主机经物理网卡到首跳节点端口的连接。等待响应超时",
     "恢复联网失败：等待响应超时。请重新检测；仍失败时导出诊断包。",
     "恢复代理连接失败：程序提前结束（退出码 1），未返回可识别的原因。连接恢复后会自动重试，也可手动重新检测。",
+    "恢复代理连接失败：程序提前结束（退出码 1），未返回可识别的原因。 自动重试已停止，请手动重新检测或切换节点。",
     "Claude Code 正在安装或更新，请等待完成后重试",
     "未找到官方 Claude Code CLI，请先在环境中安装后重试",
+    // #1490: the recovery notice after an interrupted background self-update.
+    "未找到官方 Claude Code CLI，可能是后台自动更新中断。请在“版本与组件”中点击“更新环境工具”重新安装；会话历史已保留",
   ];
 
   for (const { id } of languages) {

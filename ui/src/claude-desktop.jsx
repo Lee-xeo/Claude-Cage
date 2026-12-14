@@ -8,6 +8,7 @@ import { BrowserUploads } from "./browser-uploads";
 import { ProjectDialog } from "./project-dialog";
 import { api, nativeAvailable } from "./api";
 import { localizeBackendMessage } from "./backend-message.mjs";
+import { adoptRunningJob, resolveTrackedJob } from "./claude-desktop-job.mjs";
 import { SafetyMessage } from "./safety-message";
 import { RemoteView } from "./views";
 import { useWindowVisibility } from "./window-visibility";
@@ -41,6 +42,7 @@ export function ClaudeDesktop({
   const [submitting, setSubmitting] = useState(false);
   const [jobID, setJobID] = useState("");
   const opened = useRef(false);
+  const seenJob = useRef(false);
   const statusRequest = useRef(null);
   const statusRevision = useRef(0);
   const lastRunning = useRef(null);
@@ -67,12 +69,17 @@ export function ClaudeDesktop({
   const run = async (action) => {
     statusRevision.current++;
     statusRequest.current = null;
+    // A new job has not been observed yet. Keeping seenJob true from the
+    // previous job lets a fast replacement clear jobID before its result
+    // reaches the UI, hiding the error.
+    seenJob.current = false;
     setSubmitting(true);
     setError("");
     try {
       const job = await api(`/claude-desktop/${action}`, {});
       setJobID(job.id);
     } catch (e) {
+      seenJob.current = false;
       setError(e.message);
     } finally {
       setSubmitting(false);
@@ -114,15 +121,23 @@ export function ClaudeDesktop({
     };
   }, [screenVisible, status.vm_running, pollBlocked, status.job?.running]);
   useEffect(() => {
-    if (!jobID || status.job?.id !== jobID || status.job.running) return;
-    setJobID("");
-    if (status.job.error) {
-      setError(status.job.error);
-      return;
+    // Adopt a job that started between two status polls. Without this, a
+    // fast job can finish before its id is observed and jobID stays set.
+    const adopted = adoptRunningJob(jobID, ownJob ? status.job : null);
+    if (adopted !== jobID) {
+      seenJob.current = false;
+      setJobID(adopted);
     }
-    if (status.job.kind === "claude-desktop-install") run("start");
-    else refresh();
-  }, [status.job]);
+  }, [ownJob, status.job?.id, status.job?.running, jobID]);
+  useEffect(() => {
+    const next = resolveTrackedJob(jobID, status.job, seenJob.current);
+    seenJob.current = next.seenJob;
+    if (next.action === "wait" || next.action === "none") return;
+    if (next.error) setError(next.error);
+    setJobID(next.jobID);
+    if (next.action === "start") run("start");
+    else if (next.action === "refresh") void refresh();
+  }, [status.job, jobID]);
   return (
     <section className="claude-desktop-view" aria-label="Claude Desktop">
       {!nativeAvailable() && <BrowserUploads requests={defaultUploads} onStatus={onStatus} />}
