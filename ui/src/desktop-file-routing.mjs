@@ -32,3 +32,48 @@ export function nativeChooserMatches(request, desktops) {
   if (!desktops?.length || !request) return false;
   return desktops.includes(desktopKey(request.desktop));
 }
+
+// Shared payload for /browser/upload-* and /input/files/* actions so plugin and
+// isolated account desktop requests always carry their owning desktop instance ID.
+export function fileInputActionPayload(request) {
+  const target = request.target || "browser";
+  if (target === "browser") return { id: request.id };
+  return {
+    id: request.id,
+    target,
+    ...(request.desktop ? { desktop: request.desktop } : {}),
+  };
+}
+
+// Run one native desktop file chooser flow to completion. Always swallows
+// cleanup cancel errors so the original upload failure reaches the user and the
+// caller marks the request handled instead of re-opening the dialog on retry.
+export async function runNativeDesktopChooser({
+  request,
+  connection,
+  assertConnection,
+  native,
+  api,
+  onStatus,
+}) {
+  const body = fileInputActionPayload({ ...request, target: "desktop" });
+  try {
+    assertConnection(connection);
+    const selection = await native("chooseUploadFiles", { multiple: request.multiple });
+    assertConnection(connection);
+    if (selection.canceled) {
+      await api("/input/files/cancel", body).catch(() => {});
+      return true;
+    }
+    // The upload reaches the broker that the poll recorded as this request's owner.
+    await native("uploadHostFiles", { target: "desktop", id: request.id, selection: selection.fileSelection });
+    await api("/input/files/finish", body);
+    onStatus?.("所选文件已交给应用，请在应用中确认上传结果");
+    return true;
+  } catch (error) {
+    assertConnection(connection);
+    await api("/input/files/cancel", body).catch(() => {});
+    onStatus?.(error.message);
+    return true;
+  }
+}

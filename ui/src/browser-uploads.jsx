@@ -3,6 +3,7 @@ import { api, uploadFile, native, nativeAvailable } from "./api";
 import { Modal } from "./views";
 import { useTranslation } from "./interface-language.mjs";
 import { localizeBackendMessage } from "./backend-message.mjs";
+import { fileInputActionPayload } from "./desktop-file-routing.mjs";
 
 export function BrowserUploads({ requests = [], onStatus }) {
   const tr = useTranslation();
@@ -20,7 +21,7 @@ export function BrowserUploads({ requests = [], onStatus }) {
   if (!request) return null;
   const target = request.target || "browser";
   const action = (name) => target === "browser" ? `/browser/upload-${name}` : `/input/files/${name}`;
-  const body = { id: request.id, ...(target === "browser" ? {} : { target }) };
+  const body = fileInputActionPayload(request);
   const cancel = () => {
     transfer.current?.abort();
     setHidden(request.id);
@@ -57,6 +58,8 @@ export function BrowserUploads({ requests = [], onStatus }) {
       }
       setProgress("正在交给应用…");
       await api(action("finish"), body);
+      setHidden(request.id);
+      setProgress("");
       onStatus("所选文件已交给应用，请在应用中确认上传结果");
     } catch (error) {
       if (!controller.signal.aborted) {
@@ -77,6 +80,7 @@ export function BrowserUploads({ requests = [], onStatus }) {
       await native("uploadHostFiles", { target, id: request.id, selection: selection.fileSelection });
       await api(action("finish"), body);
       setHidden(request.id);
+      setProgress("");
       onStatus("所选文件已交给应用，请在应用中确认上传结果");
     } catch (error) {
       setError(error.message); setProgress("");

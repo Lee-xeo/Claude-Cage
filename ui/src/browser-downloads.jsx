@@ -21,7 +21,7 @@ import {
   runtimeURL,
 } from "./client-context.mjs";
 import { translate, useTranslation } from "./interface-language.mjs";
-import { nativeChooserMatches } from "./desktop-file-routing.mjs";
+import { nativeChooserMatches, runNativeDesktopChooser } from "./desktop-file-routing.mjs";
 
 export function useDownloadNotifications(
   downloads = [],
@@ -131,25 +131,16 @@ export function useDesktopFiles(ready, onStatus, nativeDesktops, windowVisible =
           if (request.directory || (request.kind && request.kind !== "chooser") || handled.has(request.id)) continue;
           // Re-read for each request: the view may change while a chooser is open.
           if (!nativeChooserMatches(request, viewDesktops.current)) continue;
-          const body = { target: "desktop", id: request.id, ...(request.desktop ? { desktop: request.desktop } : {}) };
-          try {
-            assertConnection(connection);
-            const selection = await native("chooseUploadFiles", { multiple: request.multiple });
-            assertConnection(connection);
-            if (selection.canceled) {
-              await api("/input/files/cancel", body);
-            } else {
-              // The upload reaches the broker that the poll recorded as this request's owner.
-              await native("uploadHostFiles", { target: "desktop", id: request.id, selection: selection.fileSelection });
-              await api("/input/files/finish", body);
-              status.current?.("所选文件已交给应用，请在应用中确认上传结果");
-            }
-          } catch (error) {
-            assertConnection(connection);
-            await api("/input/files/cancel", body);
-            status.current?.(error.message);
+          if (await runNativeDesktopChooser({
+            request,
+            connection,
+            assertConnection,
+            native,
+            api,
+            onStatus: (message) => status.current?.(message),
+          })) {
+            handled.add(request.id);
           }
-          handled.add(request.id);
         }
         for (const request of value.opens || []) {
           if (disposed || handled.has(request.id)) continue;
