@@ -66,7 +66,7 @@ func newAudioCompressionStream(t *testing.T, compression bool) *audioCompression
 	s := &Server{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(stream.finished)
-		s.streamAudio(w, r.WithContext(ctx), source)
+		s.streamAudio(w, r.WithContext(ctx), source, true)
 	}))
 	s.origin = server.URL
 	t.Cleanup(func() {
@@ -111,7 +111,7 @@ func newAudioCompressionStream(t *testing.T, compression bool) *audioCompression
 	}
 	_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
 	kind, format, err := ws.ReadMessage()
-	wantFormat := []byte("{\"format\":\"s16le\",\"sample_rate\":48000,\"channels\":2}\n")
+	wantFormat := []byte("{\"format\":\"s16le\",\"sample_rate\":48000,\"channels\":2,\"demand\":true}\n")
 	if err != nil || kind != websocket.TextMessage || !bytes.Equal(format, wantFormat) {
 		t.Fatalf("audio format changed: kind=%d data=%q err=%v", kind, format, err)
 	}
@@ -126,8 +126,7 @@ func (s *audioCompressionStream) writePCM(t *testing.T, data []byte) {
 	t.Helper()
 	result := make(chan error, 1)
 	go func() {
-		_, err := s.writer.Write(data)
-		result <- err
+		result <- writeAudioFrame(s.writer, audioFramePCM, data)
 	}()
 	select {
 	case err := <-result:
@@ -390,7 +389,7 @@ func TestAudioCompressionPreservesOriginBoundary(t *testing.T) {
 			source := &audioClosingReader{PipeReader: reader, closed: make(chan struct{})}
 			defer source.Close()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				s.streamAudio(w, r, source)
+				s.streamAudio(w, r, source, true)
 			}))
 			defer server.Close()
 			s.origin = server.URL
