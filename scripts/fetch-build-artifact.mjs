@@ -40,19 +40,40 @@ function permanentHTTPFailure(code, http) {
   return code === 22 && /^4\d\d$/.test(http) && !["408", "425", "429"].includes(http);
 }
 
+// In restricted Windows token sessions, Schannel AcquireCredentialsHandle fails
+// deterministically before any network handshake; retrying curl cannot recover,
+// so callers (e.g. Get-VerifiedDependency) should fall back immediately (#1371).
+function permanentTLSFailure(code, stderr) {
+  return code === 35 && /\bSEC_E_NO_CREDENTIALS\b|0x8009030e/i.test(stderr ?? "");
+}
+
+// On Windows, system curl.exe uses Schannel and --disable ignores ~/.curlrc.
+// Enable --ssl-revoke-best-effort so proxies that cannot reach CRL/OCSP
+// endpoints do not fail with CRYPT_E_REVOCATION_OFFLINE while keeping TLS
+// verification and online revocation checks intact (#1371).
+export function curlArgs(url, file, resume, platform = process.platform) {
+  return [
+    "--disable", "--fail", "--location", "--max-redirs", "5",
+    "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20",
+    "--speed-limit", "1", "--speed-time", "45",
+    ...(platform === "win32" ? ["--ssl-revoke-best-effort"] : []),
+    ...(resume ? ["--continue-at", "-"] : []), "--output", file,
+    "--write-out", "%{http_code}", url,
+  ];
+}
+
 function curl(url, file, resume) {
   return new Promise((done, reject) => {
-    const child = spawn(curlCommand(), [
-      "--disable", "--fail", "--location", "--max-redirs", "5",
-      "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20",
-      "--speed-limit", "1", "--speed-time", "45",
-      ...(resume ? ["--continue-at", "-"] : []), "--output", file,
-      "--write-out", "%{http_code}", url,
-    ], { stdio: ["ignore", "pipe", "inherit"] });
+    const child = spawn(curlCommand(), curlArgs(url, file, resume), { stdio: ["ignore", "pipe", "pipe"] });
     let http = "";
+    let stderr = "";
     child.stdout.setEncoding("utf8").on("data", chunk => { http += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => {
+      process.stderr.write(chunk);
+      if (stderr.length < 8192) stderr += chunk.slice(0, 8192 - stderr.length);
+    });
     child.once("error", reject);
-    child.once("close", code => done({ code, http }));
+    child.once("close", code => done({ code, http, stderr }));
   });
 }
 
@@ -101,9 +122,9 @@ export async function fetchBuildArtifact(url, expected, destination, transfer = 
     for (let attempt = 1, transfers = 1; attempt <= 4 && transfers <= maxTransfers; attempt++, transfers++) {
       const before = await size(part) ?? 0;
       const resume = before > 0;
-      const { code, http } = await transfer(downloadURL, part, resume);
-      if (permanentHTTPFailure(code, http) && !(resume && http === "416")) {
-        // A missing or forbidden object does not appear on retry.
+      const { code, http, stderr } = await transfer(downloadURL, part, resume);
+      if ((permanentHTTPFailure(code, http) && !(resume && http === "416")) || permanentTLSFailure(code, stderr)) {
+        // A missing/forbidden object or non-recoverable Schannel credential error does not clear on retry.
         throw new Error(`Could not download ${name} (curl exit ${code}, HTTP ${http}).`);
       }
       if (code === 0 || (resume && http === "416")) {

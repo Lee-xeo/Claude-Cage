@@ -4,7 +4,7 @@ import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fetchBuildArtifact, resolveArtifactURL } from "./fetch-build-artifact.mjs";
+import { curlArgs, fetchBuildArtifact, resolveArtifactURL } from "./fetch-build-artifact.mjs";
 
 const content = Buffer.from("verified build input");
 const checksum = createHash("sha256").update(content).digest("hex");
@@ -159,5 +159,52 @@ test("CAGE_GITHUB_MIRROR prefixes only GitHub HTTPS URLs and keeps checksum veri
     return { code: 0, http: "200" };
   }, { mirror: "https://mirror.example.com/" });
   assert.equal(requested, "https://mirror.example.com/" + ghURL);
+  assert.deepEqual(await readFile(destination), content);
+});
+
+test("Windows curl enables best-effort revocation checks while non-Windows omits Schannel flags (#1371)", () => {
+  const winArgs = curlArgs(url, "artifact.part", false, "win32");
+  assert.ok(winArgs.includes("--disable"));
+  assert.ok(winArgs.includes("--ssl-revoke-best-effort"));
+  assert.ok(!winArgs.includes("--continue-at"));
+
+  const winResume = curlArgs(url, "artifact.part", true, "win32");
+  assert.ok(winResume.includes("--ssl-revoke-best-effort"));
+  assert.ok(winResume.includes("--continue-at"));
+
+  for (const platform of ["darwin", "linux"]) {
+    const args = curlArgs(url, "artifact.part", false, platform);
+    assert.ok(!args.includes("--ssl-revoke-best-effort"), `${platform} must not pass Schannel-only flag`);
+  }
+});
+
+test("Windows Schannel SEC_E_NO_CREDENTIALS fails fast without four-attempt retries while transient TLS errors still retry (#1371)", async t => {
+  const { root, destination } = await fixture(t);
+  let permanentCalls = 0;
+  await assert.rejects(fetchBuildArtifact(url, checksum, destination, async () => {
+    permanentCalls++;
+    return {
+      code: 35,
+      http: "000",
+      stderr: "curl: (35) schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS (0x8009030e)",
+    };
+  }), /curl exit 35, HTTP 000/);
+  assert.equal(permanentCalls, 1);
+  assert.deepEqual(await readdir(root), []);
+
+  let transientCalls = 0;
+  await fetchBuildArtifact(url, checksum, destination, async (_url, part) => {
+    transientCalls++;
+    if (transientCalls === 1) {
+      return {
+        code: 35,
+        http: "000",
+        stderr: "curl: (35) schannel: failed to receive handshake, SSL/TLS connection failed",
+      };
+    }
+    await writeFile(part, content);
+    return { code: 0, http: "200", stderr: "" };
+  });
+  assert.equal(transientCalls, 2);
   assert.deepEqual(await readFile(destination), content);
 });
