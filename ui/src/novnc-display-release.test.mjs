@@ -79,6 +79,28 @@ const Log = await import("../vendor/novnc/core/util/logging.js");
 Log.initLogging("none");
 const { default: RFB } = await import("../vendor/novnc/core/rfb.js");
 
+test("a software-rendered workbench never invokes the H.264 probe while normal viewers still check it", async () => {
+  const probes = [];
+  globalThis.VideoDecoder = { isConfigSupported: async ({ codec }) => {
+    probes.push(codec);
+    return { supported: false };
+  } };
+  try {
+    globalThis.cageNativeBridge = Object.freeze({ allowVideoDecoderProbe: false });
+    const safe = await import("../vendor/novnc/core/util/browser.js?software");
+    assert.equal(safe.supportsWebCodecsH264Decode, false);
+    assert.deepEqual(probes, [], "VideoDecoder may terminate the WebKit process before its promise resolves");
+    globalThis.cageNativeBridge = Object.freeze({ allowVideoDecoderProbe: true });
+    await import("../vendor/novnc/core/util/browser.js?accelerated");
+    delete globalThis.cageNativeBridge;
+    await import("../vendor/novnc/core/util/browser.js?standalone");
+    assert.equal(probes.length, 2);
+  } finally {
+    delete globalThis.VideoDecoder;
+    delete globalThis.cageNativeBridge;
+  }
+});
+
 // A raw channel with the properties noVNC checks. Like a WebSocket, it
 // reports a close asynchronously, whichever side closed it.
 class Channel {
