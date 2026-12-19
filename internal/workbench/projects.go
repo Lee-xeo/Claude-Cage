@@ -237,7 +237,9 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	mount := containerenv.NewShareMount(s.profile, guestPath(path))
 	// Stale FUSE mounts can remain after a control-service restart. Only reconnect
 	// this explicitly authorized path, without changing other projects' mounts.
-	prepared, err := s.guest(ctx, mount.Prepare())
+	// Reuse the control session for setup and readiness checks. Only the
+	// confined file stream needs a separate connection per project.
+	prepared, err := s.guestQuick(ctx, mount.Prepare())
 	if err != nil {
 		return errors.New("无法在 Cage 中准备项目目录")
 	}
@@ -267,8 +269,9 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	if err != nil {
 		return err
 	}
+	ready := "mountpoint -q " + shellescape.Quote(guestPath(path)) + " && test \"$(cat " + shellescape.Quote(guestPath(probe.Name())) + ")\" = " + shellescape.Quote(challenge)
 	for {
-		if _, err = s.guest(ctx, "mountpoint -q "+shellescape.Quote(guestPath(path))+" && test \"$(cat "+shellescape.Quote(guestPath(probe.Name()))+")\" = "+shellescape.Quote(challenge)); err == nil {
+		if _, err = s.guestQuick(ctx, ready); err == nil {
 			break
 		}
 		select {
