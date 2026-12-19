@@ -712,7 +712,14 @@ function App() {
     setHome(false);
     if (tab?.kind === "browser-settings") setLayout({ active: id });
     else setActive(id);
-    if (tab?.kind === "terminal") setSelectedProject(tab.workspace);
+    if (tab?.kind === "terminal") {
+      setSelectedProject(tab.workspace);
+      if (focusContent) {
+        // Release the tab on activation. Arrow navigation keeps its focus for F2.
+        if (document.activeElement?.matches('[role="tab"]')) document.activeElement.blur();
+        terminalControls.current.get(id)?.focus();
+      }
+    }
     if (tab && tab.kind !== "terminal") {
       try {
         await api("/browser/activate", { id });
