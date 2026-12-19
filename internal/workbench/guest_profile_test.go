@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
 	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 )
@@ -44,6 +45,30 @@ func TestCreationPreferencesSurviveRetry(t *testing.T) {
 	}
 	if !s.linuxPathHasPrefix("/home/alex/.local/files/a", "/home/cage/.local/files/") || s.linuxPathHasPrefix("/home/cage/.local/files/a", "/home/cage/.local/files/") {
 		t.Fatal("attachment validator did not follow the configured home")
+	}
+}
+
+func TestVenusExtraQEMUArgumentsDoNotPersistGuestProfile(t *testing.T) {
+	if cage.ContainerOnly || runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		t.Skip("Venus requires an x86-64 Linux host")
+	}
+	executable := filepath.Join(t.TempDir(), "qemu-fixture")
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\nexit 99\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QEMU_SYSTEM_X86_64", `"`+executable+`" -no-reboot`)
+	s := &Server{profile: t.TempDir()}
+	if err := s.prepareGuestProfile(&guestprofile.Options{GPUBackend: "venus"}); err == nil || !strings.Contains(err.Error(), "QEMU_SYSTEM_X86_64") {
+		t.Fatalf("expected an explicit QEMU argument error, got %v", err)
+	}
+	if saved, err := guestprofile.Load(s.profile); err != nil || saved != nil {
+		t.Fatalf("unsupported Venus request persisted a profile: %v, %v", saved, err)
+	}
+	if err := s.prepareGuestProfile(&guestprofile.Options{GPUBackend: "default"}); err != nil {
+		t.Fatalf("default profile rejected after failed Venus request: %v", err)
+	}
+	if saved, err := guestprofile.Load(s.profile); err != nil || saved == nil || saved.GPUBackend != "default" {
+		t.Fatalf("default choice was not saved: %v, %v", saved, err)
 	}
 }
 

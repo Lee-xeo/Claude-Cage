@@ -19,7 +19,7 @@
 | WebGL | 保持原生行为 | 可在工作台和手机接续的 Firefox 中关闭 |
 | Canvas 图像读取 | 保持原生行为 | Firefox 不使用旧版的 Canvas 读取开关 |
 | 浏览器图形后端 | 自动使用环境可用设备 | Firefox 自行选择渲染后端 |
-| Linux QEMU 虚拟 GPU | 保持现有设备 | Linux 主机可选择实验性的 VirGL + DRI3，需宿主 GPU、支持 OpenGL 的 QEMU 及支持 `-rendernode` 的 TigerVNC；容器不提供此选项 |
+| Linux QEMU 虚拟 GPU | 保持现有设备 | Linux 主机可选择实验性的 VirGL + DRI3，需宿主 GPU、支持 OpenGL 的 QEMU 及支持 `-rendernode` 的 TigerVNC。x86-64 Linux 主机新建 Debian 13 时也可试用 QEMU Venus。容器不提供此选项 |
 
 名称、设备描述和扩展名称不接受控制字符、引号或脚本片段。尺寸有明确上限。不能通过这些设置注入任意浏览器参数、修改代理、关闭沙箱或开放调试端口。
 
@@ -40,6 +40,8 @@ Lima 从基础模板派生工作实例时使用本环境已经选定的主机名
 Firefox 根据环境中的设备和驱动选择渲染后端。旧配置中的 ANGLE 和 SwiftShader 参数不会传给 Firefox。
 
 Linux 主机的新建虚拟机可额外选择 VirGL：使用 QEMU `egl-headless` 和加速版 virtio GPU，客机通过 Mesa、TigerVNC 的 DRI3 render node 提供 OpenGL 渲染。创建前检查当前用户是否可打开宿主 DRM render 节点；置备时检查客机 `/dev/dri/renderD128`、VNC 参数支持和浏览器账户访问权限，缺少条件会明确失败。不会修改宿主驱动、设备权限或防火墙。该路径未接入 Venus/Gfxstream，不能与 Vulkan 选项组合。驱动仍会报告 VirGL；这不是从显卡型号库中任选一款物理 GPU 的实现。
+
+在 x86-64 Linux 主机上新建 Debian 13 QEMU 环境时，可在“虚拟 GPU”中选择实验性的 QEMU Venus。它需要支持 Vulkan 的宿主驱动、带 Venus 的 QEMU，以及当前账户可读写的 KVM、DMA 缓冲和 DRM 渲染设备。宿主内核至少为 Linux 6.13。Intel 主机至少需要 Linux 6.16 和 QEMU 11.0，以支持 `honor-guest-pat`。`QEMU_SYSTEM_X86_64` 可指定 QEMU 可执行文件；附加参数会使 Venus 预检失败，此时可以继续选择默认虚拟 GPU。Cage 在客机内为工作账户和浏览器账户配置渲染访问。WebGL 开启且后端为自动时，安全检查要求观测到 Vulkan 才确认所选后端。Firefox 自行选择后端，实际渲染路径以检测结果为准。
 
 浏览器保持实际安装版本的原生 UA 与 Client Hints，不拼接随机浏览器版本、操作系统或显卡型号。桌面浏览器的 UA 通常不包含实体主板型号，修改字符串不能提供与该硬件一致的渲染行为。
 
