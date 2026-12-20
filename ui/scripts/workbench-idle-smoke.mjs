@@ -3,7 +3,15 @@ import { createWorkbench } from "./workbench-fixture.mjs";
 
 // A native shell may report an occluded window while the page still has
 // document.visibilityState === "visible". Keep time under the test's control.
+let archivedReads = 0;
 const { browser, page, state, errors } = await createWorkbench({
+  cliRequest: async (route, path) => {
+    if (path === "/cli/sessions") {
+      if (new URL(route.request().url()).searchParams.get("archived") === "true") archivedReads++;
+      return route.fulfill({ json: { sessions: [] } });
+    }
+    return route.fulfill({ json: {} });
+  },
   beforeNavigate: async (page, state) => {
     state.status.ready = state.status.vm_running = true;
     await page.clock.install();
@@ -69,6 +77,22 @@ try {
   const closed = vault().length;
   await Promise.all([page.waitForResponse("**/api/account"), page.clock.fastForward(5000)]);
   assert.equal(vault().length, closed, "closing the last web tab must stop lease renewal");
+  // Hidden windows must also pause archived-session polling and catch up once on return.
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await Promise.all([
+    page.waitForResponse(response => response.url().includes("/api/cli/sessions?archived=true")),
+    page.getByRole("button", { name: "已归档会话", exact: true }).click(),
+  ]);
+  const beforeHidden = archivedReads;
+  assert.ok(beforeHidden >= 1);
+  await visible(false);
+  await Promise.all([page.waitForResponse("**/api/account"), page.clock.fastForward(32000)]);
+  assert.equal(archivedReads, beforeHidden, "hidden archived sessions must not poll");
+  await Promise.all([
+    page.waitForResponse(response => response.url().includes("/api/cli/sessions?archived=true")),
+    visible(true),
+  ]);
+  assert.equal(archivedReads, beforeHidden + 1, "returning to the window catches up once");
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

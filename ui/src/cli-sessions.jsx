@@ -5,6 +5,7 @@ import { InlineSelect } from "./inline-select";
 import "./cli-sessions.css";
 import { activeInterfaceLanguage, translate, useTranslation } from "./interface-language.mjs";
 import { reconcileArchivedBulkConfirm, reconcileSessionSnapshot, retainArchivedSelection, startSessionPolling } from "./cli-session-state.mjs";
+import { useWindowVisibility } from "./window-visibility.js";
 
 export const desktopSessionRequest = (path, options = {}) => api("/cli" + path, options.body, undefined, {}, options);
 export const sessionsChanged = () => window.dispatchEvent(new Event("cage-cli-sessions-changed"));
@@ -60,8 +61,10 @@ export function useCLISessions(enabled, visible) {
   return { sessions, error, loading, refresh, continued };
 }
 
-export function ArchivedSessions({ request = desktopSessionRequest, ready, onRestored }) {
+export function ArchivedSessions({ request = desktopSessionRequest, ready, visible: visibleProp, onRestored }) {
   const tr = useTranslation();
+  const windowVisible = useWindowVisibility();
+  const isVisible = visibleProp === undefined ? windowVisible : Boolean(visibleProp);
   const [sessions, setSessions] = useState(null);
   const [error, setError] = useState("");
   const [readError, setReadError] = useState("");
@@ -78,7 +81,7 @@ export function ArchivedSessions({ request = desktopSessionRequest, ready, onRes
   const [resultMessage, setResultMessage] = useState("");
   const [progress, setProgress] = useState(null);
   useEffect(() => {
-    if (busy) return;
+    if (busy || !isVisible) return;
     return startSessionPolling(signal => request("/sessions?archived=true", { signal }), {
       onResult: result => {
         const list = result.sessions || [];
@@ -94,7 +97,7 @@ export function ArchivedSessions({ request = desktopSessionRequest, ready, onRes
       },
       onError: error => setReadError(error.message),
     });
-  }, [request, revision, busy]);
+  }, [request, revision, busy, isVisible]);
   const change = async (items, operation) => {
     if (busy) return;
     setBusy(true); setError(""); setResultMessage("");
