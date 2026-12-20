@@ -29,7 +29,7 @@
   "本机控制": "Contrôlé depuis cet ordinateur",
   "本机启动的 Claude 正常退出后关闭标签": "Fermer l'onglet de Claude lancé sur cet ordinateur après une sortie normale",
   "默认关闭。停止、断开连接或锁定时保留已结束的标签。": "Désactivé par défaut. Un arrêt, une déconnexion ou un verrouillage conserve l'onglet terminé.",
-"share.unmounted": "Le partage de base est démonté et la machine virtuelle continue de tourner. Enregistrez le travail, arrêtez l'environnement puis relancez-le pour remonter le partage ; les sessions en cours sont interrompues. Il ne redémarre pas tout seul cette fois.",
+  "share.unmounted": "Le partage de base est démonté et la machine virtuelle continue de tourner. Enregistrez le travail, arrêtez l'environnement puis relancez-le pour remonter le partage ; les sessions en cours sont interrompues. Il ne redémarre pas tout seul cette fois.",
   "隐藏 Claude 账号名和邮箱": "Masquer les noms et adresses e-mail des comptes Claude",
   "请先显示账号名以确认接续账号。": "Affichez les noms pour confirmer le compte de reprise.",
   "browser.ssh.forward": "Échec de la connexion au navigateur : l’environnement est joint, mais le composant navigateur n’a pas accepté la redirection ; il est peut-être encore en cours de démarrage ou arrêté. Attendez la fin du démarrage de l’environnement, puis reconnectez le navigateur ; si l’échec persiste, redémarrez l’environnement.",
@@ -3797,5 +3797,7 @@
   "设置已保存，但代理核心未能按所选出口网卡重新绑定，外网保持关闭：{0}": "Réglages enregistrés, mais le cœur du proxy n'a pas pu se lier à la carte de sortie choisie. L'accès externe reste fermé : {0}",
   "{0}（未启用）": "{0} (désactivée)",
   "{0}（无 IPv4）": "{0} (sans IPv4)",
-  "{0}（不存在）": "{0} (absente)"
+  "{0}（不存在）": "{0} (absente)",
+  "待删除会话已变化，已取消批量删除确认，请重新核对当前选择。": "Les sessions à supprimer ont changé ; la confirmation de suppression groupée a été annulée. Vérifiez la sélection actuelle.",
+  "另有 {0} 个会话": "et {0} autres sessions"
 }

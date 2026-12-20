@@ -204,7 +204,7 @@ export function ArchivedSessions({ request = desktopSessionRequest, ready, visib
         return <article className="archived-session" key={session.id}>
           <div className="archived-session-row">
             <ArchiveSelection items={[session]} selected={selected} onToggle={toggleSelection} disabled={busy}
-              label={session.worktree ? tr("选择会话 {0}（{1}）", title, tr("工作树 {0}", session.worktree)) : tr("选择会话 {0}", title)} />
+              label={tr("选择会话 {0}", session.worktree ? `${title} · ${tr("工作树 {0}", session.worktree)}` : title)} />
             <div className="archived-session-title">
               <div className="archived-session-heading">
                 <h4>{title}</h4>
