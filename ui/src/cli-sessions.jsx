@@ -4,7 +4,7 @@ import { api } from "./api";
 import { InlineSelect } from "./inline-select";
 import "./cli-sessions.css";
 import { activeInterfaceLanguage, translate, useTranslation } from "./interface-language.mjs";
-import { reconcileSessionSnapshot, retainArchivedSelection, startSessionPolling } from "./cli-session-state.mjs";
+import { reconcileArchivedBulkConfirm, reconcileSessionSnapshot, retainArchivedSelection, startSessionPolling } from "./cli-session-state.mjs";
 
 export const desktopSessionRequest = (path, options = {}) => api("/cli" + path, options.body, undefined, {}, options);
 export const sessionsChanged = () => window.dispatchEvent(new Event("cage-cli-sessions-changed"));
@@ -73,6 +73,8 @@ export function ArchivedSessions({ request = desktopSessionRequest, ready, onRes
   const [project, setProject] = useState("");
   const [selected, setSelected] = useState(new Set());
   const [bulkConfirm, setBulkConfirm] = useState(null);
+  const bulkConfirmRef = useRef(null);
+  bulkConfirmRef.current = bulkConfirm;
   const [resultMessage, setResultMessage] = useState("");
   const [progress, setProgress] = useState(null);
   useEffect(() => {
@@ -82,6 +84,12 @@ export function ArchivedSessions({ request = desktopSessionRequest, ready, onRes
         const list = result.sessions || [];
         setSessions(previous => reconcileSessionSnapshot(previous, list));
         setSelected(previous => retainArchivedSelection(previous, list));
+        setConfirming(previous => previous && list.some(item => item.id === previous) ? previous : "");
+        if (bulkConfirmRef.current) {
+          const next = reconcileArchivedBulkConfirm(bulkConfirmRef.current, list);
+          setBulkConfirm(next.pending);
+          if (next.invalidated) setResultMessage(translate("待删除会话已变化，已取消批量删除确认，请重新核对当前选择。"));
+        }
         setReadError(result.notice || "");
       },
       onError: error => setReadError(error.message),
@@ -160,7 +168,7 @@ export function ArchivedSessions({ request = desktopSessionRequest, ready, onRes
       <div className="archived-session-actions">
         <button className="archive-button" disabled={busy || !selectedItems.length} onClick={() => resetSelection(setSelected, new Set())}>{tr("清空选择")}</button>
         <button className="archive-restore" disabled={busy || !selectedItems.length || hasDeleting} onClick={() => change(selectedItems, "restore")}>{tr("批量取消归档")}</button>
-        <button className="archive-button archive-delete" disabled={busy || !ready || !selectedItems.length} onClick={() => { setConfirming(""); setBulkConfirm(selectedItems); }}>{tr("批量删除")}</button>
+        <button className="archive-button archive-delete" disabled={busy || !ready || !selectedItems.length} onClick={() => { setConfirming(""); setResultMessage(""); setBulkConfirm(selectedItems); }}>{tr("批量删除")}</button>
       </div>
       {hasDeleting && <p className="archive-note archive-bulk-note">{tr("所选会话包含删除未完成项，请取消选择这些会话后再取消归档。")}</p>}
     </div>}

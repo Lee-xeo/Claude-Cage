@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { reconcileSessionSnapshot, retainArchivedSelection, startSessionPolling } from "./cli-session-state.mjs";
+import { reconcileArchivedBulkConfirm, reconcileSessionSnapshot, retainArchivedSelection, startSessionPolling } from "./cli-session-state.mjs";
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -90,4 +90,35 @@ test("stopping a pending poll aborts its request without publishing or schedulin
   complete({ sessions: [] });
   await tick();
   assert.deepEqual(events, [true]);
+});
+
+test("bulk delete confirmation withdraws when targets disappear or change identity, but survives reordering", () => {
+  const a = { id: "a", workspace: "/p", worktree: "alpha-ui", title: "会话 A", deleting: false };
+  const b = { id: "b", workspace: "/p", worktree: "beta-ui", title: "会话 B", deleting: false };
+  const c = { id: "c", workspace: "/p", title: "会话 C", deleting: false };
+  const pending = [a, b];
+
+  // Removing target A withdraws confirmation while selection keeps B.
+  const removed = reconcileArchivedBulkConfirm(pending, [b]);
+  assert.deepEqual(removed, { pending: null, invalidated: true });
+  assert.deepEqual([...retainArchivedSelection(new Set(["a", "b"]), [b])], ["b"]);
+
+  // Identity changes on a target withdraw confirmation.
+  for (const mutated of [
+    { ...a, title: "已改名" },
+    { ...a, workspace: "/other" },
+    { ...a, worktree: "gamma-ui" },
+    { ...a, deleting: true },
+  ]) {
+    assert.deepEqual(reconcileArchivedBulkConfirm(pending, [mutated, b]), { pending: null, invalidated: true });
+  }
+
+  // Pure reordering keeps confirmation open and reuses matching references.
+  const reordered = reconcileArchivedBulkConfirm(pending, [b, a]);
+  assert.equal(reordered.invalidated, false);
+  assert.equal(reordered.pending, pending);
+
+  // Adding or removing an unrelated session keeps confirmation open.
+  assert.equal(reconcileArchivedBulkConfirm(pending, [c, b, a]).invalidated, false);
+  assert.equal(reconcileArchivedBulkConfirm(null, [a, b]).invalidated, false);
 });

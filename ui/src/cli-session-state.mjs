@@ -26,6 +26,33 @@ export function retainArchivedSelection(selected, sessions) {
   return retained.length === selected.size ? selected : new Set(retained);
 }
 
+const archivedConfirmSignature = session => JSON.stringify([
+  session.id,
+  session.workspace || "",
+  session.worktree || "",
+  session.title || "",
+  Boolean(session.deleting),
+]);
+
+// Withdraw a pending bulk delete confirmation whenever any targeted session
+// disappears or changes identity, while keeping it open on pure reordering.
+export function reconcileArchivedBulkConfirm(pending, sessions) {
+  if (!pending?.length) return { pending, invalidated: false };
+  const byID = new Map(sessions.map(session => [session.id, session]));
+  const next = [];
+  for (const item of pending) {
+    const current = byID.get(item.id);
+    if (!current || archivedConfirmSignature(current) !== archivedConfirmSignature(item)) {
+      return { pending: null, invalidated: true };
+    }
+    next.push(current);
+  }
+  return {
+    pending: next.every((item, index) => item === pending[index]) ? pending : next,
+    invalidated: false,
+  };
+}
+
 // The first load (including a user-triggered refresh) shows feedback; routine
 // polling is silent. Schedule after completion so requests never overlap.
 export function startSessionPolling(request, { onResult, onError, onLoading }, {
