@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { reconcileArchivedBulkConfirm, reconcileSessionSnapshot, retainArchivedSelection, startSessionPolling } from "./cli-session-state.mjs";
+import { archivedSessionMatchesQuery, reconcileArchivedBulkConfirm, reconcileSessionSnapshot, retainArchivedSelection, startSessionPolling } from "./cli-session-state.mjs";
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -121,4 +121,19 @@ test("bulk delete confirmation withdraws when targets disappear or change identi
   // Adding or removing an unrelated session keeps confirmation open.
   assert.equal(reconcileArchivedBulkConfirm(pending, [c, b, a]).invalidated, false);
   assert.equal(reconcileArchivedBulkConfirm(null, [a, b]).invalidated, false);
+});
+
+test("archived session search matches worktree names while keeping legacy sessions searchable", () => {
+  const sameTime = "2026-12-20T08:00:00Z";
+  const sessions = [
+    { id: "a", title: "修复样式", workspace: "/repo/app", worktree: "alpha-ui", updated_at: sameTime },
+    { id: "b", title: "修复样式", workspace: "/repo/app", worktree: "beta-ui", updated_at: sameTime },
+    { id: "c", title: "旧会话", workspace: "/repo/legacy", updated_at: sameTime },
+  ];
+  assert.deepEqual(sessions.filter(s => archivedSessionMatchesQuery(s, "修复样式")).map(s => s.id), ["a", "b"]);
+  assert.deepEqual(sessions.filter(s => archivedSessionMatchesQuery(s, "ALPHA-UI")).map(s => s.id), ["a"]);
+  assert.deepEqual(sessions.filter(s => archivedSessionMatchesQuery(s, "beta-ui")).map(s => s.id), ["b"]);
+  assert.deepEqual(sessions.filter(s => archivedSessionMatchesQuery(s, "/repo/app")).map(s => s.id), ["a", "b"]);
+  assert.deepEqual(sessions.filter(s => archivedSessionMatchesQuery(s, "旧会话")).map(s => s.id), ["c"]);
+  assert.deepEqual(sessions.filter(s => archivedSessionMatchesQuery(s, "   ")).map(s => s.id), ["a", "b", "c"]);
 });

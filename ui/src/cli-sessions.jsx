@@ -4,7 +4,7 @@ import { api } from "./api";
 import { InlineSelect } from "./inline-select";
 import "./cli-sessions.css";
 import { activeInterfaceLanguage, translate, useTranslation } from "./interface-language.mjs";
-import { reconcileArchivedBulkConfirm, reconcileSessionSnapshot, retainArchivedSelection, startSessionPolling } from "./cli-session-state.mjs";
+import { archivedSessionMatchesQuery, reconcileArchivedBulkConfirm, reconcileSessionSnapshot, retainArchivedSelection, startSessionPolling } from "./cli-session-state.mjs";
 import { useWindowVisibility } from "./window-visibility.js";
 
 export const desktopSessionRequest = (path, options = {}) => api("/cli" + path, options.body, undefined, {}, options);
@@ -137,12 +137,11 @@ export function ArchivedSessions({ request = desktopSessionRequest, ready, visib
   };
   const projects = [...new Set(sessions?.map(session => session.workspace) || [])];
   const selectedProject = projects.includes(project) ? project : "";
-  const search = query.trim().toLocaleLowerCase();
   const groups = new Map();
   for (const session of sessions || []) {
     if (selectedProject && session.workspace !== selectedProject) continue;
     if (filter === "pinned" && !session.pinned || filter === "deleting" && !session.deleting) continue;
-    if (search && !(session.title + " " + session.workspace).toLocaleLowerCase().includes(search)) continue;
+    if (!archivedSessionMatchesQuery(session, query)) continue;
     if (!groups.has(session.workspace)) groups.set(session.workspace, []);
     groups.get(session.workspace).push(session);
   }
@@ -179,6 +178,13 @@ export function ArchivedSessions({ request = desktopSessionRequest, ready, visib
     {resultMessage && <p role="status" className="archive-note">{resultMessage}</p>}
     {bulkConfirm && <div className="archive-confirm" role="group" aria-label={tr("确认批量永久删除会话")}>
       <p>{tr("永久删除所选的") + " "}{bulkConfirm.length}{" " + tr("个会话及其 Claude Code 原始对话和子代理记录？此操作无法撤销。")}</p>
+      {bulkConfirm.some(item => item.worktree) && <ul className="archive-confirm-list">
+        {bulkConfirm.slice(0, 8).map(item => {
+          const itemTitle = item.title || tr("新会话");
+          return <li key={item.id}>{itemTitle}{item.worktree ? ` · ${tr("工作树 {0}", item.worktree)}` : ""}</li>;
+        })}
+        {bulkConfirm.length > 8 && <li>{tr("另有 {0} 个会话", bulkConfirm.length - 8)}</li>}
+      </ul>}
       <div className="archived-session-actions"><button className="archive-button" disabled={busy} onClick={() => setBulkConfirm(null)}>{tr("取消")}</button>
         <button className="archive-button archive-delete" disabled={busy || !ready} onClick={() => change(bulkConfirm, "purge")}>{tr("永久删除所选会话")}</button></div>
     </div>}
@@ -194,10 +200,16 @@ export function ArchivedSessions({ request = desktopSessionRequest, ready, visib
         <Folder size={18}/><h3 title={path}>{projectLabel(path)}</h3><span>{items.length}{" " + tr("个会话")}</span></header>
       <div className="archive-project-list">{items.map(session => {
         const date = new Date(session.updated_at);
+        const title = session.title || tr("新会话");
         return <article className="archived-session" key={session.id}>
           <div className="archived-session-row">
-            <ArchiveSelection items={[session]} selected={selected} onToggle={toggleSelection} disabled={busy} label={tr("选择会话 {0}", (session.title || tr("新会话")))} />
-            <div className="archived-session-title"><h4>{session.title || tr("新会话")}</h4>
+            <ArchiveSelection items={[session]} selected={selected} onToggle={toggleSelection} disabled={busy}
+              label={session.worktree ? tr("选择会话 {0}（{1}）", title, tr("工作树 {0}", session.worktree)) : tr("选择会话 {0}", title)} />
+            <div className="archived-session-title">
+              <div className="archived-session-heading">
+                <h4>{title}</h4>
+                {session.worktree && <span className="archived-session-worktree">{tr("工作树 {0}", session.worktree)}</span>}
+              </div>
               {!Number.isNaN(date.valueOf()) && <time dateTime={session.updated_at}>{formatArchiveDate(date)}</time>}
             </div>
             <div className="archived-session-actions">
@@ -209,7 +221,7 @@ export function ArchivedSessions({ request = desktopSessionRequest, ready, visib
           </div>
           {session.deleting && <p className="archive-note">{tr("永久删除尚未完成，连接恢复后可重试。")}</p>}
           {confirming === session.id && <div className="archive-confirm" role="group" aria-label={tr("确认永久删除会话")}>
-            <p>{tr("永久删除“")}{session.title || tr("新会话")}{tr("”及其 Claude Code 原始对话和子代理记录？此操作无法撤销。")}</p>
+            <p>{tr("永久删除“")}{title}{session.worktree ? `（${tr("工作树 {0}", session.worktree)}）` : ""}{tr("”及其 Claude Code 原始对话和子代理记录？此操作无法撤销。")}</p>
             <div className="archived-session-actions"><button className="archive-button" disabled={busy} onClick={() => setConfirming("")}>{tr("取消")}</button>
               <button className="archive-button archive-delete" disabled={busy || !ready} onClick={() => change([session], "purge")}>{tr("永久删除")}</button></div>
           </div>}

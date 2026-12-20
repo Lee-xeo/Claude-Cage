@@ -19,6 +19,16 @@ export function reconcileSessionSnapshot(previous, incoming, inactive = false) {
   return changed ? next : previous;
 }
 
+export function archivedSessionMatchesQuery(session, query) {
+  const search = String(query || "").trim().toLocaleLowerCase();
+  if (!search) return true;
+  return [session.title, session.workspace, session.worktree]
+    .filter(Boolean)
+    .join(" ")
+    .toLocaleLowerCase()
+    .includes(search);
+}
+
 export function retainArchivedSelection(selected, sessions) {
   if (!selected.size) return selected;
   const ids = new Set(sessions.map(session => session.id));
