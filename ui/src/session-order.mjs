@@ -41,8 +41,59 @@ export function terminalResultMatches(targets, ids) {
 }
 
 export function unassignedTerminalTabs(tabs, projects, projectGroups = []) {
-  const folders = new Set(projects.flatMap(path => projectGroups.find(group => group.workspace === path)?.folders || [path]));
+  const groupsByWorkspace = new Map(projectGroups.map(group => [group.workspace, group]));
+  const folders = new Set(projects.flatMap(path => groupsByWorkspace.get(path)?.folders || [path]));
   return tabs.filter(tab => tab.kind === "terminal" && !folders.has(tab.workspace));
+}
+
+const emptyItems = Object.freeze([]);
+
+export function indexByWorkspace(items, include) {
+  const byWorkspace = new Map();
+  const orders = new Map();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (include && !include(item)) continue;
+    const workspace = item.workspace;
+    let bucket = byWorkspace.get(workspace);
+    if (!bucket) {
+      bucket = [];
+      byWorkspace.set(workspace, bucket);
+      orders.set(workspace, []);
+    }
+    bucket.push(item);
+    orders.get(workspace).push(i);
+  }
+  return { byWorkspace, orders };
+}
+
+// Preserve original catalog order across multi-folder projects while keeping
+// single-folder lookups O(1) without rescanning the full list.
+export function workspaceFolderItems(index, folders) {
+  if (!folders?.length) return emptyItems;
+  if (folders.length === 1) return index.byWorkspace.get(folders[0]) || emptyItems;
+  const seen = new Set();
+  const matched = [];
+  for (const folder of folders) {
+    if (seen.has(folder)) continue;
+    seen.add(folder);
+    const bucket = index.byWorkspace.get(folder);
+    if (bucket?.length) matched.push({ bucket, order: index.orders.get(folder), cursor: 0 });
+  }
+  if (!matched.length) return emptyItems;
+  if (matched.length === 1) return matched[0].bucket;
+  const total = matched.reduce((sum, entry) => sum + entry.bucket.length, 0);
+  const merged = new Array(total);
+  for (let out = 0; out < total; out++) {
+    let best = matched[0];
+    for (let j = 1; j < matched.length; j++) {
+      const candidate = matched[j];
+      if (candidate.order[candidate.cursor] < best.order[best.cursor]) best = candidate;
+    }
+    merged[out] = best.bucket[best.cursor++];
+    if (best.cursor >= best.bucket.length) matched.splice(matched.indexOf(best), 1);
+  }
+  return merged;
 }
 
 export const SESSION_PREVIEW_LIMIT = 5;

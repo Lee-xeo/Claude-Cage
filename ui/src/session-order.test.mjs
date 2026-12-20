@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SESSION_PREVIEW_LIMIT, TERMINAL_LIMIT, endedTerminalTargets, liveTerminalCount, previewSessionRows, projectSessionRows, runningTerminalTargets, sessionKey, terminalCounts, terminalResultMatches, unassignedTerminalTabs } from "./session-order.mjs";
+import { SESSION_PREVIEW_LIMIT, TERMINAL_LIMIT, endedTerminalTargets, indexByWorkspace, liveTerminalCount, previewSessionRows, projectSessionRows, runningTerminalTargets, sessionKey, terminalCounts, terminalResultMatches, unassignedTerminalTabs, workspaceFolderItems } from "./session-order.mjs";
 
 const sessions = [
   { id: "one", title: "第一段", pinned: true },
@@ -177,5 +177,48 @@ test("a paused terminal and its history row stay selectable from the sidebar", (
     const [row] = projectSessionRows(tabs, [session], {}, undefined, new Map());
     assert.equal(row.sessionPaused, true);
     assert.equal(row.sessionRunningElsewhere, false);
+  }
+});
+test("directory index preserves multi-folder order, deduplication, pins, and manual order", () => {
+  const catalog = [
+    { id: "b1", workspace: "/p/b", title: "B1" },
+    { id: "a1", workspace: "/p/a", title: "A1", pinned: true },
+    { id: "other", workspace: "/p/other", title: "Other" },
+    { id: "b2", workspace: "/p/b", title: "B2", active: true },
+    { id: "a2", workspace: "/p/a", title: "A2" },
+  ];
+  const folders = ["/p/a", "/p/b", "/p/a"];
+  const index = indexByWorkspace(catalog);
+  const indexed = workspaceFolderItems(index, folders);
+  const expected = catalog.filter(item => folders.includes(item.workspace));
+  assert.deepEqual(indexed, expected);
+  assert.deepEqual(workspaceFolderItems(index, ["/p/missing"]), []);
+  assert.deepEqual(workspaceFolderItems(index, []), []);
+
+  const baselineA = new Map(), baselineB = new Map();
+  assert.deepEqual(
+    keys(projectSessionRows([], indexed, {}, undefined, baselineA)),
+    keys(projectSessionRows([], expected, {}, undefined, baselineB)),
+  );
+  assert.deepEqual([...baselineA.entries()], [...baselineB.entries()]);
+
+  const manual = ["session:a2", "session:b1", "session:b2", "session:a1"];
+  assert.deepEqual(keys(projectSessionRows([], indexed, {}, manual, baselineA)), manual);
+});
+test("directory indexing reads each session workspace once regardless of project count", () => {
+  const total = 8000;
+  for (const projectCount of [1, 10, 40]) {
+    let workspaceReads = 0;
+    const projects = Array.from({ length: projectCount }, (_, i) => `/p/${i}`);
+    const catalog = Array.from({ length: total }, (_, i) => ({
+      id: `s${i}`,
+      title: `Session ${i}`,
+      get workspace() { workspaceReads++; return projects[i % projectCount]; },
+    }));
+    const index = indexByWorkspace(catalog);
+    let collected = 0;
+    for (const path of projects) collected += workspaceFolderItems(index, [path]).length;
+    assert.equal(collected, total);
+    assert.equal(workspaceReads, total, `${projectCount} projects should scan ${total} sessions once`);
   }
 });
