@@ -85,7 +85,7 @@ func Start(token string, plugins ...Plugin) (*Bridge, error) {
 	var instructions string
 	for _, plugin := range base {
 		if command, ok := plugin.(Command); ok && command.AllowAnyDir {
-			instructions = "Use run_command for shell commands, including retries, and use the file tools for local files. For background work, use run_command with background and follow it with command_job. Open a visible terminal only when the user explicitly asks for one."
+			instructions = "Use run_command for offline work in shared projects. Use built-in Bash in the current session for networking. Check for partial changes before retrying. For background work, use run_command with background and follow it with command_job. Open a visible terminal only when the user explicitly asks for one."
 		}
 	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {

@@ -132,8 +132,8 @@ type searchLocalFilesOutput struct {
 
 var fileToolInfos = []ToolInfo{
 	{Name: "read_local_file", Description: "Read a text file."},
-	{Name: "write_local_file", Description: "Create, overwrite, or append to a text file."},
-	{Name: "edit_local_file", Description: "Replace exact text inside a file."},
+	{Name: "write_local_file", Description: "Create, overwrite, or append to a text file in a shared project."},
+	{Name: "edit_local_file", Description: "Replace exact text inside a shared project file."},
 	{Name: "list_local_dir", Description: "List files and subdirectories."},
 	{Name: "search_local_files", Description: "Search filenames or file contents."},
 }
@@ -149,7 +149,7 @@ func (c Command) registerFileTools(server *mcp.Server) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "write_local_file",
-		Description: "Create, overwrite, or append to a text file. Automatically creates parent directories and supports ~ for the home directory.",
+		Description: "Create, overwrite, or append to a text file in a shared project. Automatically creates parent directories and supports ~ for the home directory.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in writeLocalFileInput) (*mcp.CallToolResult, writeLocalFileOutput, error) {
 		out, err := c.writeLocalFile(ctx, in)
 		return nil, out, err
@@ -157,7 +157,7 @@ func (c Command) registerFileTools(server *mcp.Server) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "edit_local_file",
-		Description: "Replace exact text inside a file. Supports ~ for the home directory.",
+		Description: "Replace exact text inside a shared project file. Supports ~ for the home directory.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in editLocalFileInput) (*mcp.CallToolResult, editLocalFileOutput, error) {
 		out, err := c.editLocalFile(ctx, in)
 		return nil, out, err
@@ -333,6 +333,9 @@ func (c Command) resolveFilePath(raw string, mustExist, mustBeDir bool) (resolve
 }
 
 func (c Command) approveFile(ctx context.Context, req FileRequest) error {
+	if c.Offline && req.Write && req.Project == "" {
+		return errors.New("offline file writes require a shared project directory")
+	}
 	if c.ApproveFile != nil {
 		return c.ApproveFile(ctx, req)
 	}

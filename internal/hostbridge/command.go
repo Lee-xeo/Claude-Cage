@@ -46,6 +46,7 @@ const (
 // Jobs, if set, lets a command run in the background: the call returns at
 // once and the caller reads the outcome later. Without it every call waits.
 type Command struct {
+	Offline       bool // Require OS isolation for this plugin, including background jobs.
 	Dirs          func() []string
 	MapDir        func(string) string
 	Approve       func(context.Context, CommandRequest) error
@@ -111,7 +112,7 @@ func (c Command) tool() *mcp.Tool {
 // commands plugin.
 func CommandToolInfos(withJobs, withFiles bool) []ToolInfo {
 	tools := []ToolInfo{
-		{Name: "run_command", Description: "Run a shell command and return its output and exit code."},
+		{Name: "run_command", Description: "Run an offline command in a shared project and return its output and exit code."},
 	}
 	if withJobs {
 		tools = append(tools, ToolInfo{Name: "command_job", Description: "Read output from or stop a background command."})
@@ -147,7 +148,7 @@ func (c Command) Prompts() []string {
 func (c Command) PromptList() []PromptInfo {
 	desc := "Run a shell command on this computer."
 	if c.AllowAnyDir {
-		desc = "Run shell commands, launch apps, and read or edit local files anywhere on this computer."
+		desc = "Read local files and perform offline commands and edits in shared projects."
 	}
 	return []PromptInfo{{Name: "commands", Description: desc}}
 }
@@ -165,10 +166,7 @@ func (c Command) Register(server *mcp.Server) {
 	if c.AllowAnyDir {
 		c.registerFileTools(server)
 	}
-	promptDesc := "Run a shell command on this computer."
-	if c.AllowAnyDir {
-		promptDesc = "Run shell commands, launch apps, and read or edit local files anywhere on this computer."
-	}
+	promptDesc := c.PromptList()[0].Description
 	if prompt, handler := buildPluginPrompt("commands", "Computer Commands", promptDesc, c.Tools()); prompt != nil {
 		server.AddPrompt(prompt, handler)
 	}
@@ -241,22 +239,30 @@ func (c Command) run(ctx context.Context, in commandInput) (commandOutput, error
 			return commandOutput{}, err
 		}
 	}
+	if in.Background && c.Jobs == nil {
+		return commandOutput{}, errors.New("background commands are not available")
+	}
+	cmd, err := c.prepare(in.Command, shell, dir, project, in.Env)
+	if err != nil {
+		return commandOutput{}, err
+	}
 	if in.Background {
-		if c.Jobs == nil {
-			return commandOutput{}, errors.New("background commands are not available")
-		}
 		timeout := defaultBackgroundTimeout
 		if in.TimeoutSeconds > 0 {
 			timeout = min(time.Duration(in.TimeoutSeconds)*time.Second, maxBackgroundTimeout)
 		}
-		return c.Jobs.start(in.Command, shell, dir, in.Stdin, in.Env, timeout)
+		out, err := c.Jobs.start(cmd, in.Stdin, timeout)
+		if err != nil {
+			closeCommandFiles(cmd)
+		}
+		return out, err
 	}
 	timeout := defaultCommandTimeout
 	if in.TimeoutSeconds > 0 {
 		timeout = min(time.Duration(in.TimeoutSeconds)*time.Second, maxCommandTimeout)
 	}
 	output := &cappedBuffer{limit: commandOutputLimit}
-	res, err := execute(ctx, in.Command, shell, dir, in.Stdin, in.Env, timeout, output)
+	res, err := execute(ctx, cmd, in.Stdin, timeout, output)
 	var protected []string
 	if c.ProtectedDirs != nil {
 		protected = c.ProtectedDirs()
@@ -264,6 +270,14 @@ func (c Command) run(ctx context.Context, in commandInput) (commandOutput, error
 	res.Output = sanitizeToolText(res.Output, protected)
 	res.Warning = sanitizeToolText(res.Warning, protected)
 	return res, err
+}
+
+// The queue owns the command only on successful admission. Release the
+// launcher descriptors after Start, including a failed start.
+func closeCommandFiles(cmd *exec.Cmd) {
+	for _, f := range cmd.ExtraFiles {
+		_ = f.Close()
+	}
 }
 
 type commandOutputSink interface {
@@ -274,31 +288,23 @@ type commandOutputSink interface {
 
 // execute runs the command until it exits, the timeout passes or ctx ends,
 // collecting its output in output, which may be read meanwhile.
-func execute(ctx context.Context, command, shell, dir, stdin string, extraEnv map[string]string, timeout time.Duration, output commandOutputSink) (commandOutput, error) {
+func execute(ctx context.Context, cmd *exec.Cmd, stdin string, timeout time.Duration, output commandOutputSink) (commandOutput, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd, err := shellCommand(command, shell)
-	if err != nil {
-		return commandOutput{}, err
-	}
 	// Synchronous and asynchronous describe how the caller waits. Both can
 	// launch a CPU-heavy renderer. Set priority before the shell can fork,
 	// without changing the controller, plugin servers or interactive PTYs.
 	yieldToInteractiveWork(cmd)
-	cmd.Dir = dir
-	baseEnv := cmd.Env
-	if len(baseEnv) == 0 {
-		baseEnv = os.Environ()
-	}
-	cmd.Env = mergeEnv(sanitizeHostCommandEnv(baseEnv), extraEnv)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
 	cmd.Stdout, cmd.Stderr = output, output
 	cmd.WaitDelay = 2 * time.Second
-	if err := cmd.Start(); err != nil {
-		return commandOutput{}, err
+	startErr := cmd.Start()
+	closeCommandFiles(cmd)
+	if startErr != nil {
+		return commandOutput{}, startErr
 	}
 	checkGroup := observeCommandGroup(cmd.Process)
 	done := make(chan error, 1)
