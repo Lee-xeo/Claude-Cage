@@ -74,6 +74,7 @@ type EgressGate struct {
 	timer                             *time.Timer
 	connections                       map[*gateConn]struct{}
 	probeRequests                     int
+	dnsCache                          *optimisticDNSCache
 }
 
 func NewEgressGate(cfg Config) (*EgressGate, error) {
@@ -100,7 +101,8 @@ func NewEgressGate(cfg Config) (*EgressGate, error) {
 	}
 	g := &EgressGate{config: cfg, raw: raw, diagnostic: diagnostic, failedDiagnostic: failed,
 		epochContext: ctx, cancel: cancel, connections: make(map[*gateConn]struct{}),
-		state: GateStatus{Policy: SafetyPolicyVersion, RunID: hex.EncodeToString(id[:]), Configuration: cfg.Fingerprint(), Mode: GateClosed, Reason: "等待关键检查"}}
+		dnsCache: newOptimisticDNSCache(),
+		state:    GateStatus{Policy: SafetyPolicyVersion, RunID: hex.EncodeToString(id[:]), Configuration: cfg.Fingerprint(), Mode: GateClosed, Reason: "等待关键检查"}}
 	// DoH pools must obey revocation too; only this private transport can dial
 	// the configured resolver hostname without accepting a guest-supplied host.
 	raw.client.Transport.(*http.Transport).DialContext = g.dialDNS
@@ -134,6 +136,51 @@ func (g *EgressGate) SyncProxyRevision(cfg Config) error {
 	}
 	connections := g.transitionLocked(GateClosed, false, "代理节点已变更，等待重新检查")
 	g.config = cfg
+	g.state.Configuration = cfg.Fingerprint()
+	g.state.Report = nil
+	g.mu.Unlock()
+	closeGateConnections(connections)
+	return nil
+}
+
+// HotReloadNetwork swaps DNS, TLS ClientHello splitting, proxy revision and
+// exit policy transports in place without restarting the guest VM. Any change
+// to guest-side locale/timezone/browser language or proxy endpoint still
+// requires a VM restart. Existing connections, authorization and cached DNS
+// entries are revoked immediately and must pass a fresh safety check.
+func (g *EgressGate) HotReloadNetwork(cfg Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	cur := g.config
+	g.mu.Unlock()
+	if cur.Timezone != cfg.Timezone || cur.Locale != cfg.Locale || cur.BrowserLanguage != cfg.BrowserLanguage || cur.ProxyURL != cfg.ProxyURL {
+		return errors.New("客机时区、语言或代理地址变化需要重启环境")
+	}
+	raw, err := NewEgress(cfg)
+	if err != nil {
+		return err
+	}
+	diagnostic, err := NewEgress(cfg)
+	if err != nil {
+		return err
+	}
+	failed, err := NewEgress(cfg)
+	if err != nil {
+		return err
+	}
+	failed.connect = unavailableProxy{}
+	diagnostic.client.Transport.(*http.Transport).DisableKeepAlives = true
+	failed.client.Transport.(*http.Transport).DisableKeepAlives = true
+	raw.client.Transport.(*http.Transport).DialContext = g.dialDNS
+
+	g.mu.Lock()
+	connections := g.transitionLocked(GateClosed, false, "网络与 DNS 配置已热更新，等待重新检查")
+	g.config = cfg
+	g.raw = raw
+	g.diagnostic = diagnostic
+	g.failedDiagnostic = failed
 	g.state.Configuration = cfg.Fingerprint()
 	g.state.Report = nil
 	g.mu.Unlock()
@@ -220,6 +267,7 @@ func (g *EgressGate) transitionLocked(mode string, fault bool, reason string) []
 	g.state.DNSUnavailable = false
 	g.leaseDeadline = time.Time{}
 	g.state.Until = time.Time{}
+	g.dnsCache.clear()
 	if mode == GateClosed {
 		g.state.CheckID = ""
 	}
@@ -436,8 +484,34 @@ func (g *EgressGate) ExchangeDNS(ctx context.Context, query *dns.Msg) (*dns.Msg,
 		return nil, err
 	}
 	defer done()
+	now := time.Now()
+	cached, fresh, stale := g.dnsCache.lookup(query, now)
+	if fresh {
+		g.mu.Lock()
+		valid := g.validLocked(epoch)
+		g.mu.Unlock()
+		if !valid {
+			return nil, ErrGateClosed
+		}
+		return cached, nil
+	}
+	g.mu.Lock()
+	dnsUnavailable := g.state.DNSUnavailable
+	epochCtx := g.epochContext
+	raw := g.raw
+	g.mu.Unlock()
+	if stale && dnsUnavailable {
+		g.mu.Lock()
+		valid := g.validLocked(epoch)
+		g.mu.Unlock()
+		if !valid {
+			return nil, ErrGateClosed
+		}
+		g.triggerDNSRefresh(epochCtx, epoch, raw, query)
+		return cached, nil
+	}
 	started := time.Now()
-	r, upstream, err := g.raw.resolveDNS(ctx, query)
+	r, upstream, err := raw.resolveDNS(ctx, query)
 	g.mu.Lock()
 	valid := g.validLocked(epoch)
 	// A late timeout must not undo recovery already observed on a newer
@@ -450,7 +524,45 @@ func (g *EgressGate) ExchangeDNS(ctx context.Context, query *dns.Msg) (*dns.Msg,
 	if !valid {
 		return nil, ErrGateClosed
 	}
+	if err == nil {
+		if upstream {
+			g.dnsCache.store(query, r, time.Now())
+		}
+		return r, nil
+	}
+	if stale && upstream && ctx.Err() == nil {
+		g.triggerDNSRefresh(epochCtx, epoch, raw, query)
+		return cached, nil
+	}
 	return r, err
+}
+
+func (g *EgressGate) triggerDNSRefresh(epochCtx context.Context, epoch uint64, raw *Egress, query *dns.Msg) {
+	if query == nil || raw == nil || epochCtx == nil {
+		return
+	}
+	release, ok := g.dnsCache.claimRefresh(query)
+	if !ok {
+		return
+	}
+	q := query.Copy()
+	go func() {
+		defer release()
+		rctx, cancel := context.WithTimeout(epochCtx, dnsAttemptTimeout)
+		defer cancel()
+		started := time.Now()
+		reply, upstream, err := raw.resolveDNS(rctx, q)
+		g.mu.Lock()
+		valid := g.validLocked(epoch)
+		if valid && upstream && rctx.Err() == nil && started.After(g.lastDNSStart) {
+			g.lastDNSStart = started
+			g.state.DNSUnavailable = err != nil
+		}
+		g.mu.Unlock()
+		if valid && upstream && err == nil {
+			g.dnsCache.store(q, reply, time.Now())
+		}
+	}()
 }
 
 type gateConn struct {

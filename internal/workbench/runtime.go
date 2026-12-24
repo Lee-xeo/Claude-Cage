@@ -811,6 +811,18 @@ type jobRecoveryError struct {
 func (e *jobRecoveryError) Error() string { return e.Err.Error() }
 func (e *jobRecoveryError) Unwrap() error { return e.Err }
 
+func networkOnlyConfigChange(old, next cage.Config, oldPrefs, nextPrefs Preferences) bool {
+	if old == next {
+		return false
+	}
+	return old.Timezone == next.Timezone &&
+		old.Locale == next.Locale &&
+		old.BrowserLanguage == next.BrowserLanguage &&
+		old.ProxyURL == next.ProxyURL &&
+		oldPrefs.AutoTimezone == nextPrefs.AutoTimezone &&
+		oldPrefs.AutoLanguage == nextPrefs.AutoLanguage
+}
+
 func (s *Server) apply(v savedProfile, validate bool) error {
 	return s.applyWithOptions(v, validate, false)
 }
@@ -844,6 +856,8 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 		v.Preferences.EgressInterface = nic.Selection
 	}
 	egressChanged := oldEgress != newEgress
+	networkOnly := changed && networkOnlyConfigChange(old, v.Config, oldPrefs, v.Preferences)
+	canHotReload := networkOnly && wasReady && !egressChanged
 	var pendingStaticDraftErr error
 	if changed && validate && old.RequireManagedProxy(s.profile) == nil {
 		s.setMessage("正在验证新出口，现有环境保持运行…")
@@ -911,8 +925,10 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 		if err = cage.SaveDNSOptionsFile(filepath.Join(s.profile, previousDNSFile), old.DNS); err != nil {
 			return err
 		}
-		if err = s.stopEnvironment(); err != nil {
-			return err
+		if !canHotReload || pendingStaticDraftErr != nil {
+			if err = s.stopEnvironment(); err != nil {
+				return err
+			}
 		}
 		if pendingStaticDraftErr != nil {
 			_ = s.closeProxyGate("已保存待验证的静态 IP 基准，实时出口与完整检查通过前外网保持关闭")
@@ -964,6 +980,30 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 	s.mu.Unlock()
 	s.jobs.execution().settingsSaved()
 	if changed && wasReady {
+		if canHotReload && pendingStaticDraftErr == nil {
+			if v.Config.RequireManagedProxy(s.profile) == nil {
+				if p, loadErr := managedproxy.Load(s.profile); loadErr == nil && p.Selected != "" && p.Endpoint() == v.Config.ProxyURL && p.Revision == v.Config.ProxyRevision && proxyDNSOutdated(p, v.Config) && proxyCoreRunning(s.operationContext(), s.profile, p) {
+					s.setMessage("正在热重载内置代理核心 DNS 配置…")
+					if err = s.applyProxy(p, v.Config, proxyApplyOptions{}); err != nil {
+						return fmt.Errorf("设置已保存，但热重载内置代理核心失败：%w", err)
+					}
+				}
+			}
+			s.setMessage("正在热更新网络与 DNS 配置，客机保持运行…")
+			if client, clientErr := s.gateClient(); clientErr == nil {
+				if reloaded, reloadErr := client.HotReloadNetwork(s.operationContext()); reloadErr == nil {
+					s.publishGate(reloaded)
+					if err = s.runSafetyCheck(); err != nil {
+						return fmt.Errorf("设置已保存并热更新，但联网检查未通过：%w", err)
+					}
+					return nil
+				}
+			}
+			// Fallback to full restart if the running hostagent predates hot reload.
+			if err = s.stopEnvironment(); err != nil {
+				return fmt.Errorf("设置已保存，但热更新回退重启失败：%w", err)
+			}
+		}
 		s.setMessage("正在重新连接客机…")
 		if err = s.startEnvironment(false); err != nil {
 			var network networkCheckError
