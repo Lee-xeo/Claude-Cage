@@ -43,6 +43,7 @@ import { EnvironmentCache } from "./environment-cache";
 import { EnvironmentDeviceReset } from "./environment-device-reset";
 import { ResourceSettings } from "./resources";
 import { DiagnosticSettings } from "./diagnostics.jsx";
+import { IsolatedInstancesCard } from "./isolated-instances.jsx";
 import { AccountSettings } from "./account";
 import { AboutSettings } from "./about-settings";
 import { useTranslation } from "./interface-language.mjs";
@@ -819,6 +820,19 @@ export function SettingsPanel({
                     <input type="checkbox" role="switch" checked={Boolean(draft.chrome_claude_extension)}
                       onChange={(event) => update("chrome_claude_extension", event.target.checked)} />
                   </label>
+                  <label className="settings-row">
+                    <span className="settings-row-copy">
+                      <strong>{tr("画面传输后端")}</strong>
+                      <small>{tr("默认使用 RFB（noVNC）；视频流编码失败时自动回退至 RFB。")}</small>
+                    </span>
+                    <select
+                      value={draft.display_transport || "rfb"}
+                      onChange={(event) => update("display_transport", event.target.value)}
+                    >
+                      <option value="rfb">{tr("RFB / noVNC（默认）")}</option>
+                      <option value="video">{tr("视频流 x264 4:4:4 + WebCodecs（实验性）")}</option>
+                    </select>
+                  </label>
                   <label className="settings-row settings-switch-row" title={tr("支持的格式始终自动清理。开启后，无法安全清理的照片和音视频可通过上传和文件剪贴板原样传递，可能保留 GPS 定位、时区和地区元数据。保存后对新的传递生效；共享项目目录始终按原文件读写。")}>
                     <span className="settings-row-copy">
                       <strong>{tr("允许未支持格式原样传递")}</strong>
@@ -835,6 +849,7 @@ export function SettingsPanel({
                       onChange={(event) => update("auto_dismiss_host_terminals", event.target.checked)} />
                   </label>
                 </div>
+                <IsolatedInstancesCard tr={tr} />
                 <h4>{tr("键盘习惯")}</h4>
                 <div className="choice-list choice-list--grid">
                   {(usesControl

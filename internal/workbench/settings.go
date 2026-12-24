@@ -172,6 +172,10 @@ func proposedSettings(input Settings, old cage.Config, profile string) (cage.Con
 		return c, input.Preferences, errors.New("Debian 软件源只能选择官方源优先、指定国内镜像优先或固定官方源")
 	}
 	p := input.Preferences
+	p.DisplayTransport = strings.TrimSpace(p.DisplayTransport)
+	if p.DisplayTransport != "" && p.DisplayTransport != "rfb" && p.DisplayTransport != "video" {
+		return c, p, errors.New("画面传输后端只能选择 rfb（noVNC）或 video（x264 4:4:4 + WebCodecs 实验性）")
+	}
 	p.MobileRelay = strings.TrimSuffix(strings.TrimSpace(p.MobileRelay), "/")
 	if p.MobileRelay != "" && (!strings.HasPrefix(p.MobileRelay, "https://") || !mobilelink.ValidRelayOrigin(p.MobileRelay)) {
 		return c, p, errors.New("中继地址须为 HTTPS 地址，只包含主机和可选端口")

@@ -780,7 +780,7 @@
   "已保存的资料和密码保持不变。": "Los datos y contraseñas guardados no cambian.",
   "已保存，": "Guardado;",
   "已信任此电脑，下次用当前系统用户打开时自动进入。手动锁定仍需验证，退出账户会撤销信任。": "Este equipo es de confianza: la próxima vez que lo abra con el usuario actual del sistema entrará automáticamente. Tras un bloqueo manual seguirá siendo necesaria la verificación; cerrar sesión revoca la confianza.",
-  "已停止": "Detenido",
+  "已停止": "Detenida",
   "已停用": "Desactivado",
   "已关闭快捷登录授权": "Autorización de inicio de sesión rápido desactivada",
   "已同步": "Sincronizado",
@@ -3805,5 +3805,15 @@
   "显式授权将宿主机全局技能目录（默认 ~/.agents/skills）按清单哈希单向同步至环境，不会覆盖环境内同名本地技能，也不会向客机写入宿主路径。": "Autoriza explícitamente la sincronización unidireccional por hash de manifiesto del directorio global de habilidades del host (~/.agents/skills por defecto) al entorno; no sobrescribe habilidades locales con el mismo nombre ni escribe rutas del host en el invitado.",
   "Chrome 自动托管 Claude 扩展": "Gestionar extensión Claude en Chrome",
   "默认关闭；通过托管策略锁死语言并启用官方扩展。": "Desactivado por defecto; bloquea el idioma mediante políticas y activa la extensión oficial.",
-  "通过 Chrome 托管策略锁定语言并禁用偏好同步防语言回流，同时托管安装官方 Claude in Chrome 扩展。下次启动环境时生效。": "Bloquea el idioma y desactiva la sincronización de preferencias mediante políticas gestionadas de Chrome para evitar cambios de idioma, e instala la extensión oficial Claude in Chrome. Se aplica en el próximo inicio."
+  "通过 Chrome 托管策略锁定语言并禁用偏好同步防语言回流，同时托管安装官方 Claude in Chrome 扩展。下次启动环境时生效。": "Bloquea el idioma y desactiva la sincronización de preferencias mediante políticas gestionadas de Chrome para evitar cambios de idioma, e instala la extensión oficial Claude in Chrome. Se aplica en el próximo inicio.",
+  "画面传输后端": "Backend de transmisión de pantalla",
+  "默认使用 RFB（noVNC）；视频流编码失败时自动回退至 RFB。": "Usa RFB (noVNC) por defecto; vuelve automáticamente a RFB si falla el flujo de vídeo.",
+  "RFB / noVNC（默认）": "RFB / noVNC (predeterminado)",
+  "视频流 x264 4:4:4 + WebCodecs（实验性）": "Flujo de vídeo x264 4:4:4 + WebCodecs (experimental)",
+  "多实例硬隔离": "Aislamiento estricto multiinstancia",
+  "为不同账号创建完全独立的配置目录、随机身份、磁盘与出口。": "Crea un perfil, identidad aleatoria, disco y salida totalmente independientes para cada cuenta.",
+  "新实例名称": "Nombre de la nueva instancia",
+  "新建隔离实例": "Crear instancia aislada",
+  "打开": "Abrir",
+  "已启动隔离实例。": "Instancia aislada iniciada."
 }

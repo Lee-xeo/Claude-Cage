@@ -334,6 +334,10 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/host-tools", s.setHostTools)
 	mux.HandleFunc("GET /api/host-skills", s.getHostSkills)
 	mux.HandleFunc("POST /api/host-skills", s.updateHostSkills)
+	mux.HandleFunc("GET /api/instances", s.listInstances)
+	mux.HandleFunc("POST /api/instances", s.createInstance)
+	mux.HandleFunc("POST /api/instances/{id}/launch", s.launchInstance)
+	mux.HandleFunc("DELETE /api/instances/{id}", s.removeInstance)
 	mux.HandleFunc("POST /api/host-tools/call", s.callHostTool)
 	mux.HandleFunc("GET /api/host-tools/market", s.getHostMarket)
 	mux.HandleFunc("GET /api/host-tools/market/stats", s.getHostMarketStats)
@@ -370,6 +374,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/environment/resources", s.applyResources)
 	mux.HandleFunc("POST /api/environment/update", s.updateEnvironment)
 	mux.HandleFunc("POST /api/environment/tools", s.updateEnvironmentTools)
+	mux.HandleFunc("GET /api/environment/upgrade-snapshots", s.getUpgradeSnapshots)
+	mux.HandleFunc("POST /api/environment/upgrade-snapshots/rollback", s.rollbackUpgradeSnapshot)
 	mux.HandleFunc("GET /api/host/debian-mirrors", s.hostDebianMirrors)
 	mux.HandleFunc("POST /api/host/debian-mirrors", s.chooseDebianMirror)
 	mux.HandleFunc("GET /api/appearance", s.getAppearance)
@@ -656,6 +662,7 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	input.HostSkillsSync = s.preferences.HostSkillsSync
 	input.HostSkillsSource = s.preferences.HostSkillsSource
 	input.ChromeClaudeExtension = s.preferences.ChromeClaudeExtension
+	input.DisplayTransport = s.preferences.DisplayTransport
 	input.TransferAllowUnclean = s.preferences.TransferAllowUnclean
 	hostTools, hostPluginsOff := s.preferences.HostTools, s.preferences.HostPluginsOff
 	input.Clock12Hour = s.preferences.Clock12Hour

@@ -19,7 +19,7 @@ func DesktopAppSupportScript() string {
 		"(\n" +
 		"exec 8>\"$HOME/.local/share/desktop-apps/support.lock\"\n" +
 		"flock -w 30 8\n" +
-		clientRuntimeScript() + sharedClipboardScript() + nativeInputScript() + DesktopFileSupportScript() + guestOpenScript() + chromeManagedPolicyScript() +
+		clientRuntimeScript() + sharedClipboardScript() + nativeInputScript() + DesktopFileSupportScript() + guestOpenScript() + chromeManagedPolicyScript() + videoStreamScript() +
 		"sudo tee /usr/local/bin/desktop-app-open >/dev/null <<'DESKTOP_APP_OPEN'\n" + desktopAppOpen + "\nDESKTOP_APP_OPEN\nsudo chmod 0755 /usr/local/bin/desktop-app-open\n" +
 		"sudo install -d -m 0755 /usr/local/lib/desktop-apps\n" +
 		"printf 'cage-browser ALL=(cage) NOPASSWD: /usr/local/bin/desktop-app-open --stdin\\n' | sudo tee /etc/sudoers.d/desktop-apps >/dev/null\nsudo chmod 0440 /etc/sudoers.d/desktop-apps\n" +
