@@ -74,3 +74,21 @@ func TestRefreshProjectFilesNeedsARunningLinuxGuest(t *testing.T) {
 		t.Fatalf("stopped environment: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestProjectRefreshResultJSONShape(t *testing.T) {
+	data, err := json.Marshal(projectRefreshResult{
+		Refreshed:   true,
+		Checked:     2,
+		Reconnected: []string{"/proj/a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["refreshed"] != true || decoded["checked"] != float64(2) {
+		t.Fatalf("unexpected refresh payload: %s", data)
+	}
+}

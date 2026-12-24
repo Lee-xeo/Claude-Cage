@@ -51,6 +51,19 @@ var guestAudio string
 //go:embed guest-audio-input.py
 var guestAudioInput string
 
+//go:embed drop-fs-cache.sh
+var dropFSCacheHelper string
+
+//go:embed refresh-shared-files.sh
+var refreshSharedFilesHelper string
+
+func sharedFileCacheScript() string {
+	return "sudo install -d -m 0755 /usr/local/libexec /usr/local/bin\n" +
+		"sudo tee /usr/local/libexec/drop-fs-cache >/dev/null <<'CAGE_DROP_FS_CACHE'\n" + dropFSCacheHelper + "\nCAGE_DROP_FS_CACHE\nsudo chmod 0755 /usr/local/libexec/drop-fs-cache\n" +
+		"sudo tee /usr/local/bin/refresh-shared-files >/dev/null <<'CAGE_REFRESH_SHARED_FILES'\n" + refreshSharedFilesHelper + "\nCAGE_REFRESH_SHARED_FILES\nsudo chmod 0755 /usr/local/bin/refresh-shared-files\n" +
+		"printf 'cage ALL=(root) NOPASSWD: /usr/local/libexec/drop-fs-cache\\n' | sudo tee /etc/sudoers.d/refresh-shared-files >/dev/null\nsudo chmod 0440 /etc/sudoers.d/refresh-shared-files\n"
+}
+
 func guestAudioInputScript() string {
 	return "sudo tee /usr/local/libexec/audio-input >/dev/null <<'CAGE_AUDIO_INPUT'\n" + guestAudioInput + "\nCAGE_AUDIO_INPUT\nsudo chmod 0755 /usr/local/libexec/audio-input\n"
 }
@@ -437,7 +450,7 @@ unset account_name
 `
 
 func componentStartScript() string {
-	return clearAccountComment + APTBootstrapScript + "\n" + guestMigrationScript + "\n" + claudeAccountScript() + toolInstallFunctions() + "\n" + browserServices() + "\nsudo tee /etc/workbench/editor-theme.json >/dev/null <<'CAGE_EDITOR_THEME'\n" + editorTheme + "\nCAGE_EDITOR_THEME\nif systemctl is-active --quiet code-editor.service; then sudo systemctl stop code-editor.service; fi\n" + guestStart + "\n" + guestLegacyCleanup
+	return clearAccountComment + APTBootstrapScript + "\n" + guestMigrationScript + "\n" + sharedFileCacheScript() + claudeAccountScript() + toolInstallFunctions() + "\n" + browserServices() + "\nsudo tee /etc/workbench/editor-theme.json >/dev/null <<'CAGE_EDITOR_THEME'\n" + editorTheme + "\nCAGE_EDITOR_THEME\nif systemctl is-active --quiet code-editor.service; then sudo systemctl stop code-editor.service; fi\n" + guestStart + "\n" + guestLegacyCleanup
 }
 
 func markGuestStart(body string) string {

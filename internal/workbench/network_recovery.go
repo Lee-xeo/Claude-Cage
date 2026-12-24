@@ -268,6 +268,9 @@ func (s *Server) finishNetworkRecovery(expected networkRecovery, err error) erro
 	}
 	if err == nil || s.closing || s.networkPaused || s.safety.pauseVersion != expected.PauseVersion || errors.Is(err, context.Canceled) || errors.Is(err, cage.ErrObservationSuperseded) {
 		s.recovery = networkRecovery{}
+		if err == nil && !s.closing {
+			s.healProjectSharesAfterWake()
+		}
 		return err
 	}
 	if current.RunID != "" {

@@ -63,6 +63,12 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": {"ui": {"visibility": ["model"]}},
     },
     {
+        "name": "workspace_refresh_project_files",
+        "description": "Drop stale guest filesystem caches for shared project folders and check or reconnect stale mounts.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_meta": {"ui": {"visibility": ["model"]}},
+    },
+    {
         "name": "workspace_manage_extension",
         "description": "Enable or disable a non-core extension, or trigger an extension reload. Always requires explicit user confirmation.",
         "inputSchema": {
@@ -95,6 +101,10 @@ CAPABILITIES_INFO = {
         "project_file_cache": "boolean",
         "browser_home_url": "http(s):// URL",
         "claude_terminal_command": "non-empty command string",
+    },
+    "project_files": {
+        "actions": ["refresh"],
+        "description": "Drop stale caches and verify/reconnect shared project mounts.",
     },
     "extensions": {
         "actions": ["enable", "disable", "reload"],
@@ -160,6 +170,9 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if not args:
             return err_result("provide at least one preference field to update")
         ok, res = api_call("POST", "/preferences", args)
+        return ok_json(res) if ok else err_result(str(res))
+    if name == "workspace_refresh_project_files":
+        ok, res = api_call("POST", "/projects/refresh", {})
         return ok_json(res) if ok else err_result(str(res))
     if name == "workspace_manage_extension":
         action = args.get("action", "")

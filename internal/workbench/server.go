@@ -129,6 +129,7 @@ type Server struct {
 	tailnetTool             func(context.Context, string, json.RawMessage) (*mcp.CallToolResult, error)
 	hostViewMu              sync.Mutex
 	hostViewKeyData         []byte
+	hostSkills              hostSkillsState
 	projectErrors           []projectShareError
 	clientMounts            map[string]*guestClientMount
 	clientWorkspace         string
@@ -331,6 +332,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/host/interfaces", s.hostInterfaces)
 	mux.HandleFunc("GET /api/host-tools", s.getHostTools)
 	mux.HandleFunc("POST /api/host-tools", s.setHostTools)
+	mux.HandleFunc("GET /api/host-skills", s.getHostSkills)
+	mux.HandleFunc("POST /api/host-skills", s.updateHostSkills)
 	mux.HandleFunc("POST /api/host-tools/call", s.callHostTool)
 	mux.HandleFunc("GET /api/host-tools/market", s.getHostMarket)
 	mux.HandleFunc("GET /api/host-tools/market/stats", s.getHostMarketStats)
@@ -650,6 +653,8 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	input.MobileRelay = s.preferences.MobileRelay
 	input.BalancedDisplay = s.preferences.BalancedDisplay
 	input.ProjectFileCache = s.preferences.ProjectFileCache
+	input.HostSkillsSync = s.preferences.HostSkillsSync
+	input.HostSkillsSource = s.preferences.HostSkillsSource
 	input.TransferAllowUnclean = s.preferences.TransferAllowUnclean
 	hostTools, hostPluginsOff := s.preferences.HostTools, s.preferences.HostPluginsOff
 	input.Clock12Hour = s.preferences.Clock12Hour

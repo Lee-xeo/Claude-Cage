@@ -185,6 +185,14 @@ func proposedSettings(input Settings, old cage.Config, profile string) (cage.Con
 		return c, p, egressErr
 	}
 	p.EgressInterface = egress
+	p.HostSkillsSource = strings.TrimSpace(p.HostSkillsSource)
+	if p.HostSkillsSource != "" {
+		clean := filepath.Clean(p.HostSkillsSource)
+		if info, err := os.Stat(clean); err != nil || !info.IsDir() {
+			return c, p, errors.New("宿主机技能目录不存在或不可读取")
+		}
+		p.HostSkillsSource = clean
+	}
 	p.BrowserHomeURL = strings.TrimSpace(browserHomeURL(p))
 	home, e := url.Parse(p.BrowserHomeURL)
 	if e != nil || home == nil || (home.Scheme != "https" && home.Scheme != "http") || home.Hostname() == "" || home.User != nil {

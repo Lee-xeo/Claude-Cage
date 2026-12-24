@@ -3799,5 +3799,8 @@
   "{0}（无 IPv4）": "{0} (sin IPv4)",
   "{0}（不存在）": "{0} (no existe)",
   "待删除会话已变化，已取消批量删除确认，请重新核对当前选择。": "Las sesiones para eliminar cambiaron; se canceló la confirmación masiva. Revisa la selección actual.",
-  "另有 {0} 个会话": "y {0} sesiones más"
+  "另有 {0} 个会话": "y {0} sesiones más",
+  "同步宿主机全局技能": "Sincronizar habilidades globales del host",
+  "默认关闭；仅同步 ~/.agents/skills 中含 SKILL.md 的目录。": "Desactivado por defecto; sincroniza solo directorios en ~/.agents/skills que contengan SKILL.md.",
+  "显式授权将宿主机全局技能目录（默认 ~/.agents/skills）按清单哈希单向同步至环境，不会覆盖环境内同名本地技能，也不会向客机写入宿主路径。": "Autoriza explícitamente la sincronización unidireccional por hash de manifiesto del directorio global de habilidades del host (~/.agents/skills por defecto) al entorno; no sobrescribe habilidades locales con el mismo nombre ni escribe rutas del host en el invitado."
 }

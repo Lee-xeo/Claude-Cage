@@ -8,6 +8,10 @@ type Preferences struct {
 	TransferAllowUnclean bool `json:"transfer_allow_unclean"`
 	BalancedDisplay      bool `json:"balanced_display"`
 	ProjectFileCache     bool `json:"project_file_cache"`
+	// HostSkillsSync enables opt-in manifest sync of host global skills into the environment.
+	HostSkillsSync bool `json:"host_skills_sync,omitempty"`
+	// HostSkillsSource overrides the default ~/.agents/skills source directory on the host.
+	HostSkillsSource string `json:"host_skills_source,omitempty"`
 	// HostTools lets Claude in the environment run commands on this computer.
 	HostTools bool `json:"host_tools,omitempty"`
 	// HostPluginsOff names the plugins the user turned off, separated by

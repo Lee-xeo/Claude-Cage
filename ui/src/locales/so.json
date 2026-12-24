@@ -3799,5 +3799,8 @@
   "{0}（无 IPv4）": "{0} (IPv4 maqan)",
   "{0}（不存在）": "{0} (ma jiro)",
   "待删除会话已变化，已取消批量删除确认，请重新核对当前选择。": "Fadhiyada la tirtirayo way isbeddeleen; xaqiijinta tirtirka wadajirka waa la joojiyay. Fadlan dib u hubi xulashada hadda.",
-  "另有 {0} 个会话": "iyo {0} fadhi oo kale"
+  "另有 {0} 个会话": "iyo {0} fadhi oo kale",
+  "同步宿主机全局技能": "La jaanqaad xirfadaha guud ee martigeliyaha",
+  "默认关闭；仅同步 ~/.agents/skills 中含 SKILL.md 的目录。": "Waa dansan tahay asal ahaan; waxay la jaanqaadaa kaliya galka ~/.agents/skills ee leh SKILL.md.",
+  "显式授权将宿主机全局技能目录（默认 ~/.agents/skills）按清单哈希单向同步至环境，不会覆盖环境内同名本地技能，也不会向客机写入宿主路径。": "Si cad ayey u oggolaanaysaa in galka xirfadaha guud ee martigeliyaha (~/.agents/skills asal ahaan) hal dhinac loogu waafajiyo deegaanka iyadoo la adeegsanayo hash-ka liiska; ma beddesho xirfadaha maxalliga ah ee isku magaca ah mana ku qorto waddooyinka martigeliyaha gudaha martida."
 }

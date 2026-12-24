@@ -336,6 +336,75 @@ func projectShareOptions(owner *reversesshfs.Owner, cache bool) string {
 	return options
 }
 
+type projectRefreshResult struct {
+	Refreshed   bool     `json:"refreshed"`
+	Checked     int      `json:"checked"`
+	Reconnected []string `json:"reconnected,omitempty"`
+	Failed      []string `json:"failed,omitempty"`
+}
+
+// refreshProjectFilesInGuest drops unused guest filesystem caches and checks
+// every active project share mount, reconnecting stale mounts after wake/sleep.
+func (s *Server) refreshProjectFilesInGuest(ctx context.Context) (projectRefreshResult, error) {
+	result := projectRefreshResult{}
+	dropCmd := "if [ -x /usr/local/libexec/drop-fs-cache ]; then sudo -n /usr/local/libexec/drop-fs-cache; else echo 2 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null; fi"
+	if _, err := s.guest(ctx, dropCmd); err != nil {
+		return result, err
+	}
+	result.Refreshed = true
+
+	s.mu.Lock()
+	paths := make([]string, 0, len(s.projectShares))
+	for p := range s.projectShares {
+		paths = append(paths, p)
+	}
+	s.mu.Unlock()
+
+	for _, p := range paths {
+		if ctx.Err() != nil {
+			break
+		}
+		result.Checked++
+		quoted := shellescape.Quote(guestPath(p))
+		checkCmd := "mountpoint -q " + quoted + " && stat " + quoted + " >/dev/null 2>&1"
+		if _, err := s.guestQuick(ctx, checkCmd); err == nil {
+			continue
+		}
+		s.mu.Lock()
+		stale := s.projectShares[p]
+		delete(s.projectShares, p)
+		s.mu.Unlock()
+		if stale != nil {
+			stale.stop()
+			stale.close()
+		}
+		if err := s.ensureProjectShare(p); err != nil {
+			result.Failed = append(result.Failed, p)
+			s.setProjectError(p, err)
+		} else {
+			result.Reconnected = append(result.Reconnected, p)
+			s.setProjectError(p, nil)
+		}
+	}
+	return result, nil
+}
+
+// healProjectSharesAfterWake drops stale kernel caches and repairs dropped
+// project shares asynchronously after host wake/network recovery.
+func (s *Server) healProjectSharesAfterWake() {
+	s.mu.Lock()
+	enabled, ready, closing := s.preferences.ProjectFileCache, s.ready, s.closing
+	s.mu.Unlock()
+	if !enabled || !ready || closing {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(s.lifetimeContext(), 15*time.Second)
+		defer cancel()
+		_, _ = s.refreshProjectFilesInGuest(ctx)
+	}()
+}
+
 // refreshProjectFiles makes the guest forget what it cached about shared
 // files, so that changes made on the host are visible at once. A file some
 // process holds open keeps its cached attributes until they expire.
@@ -347,14 +416,14 @@ func (s *Server) refreshProjectFiles(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "环境尚未就绪，请稍后重试", 409)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	// Unused directory entries and inodes of every filesystem; nothing is lost.
-	if _, err := s.guest(ctx, "echo 2 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null"); err != nil {
+	result, err := s.refreshProjectFilesInGuest(ctx)
+	if err != nil {
 		http.Error(w, "项目文件未能刷新，请稍后重试", 502)
 		return
 	}
-	jsonReply(w, map[string]bool{"refreshed": true})
+	jsonReply(w, result)
 }
 
 type sharedProjects struct {

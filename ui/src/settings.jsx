@@ -803,6 +803,14 @@ export function SettingsPanel({
                     <input type="checkbox" role="switch" checked={draft.project_file_cache}
                       onChange={(event) => update("project_file_cache", event.target.checked)} />
                   </label>}
+                  <label className="settings-row settings-switch-row" title={tr("显式授权将宿主机全局技能目录（默认 ~/.agents/skills）按清单哈希单向同步至环境，不会覆盖环境内同名本地技能，也不会向客机写入宿主路径。")}>
+                    <span className="settings-row-copy">
+                      <strong>{tr("同步宿主机全局技能")}</strong>
+                      <small>{tr("默认关闭；仅同步 ~/.agents/skills 中含 SKILL.md 的目录。")}</small>
+                    </span>
+                    <input type="checkbox" role="switch" checked={Boolean(draft.host_skills_sync)}
+                      onChange={(event) => update("host_skills_sync", event.target.checked)} />
+                  </label>
                   <label className="settings-row settings-switch-row" title={tr("支持的格式始终自动清理。开启后，无法安全清理的照片和音视频可通过上传和文件剪贴板原样传递，可能保留 GPS 定位、时区和地区元数据。保存后对新的传递生效；共享项目目录始终按原文件读写。")}>
                     <span className="settings-row-copy">
                       <strong>{tr("允许未支持格式原样传递")}</strong>

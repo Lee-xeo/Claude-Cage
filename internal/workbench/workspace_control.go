@@ -54,6 +54,7 @@ func (s *Server) startWorkspaceControlBridge() (*workspaceControlBridge, error) 
 	mux.HandleFunc("POST /appearance", b.handleAppearance)
 	mux.HandleFunc("POST /preferences", b.handlePreferences)
 	mux.HandleFunc("POST /extensions", b.handleExtensions)
+	mux.HandleFunc("POST /projects/refresh", b.handleRefreshProjects)
 	b.server = &http.Server{
 		Handler:           b.authorize(mux),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -383,6 +384,25 @@ func (b *workspaceControlBridge) handlePreferences(w http.ResponseWriter, r *htt
 			"claude_terminal_command": claudeTerminalCommand(next),
 		},
 	})
+}
+
+func (b *workspaceControlBridge) handleRefreshProjects(w http.ResponseWriter, r *http.Request) {
+	s := b.owner
+	s.mu.Lock()
+	ready, closing := s.ready, s.closing
+	s.mu.Unlock()
+	if closing || !ready {
+		http.Error(w, "environment is not ready", http.StatusConflict)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	result, err := s.refreshProjectFilesInGuest(ctx)
+	if err != nil {
+		http.Error(w, "failed to refresh shared project files", http.StatusBadGateway)
+		return
+	}
+	jsonReply(w, result)
 }
 
 func (b *workspaceControlBridge) handleExtensions(w http.ResponseWriter, r *http.Request) {
