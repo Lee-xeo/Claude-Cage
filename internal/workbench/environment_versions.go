@@ -201,6 +201,9 @@ func (s *Server) synchronizeEnvironment() error {
 	if err := s.closeProxyGate(message); err != nil {
 		return err
 	}
+	if _, snapErr := createUpgradeSnapshot(s.profile, "component-update"); snapErr != nil {
+		return snapErr
+	}
 	// Publish the new guest-only binary before runCage restarts its controller;
 	// otherwise updated JavaScript would keep talking to the old protocol.
 	if err := s.refreshInstalledTailnet(); err != nil {

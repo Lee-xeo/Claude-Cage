@@ -84,6 +84,40 @@ extract_engine() {
     check_elf_arch "$stage/engine-tools/$binary" || exit 78
   done
 }
+backup_profile_tar() {
+  local ts archive files=()
+  mkdir -p "$root/backups"
+  ts=$(date -u +%Y%m%dT%H%M%SZ)
+  archive="$root/backups/pre-upgrade-$ts.tar.gz"
+  for f in config.json workbench.json dns.json projects.json guest-profile.json; do
+    [[ -f "$profile/$f" ]] && files+=("$f")
+  done
+  if (( ${#files[@]} > 0 )); then
+    tar -czf "$archive" -C "$profile" "${files[@]}" || return 1
+    tar -tzf "$archive" >/dev/null || { rm -f -- "$archive"; return 1; }
+  fi
+}
+
+restore_rollback_point() {
+  local rb="$root/rollback-point"
+  [[ -d "$rb" ]] || return 1
+  for name in cage mihomo; do
+    if [[ -f "$rb/$name" ]]; then
+      install -m 700 "$rb/$name" "$root/bin/$name.new"
+      mv "$root/bin/$name.new" "$root/bin/$name"
+    fi
+  done
+  [[ -f "$rb/image-id" ]] && cp -f "$rb/image-id" "$root/image-id"
+  [[ -f "$rb/kit-id" ]] && cp -f "$rb/kit-id" "$root/kit-id"
+  if [[ -n "${DOCKER_HOST:-}" && -x "$root/engine/tools/docker" ]]; then
+    if "$root/engine/tools/docker" image inspect cage-guest:previous >/dev/null 2>&1; then
+      "$root/engine/tools/docker" tag cage-guest:previous cage-guest:active >/dev/null 2>&1 || true
+    fi
+  fi
+  systemctl --user restart "$unit.service" >/dev/null 2>&1 || return 1
+  systemctl --user is-active --quiet "$unit.service"
+}
+
 case "$action" in
 probe)
   if [[ "$exe" == cage ]] && owned; then
@@ -271,5 +305,31 @@ install)
   "$cage" setup >"$root/setup.log" 2>&1 || exit 72
   systemctl --user enable --now "$unit.service" || exit 73
   touch "$root/ready" ;;
+upgrade)
+  preflight; owned || exit 65
+  exec 9>"$root/install.lock"
+  flock -n 9 || exit 67
+  backup_profile_tar || exit 72
+  rb="$root/rollback-point"
+  mkdir -p "$rb"
+  for name in cage mihomo; do
+    [[ -f "$root/bin/$name" ]] && cp -f "$root/bin/$name" "$rb/$name"
+  done
+  [[ -f "$root/image-id" ]] && cp -f "$root/image-id" "$rb/image-id"
+  [[ -f "$root/kit-id" ]] && cp -f "$root/kit-id" "$rb/kit-id"
+  export DOCKER_HOST="unix:///run/user/$(id -u)/$engine/docker.sock" DOCKER_CONFIG="$root/engine/client"
+  if [[ -x "$root/engine/tools/docker" && -f "$root/image-id" ]]; then
+    prev_image=$(cat "$root/image-id")
+    "$root/engine/tools/docker" image inspect "$prev_image" >/dev/null 2>&1 && \
+      "$root/engine/tools/docker" tag "$prev_image" cage-guest:previous >/dev/null 2>&1 || true
+  fi
+  if ! (systemctl --user restart "$unit.service" && systemctl --user is-active --quiet "$unit.service" && "$root/bin/cage" server-entry --json >/dev/null); then
+    restore_rollback_point || true
+    exit 73
+  fi ;;
+rollback)
+  preflight; owned || exit 65
+  export DOCKER_HOST="unix:///run/user/$(id -u)/$engine/docker.sock" DOCKER_CONFIG="$root/engine/client"
+  restore_rollback_point || exit 73 ;;
 *) exit 2 ;;
 esac
