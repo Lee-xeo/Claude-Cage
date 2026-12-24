@@ -64,7 +64,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "workspace_refresh_project_files",
-        "description": "Drop stale guest filesystem caches for shared project folders and check or reconnect stale mounts.",
+        "description": "Drop stale filesystem caches for shared project folders and check or reconnect stale mounts.",
         "inputSchema": {"type": "object", "properties": {}},
         "_meta": {"ui": {"visibility": ["model"]}},
     },
