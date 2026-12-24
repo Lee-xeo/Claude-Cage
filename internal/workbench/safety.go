@@ -85,8 +85,27 @@ type guestObservation struct {
 	DNSUDPAttempted        bool                `json:"dns_udp_attempted,omitempty"`
 	DNSTCPConnected        *bool               `json:"dns_tcp_connected,omitempty"`
 	DoTConnected           *bool               `json:"dot_connected,omitempty"`
-	Resolvers              resolverObservation `json:"resolvers,omitempty"`
-	IPv6GlobalAddresses    *int                `json:"ipv6_global_addresses,omitempty"`
+	Resolvers              resolverObservation      `json:"resolvers,omitempty"`
+	IPv6GlobalAddresses    *int                     `json:"ipv6_global_addresses,omitempty"`
+	RuntimeAudit           *runtimeAuditObservation `json:"runtime_audit,omitempty"`
+}
+type procEnvLeak struct {
+	Proc string `json:"proc"`
+	Var  string `json:"var"`
+	Kind string `json:"kind"`
+}
+type mountDescriptor struct {
+	FS     string `json:"fs"`
+	Root   string `json:"root"`
+	Target string `json:"target"`
+	Source string `json:"source"`
+}
+type runtimeAuditObservation struct {
+	ScannedProcs int               `json:"scanned_procs"`
+	ProcEnvLeaks []procEnvLeak     `json:"proc_env_leaks"`
+	Mounts       []mountDescriptor `json:"mounts"`
+	DMI          map[string]string `json:"dmi"`
+	Error        string            `json:"error,omitempty"`
 }
 type resolverObservation struct {
 	Count    *int  `json:"count"`
@@ -869,6 +888,119 @@ func (s *Server) ipv6PolicyVerified(v guestObservation, before, after cage.GateS
 	return v.IPv6DefaultRoutes == 0 || after.Counters.IPv6Denied > before.Counters.IPv6Denied
 }
 
+// Package-level hook so tests can verify dual-exit handling deterministically.
+var probeDomesticExitIPFunc = cage.ProbeDomesticExitIP
+
+func hostRuntimeLeakMarkers() []string {
+	markers := []string{"claude-cage", ".lima", "docker", "podman", "wsl"}
+	if home, err := os.UserHomeDir(); err == nil {
+		base := strings.ToLower(strings.TrimSpace(filepath.Base(home)))
+		if len(base) >= 3 {
+			switch base {
+			case "root", "user", "admin", "home", "users", "administrator":
+			default:
+				markers = append(markers, base)
+			}
+		}
+	}
+	return markers
+}
+
+func evaluateRuntimeIdentityAudit(obs *runtimeAuditObservation, hostMarkers []string, qemuRuntime bool) (cage.CheckState, string, string) {
+	if obs == nil {
+		return cage.CheckUnknown, "未取得运行态进程与挂载审计结果（可能运行的是旧版客机探针）", "更新环境组件后重新检测"
+	}
+	if obs.Error != "" {
+		return cage.CheckUnknown, "运行态反向审计读取失败：" + diagnostics.Redact(obs.Error), "重新检测或在设置中导出诊断包"
+	}
+	var issues []string
+	if len(obs.ProcEnvLeaks) > 0 {
+		var vars []string
+		seen := map[string]bool{}
+		for _, leak := range obs.ProcEnvLeaks {
+			label := leak.Proc + ":" + leak.Var
+			if !seen[label] && len(vars) < 6 {
+				seen[label] = true
+				vars = append(vars, label)
+			}
+		}
+		issues = append(issues, fmt.Sprintf("桌面或应用进程环境中发现残留特征变量（%s）", strings.Join(vars, "、")))
+	}
+	if len(obs.Mounts) > 0 && len(hostMarkers) > 0 {
+		var mountHits []string
+		seen := map[string]bool{}
+		for _, m := range obs.Mounts {
+			combined := strings.ToLower(m.Root + " " + m.Target + " " + m.Source)
+			for _, marker := range hostMarkers {
+				if marker == "" || !strings.Contains(combined, strings.ToLower(marker)) {
+					continue
+				}
+				label := m.Target
+				if label == "" {
+					label = m.FS
+				}
+				if !seen[label] && len(mountHits) < 4 {
+					seen[label] = true
+					mountHits = append(mountHits, label)
+				}
+				break
+			}
+		}
+		if len(mountHits) > 0 {
+			issues = append(issues, fmt.Sprintf("挂载表路径可能暴露宿主特征或项目名（%s）", strings.Join(mountHits, "、")))
+		}
+	}
+	if qemuRuntime && len(obs.DMI) > 0 {
+		virtTokens := []string{"qemu", "bochs", "seabios", "virtualbox", "vmware", "lima"}
+		var dmiHits []string
+		for _, field := range []string{"sys_vendor", "product_name", "board_vendor", "bios_vendor"} {
+			val := strings.ToLower(obs.DMI[field])
+			if val == "" {
+				continue
+			}
+			for _, token := range virtTokens {
+				if strings.Contains(val, token) {
+					dmiHits = append(dmiHits, field+"="+obs.DMI[field])
+					break
+				}
+			}
+		}
+		if len(dmiHits) > 0 {
+			issues = append(issues, fmt.Sprintf("DMI/SMBIOS 仍包含虚拟化标识（%s）", strings.Join(dmiHits, "、")))
+		}
+	}
+	if len(issues) > 0 {
+		return cage.CheckFailed, strings.Join(issues, "；"), "使用“一键换机”或升级到含整机 SMBIOS 画像的虚拟机配置，并检查共享目录命名与进程启动环境"
+	}
+	return cage.CheckPassed, fmt.Sprintf("已扫描 %d 个桌面/应用进程、%d 条非系统挂载与 DMI 信息，未发现残留特征环境变量、宿主路径或虚拟化标识", obs.ScannedProcs, len(obs.Mounts)), ""
+}
+
+func evaluateDualExitConsistency(overseasIP, domesticIP string, domesticErr error) (cage.CheckState, string, string) {
+	if overseasIP == "" {
+		return cage.CheckUnknown, "尚未取得海外出口 IP，无法核对国内外双出口一致性", "完成代理检测后重新检查"
+	}
+	if domesticErr != nil || domesticIP == "" {
+		return cage.CheckUnknown, "经当前代理未能访问国内 IP 回显服务，无法完成双出口分流核对（不影响隔离放行）", "如怀疑存在国内分流泄露，可确认节点支持访问国内检测服务后重检"
+	}
+	if domesticIP == overseasIP {
+		return cage.CheckPassed, fmt.Sprintf("国内外双出口回显一致（%s），未检测到国内分流泄露", overseasIP), ""
+	}
+	detail := fmt.Sprintf("国内外出口不一致：海外 %s，国内 %s", overseasIP, domesticIP)
+	if exitpolicy.IsMainlandChinaIP(domesticIP) {
+		detail += "（国内回显命中中国大陆网段，存在直连分流风险）"
+	}
+	return cage.CheckFailed, detail, "检查代理客户端或节点是否存在绕过/国内直连分流规则，确保全部流量经同一出口转发"
+}
+
+// Package-level helper keeps host identity markers strictly on the host side.
+func (s *Server) isQEMURuntime(ctx context.Context) bool {
+	if containerenv.Configured(s.profile) {
+		return false
+	}
+	runtimeKind, _, _ := s.detectRuntimeAndIdentity(ctx)
+	return runtimeKind == "qemu"
+}
+
 func browserSettingsMismatch(v browserObservation, cfg cage.Config) string {
 	var mismatches []string
 	if v.Timezone == "" || v.Timezone != v.ExpectedTimezone {
@@ -1388,6 +1520,18 @@ func (s *Server) runSafetyCheck() (returned error) {
 	}
 	set("exit_consistency", result, message, "选择非中国大陆出口，并核对静态 IP 或允许地区；静态 IP 和不限地区均须确认出口国家，已有基准不会随重检改变")
 	report.Checks = append(report.Checks, cage.SafetyCheck{ID: "third_party_reputation", Title: "第三方 IP 信誉", State: cage.CheckUnknown, CheckedAt: time.Now(), Evidence: "未自动获取社区评分。可在 Cage 浏览器中打开补充检查；结果不替代底层隔离证据。"})
+	auditState, auditEvidence, auditRemedy := evaluateRuntimeIdentityAudit(boundary.RuntimeAudit, hostRuntimeLeakMarkers(), s.isQEMURuntime(ctx))
+	report.Checks = append(report.Checks, cage.SafetyCheck{ID: "runtime_identity_audit", Title: "运行态进程与挂载去特征", Critical: false, State: auditState, Evidence: auditEvidence, Remedy: auditRemedy, CheckedAt: time.Now()})
+	if hostIP != "" {
+		domCtx, domCancel := context.WithTimeout(ctx, 6*time.Second)
+		domIP, domErr := probeDomesticExitIPFunc(domCtx, cfg)
+		domCancel()
+		dualState, dualEvidence, dualRemedy := evaluateDualExitConsistency(hostIP, domIP, domErr)
+		report.Checks = append(report.Checks, cage.SafetyCheck{ID: "dual_exit_consistency", Title: "国内外双出口分流核对", Critical: false, State: dualState, Evidence: dualEvidence, Remedy: dualRemedy, CheckedAt: time.Now()})
+	} else {
+		dualState, dualEvidence, dualRemedy := evaluateDualExitConsistency("", "", nil)
+		report.Checks = append(report.Checks, cage.SafetyCheck{ID: "dual_exit_consistency", Title: "国内外双出口分流核对", Critical: false, State: dualState, Evidence: dualEvidence, Remedy: dualRemedy, CheckedAt: time.Now()})
+	}
 	s.mu.Lock()
 	autoLanguage, location := s.preferences.AutoLanguage, s.location
 	s.mu.Unlock()

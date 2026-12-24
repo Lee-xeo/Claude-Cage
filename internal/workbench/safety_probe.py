@@ -193,7 +193,126 @@ if args["stage"] in ("boundary", "environment"):
     result.update(locale_observation(args.get("locale") or os.environ.get("LC_ALL") or os.environ.get("LANG", "")))
     result.update(timezone_observation(args.get("timezone", "")))
 
+def runtime_identity_observation():
+    """Collect bounded runtime process env keys, non-system mounts and DMI strings.
+
+    Environment variable values and host usernames are never returned or requested.
+    """
+    audit_procs = {
+        "firefox", "firefox-esr", "claude", "electron", "node",
+        "Xorg", "Xvnc", "bash", "zsh", "sh", "python3",
+    }
+    product_prefixes = ("CAGE_", "CLAUDE_CAGE_", "LIMA_")
+    container_prefixes = ("DOCKER_", "PODMAN_", "CONTAINER_", "WSL_")
+    virtual_fs = {
+        "proc", "sysfs", "devtmpfs", "cgroup2", "cgroup", "tmpfs", "devpts",
+        "securityfs", "pstore", "bpf", "tracefs", "debugfs", "mqueue",
+        "hugetlbfs", "fusectl", "configfs", "autofs", "rpc_pipefs", "nsfs",
+        "overlay", "efivarfs",
+    }
+    leaks = []
+    scanned = 0
+    self_pid = os.getpid()
+    try:
+        entries = sorted(os.listdir("/proc"))
+    except OSError as exc:
+        return {"error": type(exc).__name__, "scanned_procs": 0, "proc_env_leaks": [], "mounts": [], "dmi": {}}
+    for entry in entries:
+        if not entry.isdigit() or scanned >= 256:
+            continue
+        pid = int(entry)
+        if pid == self_pid:
+            continue
+        proc_dir = Path("/proc") / entry
+        try:
+            comm = (proc_dir / "comm").read_text(errors="replace").strip()
+        except OSError:
+            continue
+        if comm not in audit_procs:
+            continue
+        scanned += 1
+        try:
+            raw_env = (proc_dir / "environ").read_bytes()
+        except OSError:
+            continue
+        for item in raw_env.split(b"\x00"):
+            if not item or b"=" not in item:
+                continue
+            raw_key, raw_val = item.split(b"=", 1)
+            key = raw_key.decode("utf-8", errors="replace")
+            upper = key.upper()
+            val_lower = raw_val.decode("utf-8", errors="replace").lower()
+            kind = ""
+            if upper.startswith(product_prefixes):
+                kind = "product_env"
+            elif upper.startswith(container_prefixes):
+                kind = "container_env"
+            elif "claude-cage" in val_lower or "/cage-" in val_lower:
+                kind = "product_env"
+            if kind:
+                leaks.append({"proc": comm[:32], "var": key[:64], "kind": kind})
+                if len(leaks) >= 20:
+                    break
+        if len(leaks) >= 20:
+            break
+
+    mounts = []
+    try:
+        for line in Path("/proc/self/mountinfo").read_text(errors="replace").splitlines():
+            parts = line.split(" - ", 1)
+            if len(parts) != 2:
+                continue
+            left = parts[0].split()
+            right = parts[1].split()
+            if len(left) < 5 or len(right) < 2:
+                continue
+            fstype = right[0]
+            if fstype in virtual_fs:
+                continue
+            mounts.append({
+                "fs": fstype[:32],
+                "root": left[3][:128],
+                "target": left[4][:128],
+                "source": right[1][:128],
+            })
+            if len(mounts) >= 32:
+                break
+    except OSError:
+        try:
+            for line in Path("/proc/mounts").read_text(errors="replace").splitlines():
+                fields = line.split()
+                if len(fields) < 3 or fields[2] in virtual_fs:
+                    continue
+                mounts.append({
+                    "fs": fields[2][:32],
+                    "root": "/",
+                    "target": fields[1][:128],
+                    "source": fields[0][:128],
+                })
+                if len(mounts) >= 32:
+                    break
+        except OSError:
+            pass
+
+    dmi = {}
+    for field in ("sys_vendor", "product_name", "board_vendor", "bios_vendor"):
+        try:
+            val = (Path("/sys/class/dmi/id") / field).read_text(errors="replace").strip()
+            if val:
+                dmi[field] = val[:64]
+        except OSError:
+            continue
+
+    return {
+        "scanned_procs": scanned,
+        "proc_env_leaks": leaks,
+        "mounts": mounts,
+        "dmi": dmi,
+    }
+
+
 if args["stage"] == "boundary":
+    result["runtime_audit"] = runtime_identity_observation()
     result["public_connected"] = connected(("1.1.1.1", 443))
     result["management_connected"] = connected((args["management_host"], args["control_port"]))
     result["link_local_connected"] = connected(("169.254.169.254", 80))

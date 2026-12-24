@@ -809,3 +809,47 @@ func TestDiagnosticProbeReasonAnd503Contract(t *testing.T) {
 		t.Fatalf("unexpected 503 payload: status=%d payload=%+v", resp.StatusCode, payload)
 	}
 }
+
+func TestProbeDomesticExitIP(t *testing.T) {
+	t.Run("valid IPv4 response", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "198.51.100.77\n")
+		}))
+		defer srv.Close()
+		ip, err := probeDomesticExitIPServices(context.Background(), srv.Client(), []exitProbeService{
+			{id: "dom1", endpoint: srv.URL},
+		}, 0)
+		if err != nil || ip != "198.51.100.77" {
+			t.Fatalf("got ip=%q err=%v, want 198.51.100.77", ip, err)
+		}
+	})
+	t.Run("fallback after invalid HTML response", func(t *testing.T) {
+		bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "<html>blocked</html>")
+		}))
+		defer bad.Close()
+		good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "203.0.113.42")
+		}))
+		defer good.Close()
+		ip, err := probeDomesticExitIPServices(context.Background(), bad.Client(), []exitProbeService{
+			{id: "bad", endpoint: bad.URL},
+			{id: "good", endpoint: good.URL},
+		}, 0)
+		if err != nil || ip != "203.0.113.42" {
+			t.Fatalf("got ip=%q err=%v, want 203.0.113.42", ip, err)
+		}
+	})
+	t.Run("all unreachable returns error", func(t *testing.T) {
+		fail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unavailable", http.StatusBadGateway)
+		}))
+		defer fail.Close()
+		ip, err := probeDomesticExitIPServices(context.Background(), fail.Client(), []exitProbeService{
+			{id: "fail", endpoint: fail.URL},
+		}, 0)
+		if err == nil || ip != "" {
+			t.Fatalf("expected error, got ip=%q err=%v", ip, err)
+		}
+	})
+}

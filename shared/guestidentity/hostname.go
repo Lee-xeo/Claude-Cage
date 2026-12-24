@@ -111,23 +111,28 @@ func randomHostnameSuffix(random io.Reader, length int) (string, error) {
 }
 
 func generateHostname(random io.Reader) (string, error) {
+	hostname, _, err := generateHostnameWithVendor(random)
+	return hostname, err
+}
+
+func generateHostnameWithVendor(random io.Reader) (string, string, error) {
 	catalog, err := loadHardwareCatalog()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	// Five equally likely styles, not a claim about hardware/OS market share:
 	// Windows desktop/laptop, two OEM-model slots, and a motherboard-model slot.
 	style, err := randomIndex(random, 5)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if style < 2 {
 		prefix := []string{"DESKTOP", "LAPTOP"}[style]
 		suffix, err := randomHostnameSuffix(random, 7)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		return prefix + "-" + suffix, nil
+		return prefix + "-" + suffix, "", nil
 	}
 	profiles := catalog.computers
 	if style == 4 {
@@ -135,26 +140,26 @@ func generateHostname(random io.Reader) (string, error) {
 	}
 	index, err := randomIndex(random, len(profiles))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	extra, err := randomIndex(random, 2)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	suffix, err := randomHostnameSuffix(random, 6+extra)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	hostname := profiles[index].prefix + "-" + suffix
 	lower, err := randomIndex(random, 2)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if lower == 1 {
 		hostname = strings.ToLower(hostname)
 	}
 	if !hostnamePattern.MatchString(hostname) {
-		return "", fmt.Errorf("generated hostname exceeds portable naming rules")
+		return "", "", fmt.Errorf("generated hostname exceeds portable naming rules")
 	}
-	return hostname, nil
+	return hostname, profiles[index].vendor, nil
 }

@@ -94,6 +94,64 @@ const (
 	diagnosticProbeTimeout = 14 * time.Second
 )
 
+var domesticExitProbeServices = []exitProbeService{
+	{id: "ipip", name: "国内检测服务 (ipip.net)", endpoint: "https://myip.ipip.net/ip"},
+	{id: "ipw", name: "国内检测服务 (ipw.cn)", endpoint: "https://4.ipw.cn/"},
+}
+
+const (
+	domesticExitProbeTimeout = 5 * time.Second
+	domesticExitProbeStagger = time.Second
+)
+
+// ProbeDomesticExitIP measures the visible IPv4 exit address against fixed
+// domestic echo endpoints strictly through the configured proxy. A mismatch
+// with the overseas probe exposes domestic split-tunnel / direct-route leaks.
+func ProbeDomesticExitIP(ctx context.Context, cfg Config) (string, error) {
+	e, err := NewEgress(cfg)
+	if err != nil {
+		return "", err
+	}
+	transport := &http.Transport{Proxy: nil, DialContext: e.DialContext, DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       domesticExitProbeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("probe redirect refused") },
+	}
+	return probeDomesticExitIPServices(ctx, client, domesticExitProbeServices, domesticExitProbeStagger)
+}
+
+func probeDomesticExitIPServices(ctx context.Context, client *http.Client, services []exitProbeService, stagger time.Duration) (string, error) {
+	if len(services) == 0 {
+		return "", errors.New("no domestic exit probe services configured")
+	}
+	var lastErr error
+	for i, service := range services {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		ip, err := queryExitIPService(ctx, client, service)
+		if err == nil {
+			return ip, nil
+		}
+		lastErr = err
+		if i+1 < len(services) && stagger > 0 {
+			timer := time.NewTimer(stagger)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	if lastErr == nil {
+		lastErr = ErrExitProbeTimeout
+	}
+	return "", lastErr
+}
+
 // An empty reachability URL skips the follow-up request after a timeout.
 func probeExitIP(ctx context.Context, e *Egress, reachability string) (string, error) {
 	transport := &http.Transport{Proxy: nil, DialContext: e.DialContext, DisableKeepAlives: true}

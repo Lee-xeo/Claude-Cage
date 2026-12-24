@@ -43,6 +43,8 @@ type deviceResetSummary struct {
 	UUIDPrefix            string `json:"uuid_prefix,omitempty"`
 	MachineIDPrefix       string `json:"machine_id_prefix,omitempty"`
 	SystemSerialSuffix    string `json:"system_serial_suffix,omitempty"`
+	HardwareVendor        string `json:"hardware_vendor,omitempty"`
+	HardwareModel         string `json:"hardware_model,omitempty"`
 	Username              string `json:"username,omitempty"`
 	BrowserUsername       string `json:"browser_username,omitempty"`
 	AudioDescription      string `json:"audio_description,omitempty"`
@@ -318,6 +320,10 @@ func buildDeviceSummary(profile *guestprofile.Profile, id *guestidentity.Identit
 		summary.UUIDPrefix = prefixOf(id.UUID, 8)
 		if id.SystemSerial != "" {
 			summary.SystemSerialSuffix = suffixOf(id.SystemSerial, 4)
+		}
+		if id.SMBIOS != nil {
+			summary.HardwareVendor = id.SMBIOS.Vendor
+			summary.HardwareModel = id.SMBIOS.Product
 		}
 		if summary.MachineIDPrefix == "" && len(id.MachineID()) >= 8 {
 			summary.MachineIDPrefix = id.MachineID()[:8]

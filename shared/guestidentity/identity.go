@@ -15,13 +15,14 @@ import (
 )
 
 type Identity struct {
-	Hostname          string `json:"hostname" yaml:"hostname"`
-	UUID              string `json:"uuid" yaml:"uuid"`
-	MACAddress        string `json:"macAddress" yaml:"macAddress"`
-	GatewayMACAddress string `json:"gatewayMacAddress" yaml:"gatewayMacAddress"`
-	SystemSerial      string `json:"systemSerial,omitempty" yaml:"systemSerial,omitempty"`
-	BoardSerial       string `json:"boardSerial,omitempty" yaml:"boardSerial,omitempty"`
-	ChassisSerial     string `json:"chassisSerial,omitempty" yaml:"chassisSerial,omitempty"`
+	Hostname          string         `json:"hostname" yaml:"hostname"`
+	UUID              string         `json:"uuid" yaml:"uuid"`
+	MACAddress        string         `json:"macAddress" yaml:"macAddress"`
+	GatewayMACAddress string         `json:"gatewayMacAddress" yaml:"gatewayMacAddress"`
+	SystemSerial      string         `json:"systemSerial,omitempty" yaml:"systemSerial,omitempty"`
+	BoardSerial       string         `json:"boardSerial,omitempty" yaml:"boardSerial,omitempty"`
+	ChassisSerial     string         `json:"chassisSerial,omitempty" yaml:"chassisSerial,omitempty"`
+	SMBIOS            *SMBIOSProfile `json:"smbios,omitempty" yaml:"smbios,omitempty"`
 }
 
 // New uses independent random bytes for the hostname, UUID, MACs and hardware serials.
@@ -29,7 +30,7 @@ type Identity struct {
 func New() (*Identity, error) { return generate(rand.Reader) }
 
 func generate(random io.Reader) (*Identity, error) {
-	hostname, err := generateHostname(random)
+	hostname, vendor, err := generateHostnameWithVendor(random)
 	if err != nil {
 		return nil, fmt.Errorf("generate guest hostname: %w", err)
 	}
@@ -48,15 +49,7 @@ func generate(random io.Reader) (*Identity, error) {
 		b[27] ^= 1
 		gateway = mac(b[22:28])
 	}
-	systemSerial, err := randomHostnameSuffix(random, 12)
-	if err != nil {
-		return nil, err
-	}
-	boardSerial, err := randomHostnameSuffix(random, 12)
-	if err != nil {
-		return nil, err
-	}
-	chassisSerial, err := randomHostnameSuffix(random, 12)
+	smbios, systemSerial, boardSerial, chassisSerial, err := generateSMBIOS(random, vendor)
 	if err != nil {
 		return nil, err
 	}
@@ -65,12 +58,13 @@ func generate(random io.Reader) (*Identity, error) {
 		UUID:       fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:16]),
 		MACAddress: guest, GatewayMACAddress: gateway,
 		SystemSerial: systemSerial, BoardSerial: boardSerial, ChassisSerial: chassisSerial,
+		SMBIOS: smbios,
 	}, nil
 }
 
 var hostnamePattern = regexp.MustCompile(`^[A-Za-z](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$`)
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-var serialPattern = regexp.MustCompile(`^[A-Z0-9]{8,24}$`)
+var serialPattern = regexp.MustCompile(`^[A-Z0-9/][A-Z0-9/-]{5,30}[A-Z0-9/]$`)
 
 func (i *Identity) Validate() error {
 	if i == nil || !hostnamePattern.MatchString(i.Hostname) || !uuidPattern.MatchString(i.UUID) {
@@ -88,6 +82,11 @@ func (i *Identity) Validate() error {
 	for _, serial := range []string{i.SystemSerial, i.BoardSerial, i.ChassisSerial} {
 		if serial != "" && !serialPattern.MatchString(serial) {
 			return errors.New("invalid guest hardware serial")
+		}
+	}
+	if i.SMBIOS != nil {
+		if err := i.SMBIOS.Validate(); err != nil {
+			return err
 		}
 	}
 	return nil

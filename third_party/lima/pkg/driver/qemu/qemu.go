@@ -1090,11 +1090,39 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
 	return exe, args, nil
 }
 
+func sanitizeSMBIOSValue(value string) string {
+	return strings.NewReplacer(",", "", "=", "", "\r", "", "\n", "", "\x00", "").Replace(value)
+}
+
 func guestIdentityArgs(identity *guestidentity.Identity) []string {
 	if identity == nil {
 		return nil
 	}
 	args := []string{"-uuid", identity.UUID}
+	if s := identity.SMBIOS; s != nil && s.Validate() == nil {
+		args = append(args,
+			"-smbios", fmt.Sprintf("type=0,vendor=%s,version=%s,date=%s",
+				sanitizeSMBIOSValue(s.BIOSVendor),
+				sanitizeSMBIOSValue(s.BIOSVersion),
+				sanitizeSMBIOSValue(s.BIOSDate)),
+			"-smbios", fmt.Sprintf("type=1,manufacturer=%s,product=%s,serial=%s,sku=%s,family=%s,uuid=%s",
+				sanitizeSMBIOSValue(s.Vendor),
+				sanitizeSMBIOSValue(s.Product),
+				sanitizeSMBIOSValue(identity.SystemSerial),
+				sanitizeSMBIOSValue(s.SKU),
+				sanitizeSMBIOSValue(s.Family),
+				identity.UUID),
+			"-smbios", fmt.Sprintf("type=2,manufacturer=%s,product=%s,serial=%s",
+				sanitizeSMBIOSValue(s.BoardVendor),
+				sanitizeSMBIOSValue(s.BoardProduct),
+				sanitizeSMBIOSValue(identity.BoardSerial)),
+			"-smbios", fmt.Sprintf("type=3,manufacturer=%s,type=%d,serial=%s",
+				sanitizeSMBIOSValue(s.Vendor),
+				s.ChassisType,
+				sanitizeSMBIOSValue(identity.ChassisSerial)),
+		)
+		return args
+	}
 	if identity.SystemSerial != "" {
 		args = append(args, "-smbios", fmt.Sprintf("type=1,uuid=%s,serial=%s", identity.UUID, identity.SystemSerial))
 	}

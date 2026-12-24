@@ -58,3 +58,21 @@ func CheckExitCountry(ip string, location *Location) (State, string) {
 	}
 	return Passed, "检测出口未命中大陆网段，国家或地区信息符合非大陆出口要求"
 }
+
+// IsMainlandChinaIP reports whether ip is a public IPv4 address matching the
+// bundled mainland prefix list.
+func IsMainlandChinaIP(ip string) bool {
+	if mainlandListError != nil {
+		return false
+	}
+	address, err := netip.ParseAddr(ip)
+	if err != nil || !address.Is4() || !address.IsGlobalUnicast() || address.IsPrivate() {
+		return false
+	}
+	for _, prefix := range mainlandPrefixes {
+		if prefix.Contains(address) {
+			return true
+		}
+	}
+	return false
+}

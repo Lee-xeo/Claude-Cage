@@ -1,0 +1,81 @@
+diff --git a/pkg/driver/qemu/qemu.go b/pkg/driver/qemu/qemu.go
+index 982ab671..e0861185 100644
+--- a/pkg/driver/qemu/qemu.go
++++ b/pkg/driver/qemu/qemu.go
+@@ -1090,11 +1090,39 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
+ 	return exe, args, nil
+ }
+ 
++func sanitizeSMBIOSValue(value string) string {
++	return strings.NewReplacer(",", "", "=", "", "\r", "", "\n", "", "\x00", "").Replace(value)
++}
++
+ func guestIdentityArgs(identity *guestidentity.Identity) []string {
+ 	if identity == nil {
+ 		return nil
+ 	}
+ 	args := []string{"-uuid", identity.UUID}
++	if s := identity.SMBIOS; s != nil && s.Validate() == nil {
++		args = append(args,
++			"-smbios", fmt.Sprintf("type=0,vendor=%s,version=%s,date=%s",
++				sanitizeSMBIOSValue(s.BIOSVendor),
++				sanitizeSMBIOSValue(s.BIOSVersion),
++				sanitizeSMBIOSValue(s.BIOSDate)),
++			"-smbios", fmt.Sprintf("type=1,manufacturer=%s,product=%s,serial=%s,sku=%s,family=%s,uuid=%s",
++				sanitizeSMBIOSValue(s.Vendor),
++				sanitizeSMBIOSValue(s.Product),
++				sanitizeSMBIOSValue(identity.SystemSerial),
++				sanitizeSMBIOSValue(s.SKU),
++				sanitizeSMBIOSValue(s.Family),
++				identity.UUID),
++			"-smbios", fmt.Sprintf("type=2,manufacturer=%s,product=%s,serial=%s",
++				sanitizeSMBIOSValue(s.BoardVendor),
++				sanitizeSMBIOSValue(s.BoardProduct),
++				sanitizeSMBIOSValue(identity.BoardSerial)),
++			"-smbios", fmt.Sprintf("type=3,manufacturer=%s,type=%d,serial=%s",
++				sanitizeSMBIOSValue(s.Vendor),
++				s.ChassisType,
++				sanitizeSMBIOSValue(identity.ChassisSerial)),
++		)
++		return args
++	}
+ 	if identity.SystemSerial != "" {
+ 		args = append(args, "-smbios", fmt.Sprintf("type=1,uuid=%s,serial=%s", identity.UUID, identity.SystemSerial))
+ 	}
+diff --git a/pkg/driver/qemu/smbios_test.go b/pkg/driver/qemu/smbios_test.go
+index f271f4cc..f854ac61 100644
+--- a/pkg/driver/qemu/smbios_test.go
++++ b/pkg/driver/qemu/smbios_test.go
+@@ -32,4 +32,32 @@ func TestGuestIdentityArgs(t *testing.T) {
+ 	if got := guestIdentityArgs(full); !slices.Equal(got, wantFull) {
+ 		t.Fatalf("full identity args = %v, want %v", got, wantFull)
+ 	}
++	withProfile := &guestidentity.Identity{
++		UUID:          "12345678-1234-4123-8123-123456789abc",
++		SystemSerial:  "7B9K2M4",
++		BoardSerial:   "/7B9K2M4/CNFCW00123ABCD/",
++		ChassisSerial: "7B9K2M4",
++		SMBIOS: &guestidentity.SMBIOSProfile{
++			Vendor:       "Dell Inc.",
++			Product:      "OptiPlex 7010",
++			Family:       "OptiPlex",
++			SKU:          "0B91",
++			BoardVendor:  "Dell Inc.",
++			BoardProduct: "0P7R8W",
++			ChassisType:  3,
++			BIOSVendor:   "Dell Inc.",
++			BIOSVersion:  "1.14.0",
++			BIOSDate:     "03/12/2024",
++		},
++	}
++	wantProfile := []string{
++		"-uuid", withProfile.UUID,
++		"-smbios", "type=0,vendor=Dell Inc.,version=1.14.0,date=03/12/2024",
++		"-smbios", "type=1,manufacturer=Dell Inc.,product=OptiPlex 7010,serial=7B9K2M4,sku=0B91,family=OptiPlex,uuid=" + withProfile.UUID,
++		"-smbios", "type=2,manufacturer=Dell Inc.,product=0P7R8W,serial=/7B9K2M4/CNFCW00123ABCD/",
++		"-smbios", "type=3,manufacturer=Dell Inc.,type=3,serial=7B9K2M4",
++	}
++	if got := guestIdentityArgs(withProfile); !slices.Equal(got, wantProfile) {
++		t.Fatalf("profile identity args = %v, want %v", got, wantProfile)
++	}
+ }
