@@ -3802,5 +3802,8 @@
   "另有 {0} 个会话": "y {0} sesiones más",
   "同步宿主机全局技能": "Sincronizar habilidades globales del host",
   "默认关闭；仅同步 ~/.agents/skills 中含 SKILL.md 的目录。": "Desactivado por defecto; sincroniza solo directorios en ~/.agents/skills que contengan SKILL.md.",
-  "显式授权将宿主机全局技能目录（默认 ~/.agents/skills）按清单哈希单向同步至环境，不会覆盖环境内同名本地技能，也不会向客机写入宿主路径。": "Autoriza explícitamente la sincronización unidireccional por hash de manifiesto del directorio global de habilidades del host (~/.agents/skills por defecto) al entorno; no sobrescribe habilidades locales con el mismo nombre ni escribe rutas del host en el invitado."
+  "显式授权将宿主机全局技能目录（默认 ~/.agents/skills）按清单哈希单向同步至环境，不会覆盖环境内同名本地技能，也不会向客机写入宿主路径。": "Autoriza explícitamente la sincronización unidireccional por hash de manifiesto del directorio global de habilidades del host (~/.agents/skills por defecto) al entorno; no sobrescribe habilidades locales con el mismo nombre ni escribe rutas del host en el invitado.",
+  "Chrome 自动托管 Claude 扩展": "Gestionar extensión Claude en Chrome",
+  "默认关闭；通过托管策略锁死语言并启用官方扩展。": "Desactivado por defecto; bloquea el idioma mediante políticas y activa la extensión oficial.",
+  "通过 Chrome 托管策略锁定语言并禁用偏好同步防语言回流，同时托管安装官方 Claude in Chrome 扩展。下次启动环境时生效。": "Bloquea el idioma y desactiva la sincronización de preferencias mediante políticas gestionadas de Chrome para evitar cambios de idioma, e instala la extensión oficial Claude in Chrome. Se aplica en el próximo inicio."
 }

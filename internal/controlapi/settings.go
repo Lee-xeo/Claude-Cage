@@ -12,6 +12,8 @@ type Preferences struct {
 	HostSkillsSync bool `json:"host_skills_sync,omitempty"`
 	// HostSkillsSource overrides the default ~/.agents/skills source directory on the host.
 	HostSkillsSource string `json:"host_skills_source,omitempty"`
+	// ChromeClaudeExtension enables managed Chrome policy installation of the official Claude in Chrome extension.
+	ChromeClaudeExtension bool `json:"chrome_claude_extension,omitempty"`
 	// HostTools lets Claude in the environment run commands on this computer.
 	HostTools bool `json:"host_tools,omitempty"`
 	// HostPluginsOff names the plugins the user turned off, separated by

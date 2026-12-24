@@ -811,6 +811,14 @@ export function SettingsPanel({
                     <input type="checkbox" role="switch" checked={Boolean(draft.host_skills_sync)}
                       onChange={(event) => update("host_skills_sync", event.target.checked)} />
                   </label>
+                  <label className="settings-row settings-switch-row" title={tr("通过 Chrome 托管策略锁定语言并禁用偏好同步防语言回流，同时托管安装官方 Claude in Chrome 扩展。下次启动环境时生效。")}>
+                    <span className="settings-row-copy">
+                      <strong>{tr("Chrome 自动托管 Claude 扩展")}</strong>
+                      <small>{tr("默认关闭；通过托管策略锁死语言并启用官方扩展。")}</small>
+                    </span>
+                    <input type="checkbox" role="switch" checked={Boolean(draft.chrome_claude_extension)}
+                      onChange={(event) => update("chrome_claude_extension", event.target.checked)} />
+                  </label>
                   <label className="settings-row settings-switch-row" title={tr("支持的格式始终自动清理。开启后，无法安全清理的照片和音视频可通过上传和文件剪贴板原样传递，可能保留 GPS 定位、时区和地区元数据。保存后对新的传递生效；共享项目目录始终按原文件读写。")}>
                     <span className="settings-row-copy">
                       <strong>{tr("允许未支持格式原样传递")}</strong>

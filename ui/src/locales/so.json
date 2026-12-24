@@ -3802,5 +3802,8 @@
   "另有 {0} 个会话": "iyo {0} fadhi oo kale",
   "同步宿主机全局技能": "La jaanqaad xirfadaha guud ee martigeliyaha",
   "默认关闭；仅同步 ~/.agents/skills 中含 SKILL.md 的目录。": "Waa dansan tahay asal ahaan; waxay la jaanqaadaa kaliya galka ~/.agents/skills ee leh SKILL.md.",
-  "显式授权将宿主机全局技能目录（默认 ~/.agents/skills）按清单哈希单向同步至环境，不会覆盖环境内同名本地技能，也不会向客机写入宿主路径。": "Si cad ayey u oggolaanaysaa in galka xirfadaha guud ee martigeliyaha (~/.agents/skills asal ahaan) hal dhinac loogu waafajiyo deegaanka iyadoo la adeegsanayo hash-ka liiska; ma beddesho xirfadaha maxalliga ah ee isku magaca ah mana ku qorto waddooyinka martigeliyaha gudaha martida."
+  "显式授权将宿主机全局技能目录（默认 ~/.agents/skills）按清单哈希单向同步至环境，不会覆盖环境内同名本地技能，也不会向客机写入宿主路径。": "Si cad ayey u oggolaanaysaa in galka xirfadaha guud ee martigeliyaha (~/.agents/skills asal ahaan) hal dhinac loogu waafajiyo deegaanka iyadoo la adeegsanayo hash-ka liiska; ma beddesho xirfadaha maxalliga ah ee isku magaca ah mana ku qorto waddooyinka martigeliyaha gudaha martida.",
+  "Chrome 自动托管 Claude 扩展": "Si toos ah u maamul kordhinta Claude ee Chrome",
+  "默认关闭；通过托管策略锁死语言并启用官方扩展。": "Waa dansan tahay asal ahaan; luqadda ayey ku xirtaa siyaasad waxayna shiddaa kordhinta rasmiga ah.",
+  "通过 Chrome 托管策略锁定语言并禁用偏好同步防语言回流，同时托管安装官方 Claude in Chrome 扩展。下次启动环境时生效。": "Waxay isticmaashaa siyaasadaha la maamulo ee Chrome si ay luqadda ugu xirto una joojiso wadaagga dookhyada si looga hortago in luqaddu is beddesho, iyadoo sidoo kale rakibaysa kordhinta rasmiga ah ee Claude in Chrome. Waxay dhaqan galaysaa bilowga xiga."
 }

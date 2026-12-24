@@ -25,6 +25,10 @@ sudo install -d -m 0755 /etc/workbench
 printf 'TZ=%s\nLANG=%s\nLC_ALL=%s\nBROWSER=/usr/local/bin/xdg-open\n' "$CAGE_TZ" "$CAGE_LOCALE" "$CAGE_LOCALE" | sudo tee /etc/workbench/environment >/dev/null
 # Only the browser service reads its interface language.
 printf 'BROWSER_LANG=%s\n' "$BROWSER_LANG" | sudo tee /etc/workbench/browser.env >/dev/null
+printf '%s\n' "${CHROME_CLAUDE_EXT:-0}" | sudo tee /etc/workbench/chrome-claude-extension >/dev/null
+if [ -x /usr/local/libexec/chrome-managed-policy ]; then
+  sudo /usr/local/libexec/chrome-managed-policy --apply || true
+fi
 sudo update-locale "LANG=$CAGE_LOCALE" "LC_ALL=$CAGE_LOCALE"
 set -a
 . /etc/workbench/environment

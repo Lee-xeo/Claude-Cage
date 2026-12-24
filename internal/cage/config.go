@@ -37,6 +37,8 @@ type Config struct {
 	// TLSClientHelloSplit is loaded from workbench.json beside this file so
 	// older versions with DisallowUnknownFields on config.json stay compatible.
 	TLSClientHelloSplit bool `json:"-"`
+	// ChromeClaudeExtension is loaded from workbench.json for managed Chrome policies.
+	ChromeClaudeExtension bool `json:"-"`
 }
 
 func DefaultConfig() Config {
@@ -67,8 +69,20 @@ func Load(path string) (Config, error) {
 		return c, err
 	}
 	c.TLSClientHelloSplit = loadTLSClientHelloSplit(filepath.Dir(path))
+	c.ChromeClaudeExtension = loadChromeClaudeExtension(filepath.Dir(path))
 	c.GuestProfile, err = guestprofile.Load(filepath.Dir(path))
 	return c, err
+}
+
+func loadChromeClaudeExtension(dir string) bool {
+	var prefs struct {
+		ChromeClaudeExtension bool `json:"chrome_claude_extension"`
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "workbench.json"))
+	if err != nil || len(data) > 1<<20 || json.Unmarshal(data, &prefs) != nil {
+		return false
+	}
+	return prefs.ChromeClaudeExtension
 }
 
 func loadTLSClientHelloSplit(dir string) bool {
