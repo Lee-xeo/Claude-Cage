@@ -93,6 +93,7 @@ cage run COMMAND   Execute a command in the shared environment: from the current
                    the command fails and the environment keeps running
 cage stop          Stop the local environment, its tasks, proxy and background service
 cage list          List this cage profile's VMs
+cage instance list|new <name>|launch <id>|remove <id> [--purge]   Manage isolated instances
 cage doctor        Diagnose the VM
 cage diagnostics --json PATH.zip   Export a redacted diagnostic bundle
 cage version       Print this build's version. --min VERSION fails if older
@@ -179,6 +180,9 @@ func run() int {
 	}
 	if args[0] == "agent" {
 		return runAgent(args[1:], os.Stdin, os.Stdout)
+	}
+	if args[0] == "instance" {
+		return runInstanceCommand(args[1:])
 	}
 	if args[0] == "verify-web-assets" {
 		if len(args) != 1 {
