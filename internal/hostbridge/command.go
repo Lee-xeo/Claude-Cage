@@ -68,6 +68,7 @@ type CommandRequest struct {
 	Stdin          string
 	Env            map[string]string
 	Background     bool
+	Detached       bool
 	TimeoutSeconds int
 }
 
@@ -79,6 +80,7 @@ type commandInput struct {
 	Env            map[string]string `json:"env,omitempty" jsonschema:"optional extra environment variables for this command"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty" jsonschema:"stop the command after this many seconds; default 120, at most 1800; a background command defaults to 1800, at most 21600"`
 	Background     bool              `json:"background,omitempty" jsonschema:"return at once with a job id instead of waiting; use for builds, test suites, other local agents, and anything that may take more than a minute, then read the result with command_job"`
+	Detached       bool              `json:"detached,omitempty" jsonschema:"run in a persistent detached session that keeps running across disconnects and restarts (uses tmux when available); inspect or stop with command_job"`
 }
 
 func hostOSLabel() string {
@@ -95,15 +97,18 @@ func hostOSLabel() string {
 }
 
 type commandOutput struct {
-	Job          string `json:"job,omitempty"`
-	Running      bool   `json:"running,omitempty"`
-	ExitCode     int    `json:"exit_code"`
-	Output       string `json:"output"`
-	Truncated    bool   `json:"truncated,omitempty"`
-	TimedOut     bool   `json:"timed_out,omitempty"`
-	NextOffset   int    `json:"next_offset,omitempty"`
-	SkippedBytes int    `json:"skipped_bytes,omitempty"`
-	Warning      string `json:"warning,omitempty"`
+	Job           string       `json:"job,omitempty"`
+	Running       bool         `json:"running,omitempty"`
+	Detached      bool         `json:"detached,omitempty"`
+	AttachCommand string       `json:"attach_command,omitempty"`
+	Jobs          []jobSummary `json:"jobs,omitempty"`
+	ExitCode      int          `json:"exit_code"`
+	Output        string       `json:"output"`
+	Truncated     bool         `json:"truncated,omitempty"`
+	TimedOut      bool         `json:"timed_out,omitempty"`
+	NextOffset    int          `json:"next_offset,omitempty"`
+	SkippedBytes  int          `json:"skipped_bytes,omitempty"`
+	Warning       string       `json:"warning,omitempty"`
 }
 
 //go:embed host-mode.md
@@ -249,10 +254,17 @@ func (c Command) run(ctx context.Context, in commandInput) (commandOutput, error
 			Stdin:          in.Stdin,
 			Env:            in.Env,
 			Background:     in.Background,
+			Detached:       in.Detached,
 			TimeoutSeconds: max(0, in.TimeoutSeconds),
 		}); err != nil {
 			return commandOutput{}, err
 		}
+	}
+	if in.Detached {
+		if c.Jobs == nil {
+			return commandOutput{}, errors.New("background commands are not available")
+		}
+		return c.Jobs.startDetached(in.Command, shell, dir, in.Env)
 	}
 	if in.Background {
 		if c.Jobs == nil {

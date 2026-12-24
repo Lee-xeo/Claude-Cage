@@ -20,8 +20,9 @@ const (
 // Jobs are the commands running in the background, shared by every session
 // of a Bridge. Close ends those still running.
 type Jobs struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stateDir string
 
 	mu    sync.Mutex
 	next  int
@@ -113,8 +114,14 @@ func (b *jobBuffer) readFrom(offset, maxChunk int) (chunk string, nextOffset, sk
 
 // NewJobs returns an empty set of background commands.
 func NewJobs() *Jobs {
+	return NewJobsInDir("")
+}
+
+// NewJobsInDir returns a job manager that persists detached sessions in stateDir
+// so they survive bridge restarts and disconnects.
+func NewJobsInDir(stateDir string) *Jobs {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Jobs{ctx: ctx, cancel: cancel, jobs: map[string]*job{}}
+	return &Jobs{ctx: ctx, cancel: cancel, stateDir: stateDir, jobs: map[string]*job{}}
 }
 
 // Close ends every running command and waits for them.
@@ -181,7 +188,8 @@ func (j *Jobs) start(command, shell, dir, stdin string, extraEnv map[string]stri
 }
 
 type jobInput struct {
-	Job    string `json:"job" jsonschema:"the job id returned by run_command"`
+	Job    string `json:"job,omitempty" jsonschema:"the job id returned by run_command"`
+	List   bool   `json:"list,omitempty" jsonschema:"list running and recent background or detached jobs instead of inspecting a single job"`
 	Stop   bool   `json:"stop,omitempty" jsonschema:"end the command if it is still running"`
 	Wait   int    `json:"wait_seconds,omitempty" jsonschema:"wait up to this many seconds for the command to finish before answering; at most 50"`
 	Offset int    `json:"offset,omitempty" jsonschema:"byte offset to read new output incrementally from next_offset; omit or pass 0 for a full summary snapshot"`
@@ -190,7 +198,7 @@ type jobInput struct {
 func (j *Jobs) register(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "command_job",
-		Description: "Read the output so far and the state of a background command started with run_command, optionally waiting briefly for it to finish, reading incrementally from offset, or stopping it.",
+		Description: "List, read output from, wait briefly for, or stop background and detached commands started with run_command, supporting incremental reads from offset.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in jobInput) (*mcp.CallToolResult, commandOutput, error) {
 		out, err := j.read(ctx, in)
 		return nil, out, err
@@ -198,13 +206,22 @@ func (j *Jobs) register(server *mcp.Server) {
 }
 
 func (j *Jobs) read(ctx context.Context, in jobInput) (commandOutput, error) {
+	if in.List {
+		return j.listAllJobs(), nil
+	}
 	if in.Offset < 0 {
 		return commandOutput{}, errors.New("offset must be non-negative")
+	}
+	if in.Job == "" {
+		return commandOutput{}, errors.New("job id is required unless list is true")
 	}
 	j.mu.Lock()
 	found := j.jobs[in.Job]
 	j.mu.Unlock()
 	if found == nil {
+		if meta, ok := j.loadDetachedMeta(in.Job); ok {
+			return j.readDetached(ctx, meta, in)
+		}
 		return commandOutput{}, fmt.Errorf("no background command %q; finished ones are kept only for a while", in.Job)
 	}
 	if in.Stop {

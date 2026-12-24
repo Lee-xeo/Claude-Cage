@@ -151,7 +151,7 @@ func (s *Server) startHostTools(serving bool) error {
 	approvals.NeverAlways[workspaceControlPlugin+"/"+workspaceControlManageTool] = true
 	// Preferences include the command every new terminal runs.
 	approvals.NeverAlways[workspaceControlPlugin+"/"+workspaceControlPreferencesTool] = true
-	jobs := hostbridge.NewJobs()
+	jobs := hostbridge.NewJobsInDir(filepath.Join(s.profile, "state", "host-jobs"))
 	ctx, cancel := context.WithCancel(s.lifetimeContext())
 	// Plugins the user installed run beside the built-in command tool. One
 	// that fails to load is left out; the rest still work.
