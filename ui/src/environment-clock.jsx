@@ -10,6 +10,9 @@ export function EnvironmentClock({ timezone, clock12Hour = false }) {
     try {
       return new Intl.DateTimeFormat(locale, {
         timeZone: timezone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
         weekday: "short",
         hour: "2-digit",
         minute: "2-digit",
