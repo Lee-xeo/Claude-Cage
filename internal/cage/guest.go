@@ -82,12 +82,16 @@ var clipboardJS string
 //go:embed browser-vault.mjs
 var browserVault string
 
+//go:embed firefox-profile.py
+var firefoxProfile string
+
 //go:embed firefox.mjs
 var firefox string
 
 func firefoxSupportScript() string {
 	return "\nsudo tee /usr/local/lib/browser-wheel.mjs >/dev/null <<'CAGE_BROWSER_WHEEL'\n" + browserWheel + "\nCAGE_BROWSER_WHEEL\n" +
 		"sudo tee /usr/local/lib/browser-launch.mjs >/dev/null <<'CAGE_BROWSER_LAUNCH'\n" + browserLaunch + "\nCAGE_BROWSER_LAUNCH\n" +
+		"sudo tee /usr/local/lib/firefox-profile.py >/dev/null <<'FIREFOX_PROFILE'\n" + firefoxProfile + "\nFIREFOX_PROFILE\n" +
 		"sudo tee /usr/local/lib/firefox.mjs >/dev/null <<'CAGE_BROWSER_LAUNCH'\n" + firefox + "\nCAGE_BROWSER_LAUNCH\n"
 }
 
@@ -444,7 +448,20 @@ func (c Config) StartScript() string {
 	return c.GuestProfile.Linux(markGuestStart(body))
 }
 
-func (c Config) SetupScript() string { return c.GuestProfile.Linux(GuestSetup) }
+func (c Config) SetupScript() string {
+	script := c.GuestProfile.Linux(GuestSetup)
+	if p := c.GuestProfile; p != nil && p.Migration != nil {
+		// Install before the first boot of the persistent disk. Rewriting this
+		// during normal service startup would undo a later device reset.
+		script += "\n" + fmt.Sprintf(`set -e
+printf '%%s\n' %s | sudo tee /etc/machine-id >/dev/null
+if [ -f /var/lib/dbus/machine-id ] && [ ! /var/lib/dbus/machine-id -ef /etc/machine-id ]; then
+    sudo cp /etc/machine-id /var/lib/dbus/machine-id
+fi
+`, shellescape.Quote(p.Migration.MachineID))
+	}
+	return script
+}
 
 // clearAccountComment empties the work account's comment field. Environments
 // created by earlier versions copied the host account's full name into it.

@@ -47,6 +47,18 @@ type DialFailure struct {
 	DomainServer bool
 }
 
+// Only a rejection of this fixed target on the selected route can suppress
+// further exit probes. Never record a user's destination or account ID.
+const PrimaryProbeHost = "ipv4.icanhazip.com"
+const primaryDenial = " denied=primary"
+
+func ParsePrimaryProbeDenial(message string) (DialFailure, bool) {
+	if !strings.HasSuffix(message, primaryDenial) {
+		return DialFailure{}, false
+	}
+	return ParseDialFailure(message)
+}
+
 // DialFailureMarker prefixes the proxy log record that carries a classified
 // failure. Only fixed words follow it, so it survives diagnostic redaction
 // while node names and addresses do not.
@@ -135,7 +147,8 @@ var dialFailureRules = []struct {
 
 	{regexp.MustCompile(`(?i)x509: |failed to verify certificate|bad certificate`), DialStageHandshake, "certificate"},
 	{regexp.MustCompile(`(?i)first record does not look like a TLS handshake`), DialStageHandshake, "not-tls"},
-	{regexp.MustCompile(`(?i)authentication failed|auth failed|unauthorized`), DialStageHandshake, "rejected"},
+	{regexp.MustCompile(`(?i)^can not connect remote err code: 429\b`), DialStageHandshake, "rate-limit"},
+	{regexp.MustCompile(`(?i)authentication failed|auth failed|unauthorized|^(?:HTTP need auth|SOCKS need auth|rejected username/password)\b`), DialStageHandshake, "rejected"},
 	{regexp.MustCompile(`(?i)\btls: |remote error: `), DialStageHandshake, "tls"},
 	// The port answered, or the protocol has no connection to open first, and
 	// the handshake then got no reply in time.
@@ -177,10 +190,16 @@ func (route dialRoute) classify(line string) (DialFailure, bool) {
 		// name to the server. A UDP lookup can also be for the target.
 		if match[1] == "TCP" {
 			tcpPeer = route.hysteriaTCP[match[2]]
-			// A TCP read while creating an AnyTLS session is from the
-			// peer, before the target request. With a relay we cannot
-			// attribute it to a particular hop.
-			readingSession = endpoint == "" && match[2] == Group && strings.HasPrefix(cause, "failed to create session: read tcp ")
+			// A direct AnyTLS session is established before the target
+			// request. Its initial DNS lookup can only be for the peer.
+			// Preserve explicit endpoints and never guess a relay hop.
+			if session, creating := strings.CutPrefix(cause, "failed to create session: "); creating &&
+				endpoint == "" && match[2] == Group && route.directAnyTLS != "" {
+				readingSession = strings.HasPrefix(session, "read tcp ")
+				if strings.HasPrefix(session, "dns resolve failed:") {
+					tcpPeer = route.directAnyTLS
+				}
+			}
 		}
 	} else if !realityFailureLine.MatchString(line) {
 		// A REALITY failure is also recognized on its own, as older cores and
@@ -222,7 +241,13 @@ func CoreLogStream(store *diagnostics.Store, profile, level string) *diagnostics
 	route := readDialRoute(filepath.Join(Dir(profile), "config.yaml"))
 	return diagnostics.NewStreamWithConsumer(store, "proxy", level, nil, func(line string) bool {
 		if failure, ok := route.classify(line); ok {
-			_ = store.Record("warn", "proxy", failure.marker())
+			marker := failure.marker()
+			if (failure.Cause == "rejected" || failure.Cause == "rate-limit") &&
+				strings.Contains(line, "[TCP] dial "+Group+" (match InUser/cage) ") &&
+				strings.Contains(line, " --> "+PrimaryProbeHost+":443 error: ") {
+				marker += primaryDenial
+			}
+			_ = store.Record("warn", "proxy", marker)
 		}
 		return false
 	})

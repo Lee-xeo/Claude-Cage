@@ -63,6 +63,7 @@ func (s *Server) remoteManifest(w http.ResponseWriter, r *http.Request) {
 		Capabilities: map[string]bool{
 			"projects_browse":      true,
 			"client_project_share": runtime.GOOS == "linux" && kind == "container",
+			"ssh_import":           true,
 			"remote_plugins":       true,
 			"remote_approvals":     true,
 			"client_plugin_bridge": true,
@@ -84,6 +85,9 @@ func ServerEntry(configPath string) (RemoteEntry, error) {
 		return result, errors.New("云端 Cage 服务尚未运行或无法认证，请检查服务状态")
 	}
 	defer c.Close()
+	if !desktopclient.SameControllerConfig(c.Launch.ConfigPath, configPath) {
+		return result, errors.New("后台使用了同一目录下的其他配置文件，请核对配置路径")
+	}
 	entry, err := url.Parse(c.Launch.URL)
 	if err != nil {
 		return result, err

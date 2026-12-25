@@ -2,16 +2,14 @@ package workbench
 
 import (
 	"errors"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
-	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/storagepath"
 )
 
 // DesktopFiles routes native calls that captured a selected connection.
@@ -52,7 +50,7 @@ func DesktopEntry(fullConfig string, opts DesktopOptions) (DesktopResult, error)
 		opts.CompleteUpdate = false
 	}
 	profile := filepath.Dir(desktopclient.DesktopConfigPath(fullConfig))
-	return workloadLauncher.DesktopLaunch(profile, true, opts, func() error {
+	entry, err := workloadLauncher.DesktopLaunch(profile, true, opts, func() error {
 		if err := host.EnsurePrivateDir(profile); err != nil {
 			return err
 		}
@@ -67,71 +65,10 @@ func DesktopEntry(fullConfig string, opts DesktopOptions) (DesktopResult, error)
 			return cmd
 		})
 	})
-
-}
-
-func (s *Server) registerDesktopOwner(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		Token string `json:"token"`
-		PID   int    `json:"pid"`
+	if clone, ok := storagepath.ReadClone(filepath.Dir(fullConfig)); ok {
+		entry.CloneName = clone.Name
 	}
-	if !readJSON(w, r, &input) {
-		return
-	}
-	if !desktopclient.EqualSecret(input.Token, s.token) || !desktopclient.ValidWindowOwner(input.PID) {
-		http.Error(w, "桌面窗口身份无效", http.StatusForbidden)
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closing {
-		http.Error(w, "桌面入口正在退出", http.StatusConflict)
-		return
-	}
-	if s.windowOwners == nil {
-		s.windowOwners = make(map[int]bool)
-	}
-	s.windowOwners[input.PID] = true
-	jsonReply(w, map[string]bool{"ok": true})
-}
-
-func (s *Server) watchDesktopOwners(done <-chan struct{}) {
-	// The native process also supplies its PID to a newly launched gateway.
-	// This covers a window killed before it can finish registering via HTTP.
-	initial, _ := strconv.Atoi(os.Getenv("CAGE_DESKTOP_OWNER_PID"))
-	if initial > 1 {
-		s.mu.Lock()
-		if s.windowOwners == nil {
-			s.windowOwners = make(map[int]bool)
-		}
-		s.windowOwners[initial] = true
-		s.mu.Unlock()
-	}
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-done:
-			return
-		case <-ticker.C:
-			s.mu.Lock()
-			hadOwners := len(s.windowOwners) > 0
-			for pid := range s.windowOwners {
-				if !host.ProcessExists(pid) {
-					delete(s.windowOwners, pid)
-				}
-			}
-			exit := hadOwners && len(s.windowOwners) == 0
-			if exit {
-				s.closing = true
-			}
-			s.mu.Unlock()
-			if exit {
-				s.shutdown()
-				return
-			}
-		}
-	}
+	return entry, err
 }
 
 // Inspect/stop the actual local workload before replacing the installed

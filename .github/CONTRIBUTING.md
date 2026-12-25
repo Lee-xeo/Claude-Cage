@@ -67,11 +67,14 @@ Issue 按涉及的主机系统带有三个标签：`macOS 主机`、`Windows 主
 | 输入法与按键转发 | `ui/src/remote-input.js` | `desktop/NativeInput.swift`、`MacKeyboard.swift` | `desktop/windows/NativeInput.cs` | `desktop/linux/native-input.h` |
 | 剪贴板 | `internal/workbench/shared_clipboard.go` | `desktop/Cage.swift` | `desktop/windows/SharedClipboard.cs` | `cage-desktop.c` |
 | 应用更新 | `internal/appupdate`、`cmd/cage/update_native.go` | `desktop/Updates.swift`、`UpdateInstaller.swift` | `AppUpdater.cs`、`UpdateInstaller.cs`、`UpdateRecovery.cs` | `internal/appupdate/package_linux.go` |
+| SSH 远程工作台（按远端系统选择，三个连接端共用） | `ui/src/remote-hosts.jsx`、`internal/remotehost` | `mac_deploy.go`、`mac_workbench.sh`、`mac_install.sh`、`internal/appupdate/mac_installer.go` | `connector.go` 连接已部署服务 | `deploy.go`、`deploy/cloud` |
 | 安装、卸载与打包 | — | `scripts/build-app.sh`、`package-macos.sh` | `packaging/windows/Cage.nsi`、`installation-files.ps1` | `scripts/build-linux.sh`、`package-linux.sh`、`packaging/linux` |
 | 终端 | `internal/workbench/terminal*.go` | `terminal_unix.go` | `terminal_windows.go`（ConPTY） | `terminal_unix.go` |
 | 打开本机文件、通知与询问 | `internal/workbench/desktop_file_open.go`、`internal/desktop` | `desktop_file_open_unix.go` | `desktop_file_open_windows.go` | `desktop_file_open_unix.go` |
 | 按 Agent 活动防止空闲休眠 | `ui/src/agent-awake-settings.jsx`、`internal/workbench` | 本地虚拟机，`internal/keepawake/keepawake_darwin.go` | 不适用（仅 macOS 本地虚拟机） | 不适用（仅 macOS 本地虚拟机） |
 | 宿主资源度量 | `internal/cage/resources.go` | `internal/host/memory_darwin.go` | `memory_windows.go` | `memory_linux.go` |
+| 主机浏览器 | `ui/src/host-browser.jsx`、`internal/workbench/host_browser.go`、`internal/cage/browser_proxy.go`、`internal/hostbrowser` | `pipe_unix.go`（Apple Silicon、Intel） | `pipe_windows.go`（继承管道句柄） | `pipe_unix.go` |
+| 主机模式同步与后台命令的调度 | `internal/hostbridge/command.go`、`jobs.go` | `shell_unix.go`（taskpolicy，utility） | `shell_windows.go`（Below Normal） | `shell_unix.go`（nice +5） |
 | 代理核心的网卡与路由 | `internal/managedproxy/interface.go` | `platform_other.go` | `platform_windows.go`、`physical_interface_windows.go` | `platform_linux.go`、`interface_linux.go` |
 | 虚拟机驱动 | `internal/vm`、`third_party/lima/pkg/driver/qemu` | vz（Apple Silicon）、QEMU + HVF（Intel） | QEMU + WHPX（`cpu_windows_amd64.go`） | QEMU + KVM |
 | CI | `.github/workflows/ci.yml` | `macos-build.yml` | `windows-build.yml`、`scripts/ci-windows-build.ps1` | `linux-build.yml` |
@@ -87,7 +90,7 @@ Issue 按涉及的主机系统带有三个标签：`macOS 主机`、`Windows 主
 - Windows 随包的 QEMU 版本低于 `host` CPU 型号的要求，客机 CPU 用 `qemu64` 加手工特性白名单；Intel Mac 与 Linux 直接透传宿主 CPU。
 - 主机到客机的 SSH，macOS（vz）走 vsock，Windows 与 Linux 走 QEMU 的用户态网络。
 - 代理核心绑定网卡时，三个平台用的系统接口不同（`IP_BOUND_IF`、`IP_UNICAST_IF`、`SO_BINDTODEVICE`），同一份 `interface-name` 配置的行为不完全相同。
-- Windows 的终端经 ConPTY 转一层。Windows 10（build 20348 之前）必须使用安装目录中的 OpenConsole，缺少这对文件时终端直接失败，不再退回会丢掉滚轮的系统 conhost；Windows 11 及更新版本仍用系统主机。macOS 与 Linux 的 PTY 原样透传字节，不加载 ConPTY。
+- Windows 的终端优先使用随附的 OpenConsole 转发滚动和清行指令。组件缺失或加载失败时，build 20348 及以上版本可用系统 conhost。更早版本的系统控制台会丢失滚轮事件，终端直接报告启动失败。macOS 与 Linux 的 PTY 原样透传字节，不加载 ConPTY。
 - Linux 原生窗口仍基于 GTK 3 与 WebKit2GTK 4.1（以兼容 Ubuntu 22.04 基线），不支持 Wayland 的 `wp_fractional_scale_v1` 分数缩放协议；X11 下的 `Xft.dpi` 分数缩放由 `cage-desktop.c` 透传给共用层保持 1:1 渲染，Wayland 125%/150%/175% 分数缩放仍依赖合成器缩放。Windows WebView2 与 macOS WKWebView 原生上报准确 `devicePixelRatio`。
 
 ### 防回归与防漂移

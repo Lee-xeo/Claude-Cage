@@ -21,6 +21,7 @@ import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility"
 import { setClientContext } from "./client-context.mjs";
 import { Modal } from "./modal";
 import { applyInterfaceLanguage } from "./interface-language.mjs";
+import { MigrationChoice } from "./ssh-migration";
 import { HostForm } from "./remote-host-form";
 import { SSHConfigImport } from "./ssh-config-import";
 import logo from "./logo.png";
@@ -191,6 +192,7 @@ function Environment({ context, refresh, children }) {
   const localLost =
     gateway && local && context.connection?.state !== "connected";
   const ready = (local && !localLost) || active;
+  const [migrating, setMigrating] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [hosts, setHosts] = useState([]);
   const [chosen, setSelected] = useState(context.host_id || recent());
@@ -198,6 +200,7 @@ function Environment({ context, refresh, children }) {
   const [importSSH, setImportSSH] = useState(false);
   const [remove, setRemove] = useState(null);
   const [stop, setStop] = useState(null);
+  const [installPrompt, setInstallPrompt] = useState("");
   const [decision, setDecision] = useState(null);
   const [localLocked, setLocalLocked] = useState(false);
   const [localStatus, setLocalStatus] = useState(null);
@@ -235,10 +238,19 @@ function Environment({ context, refresh, children }) {
     connection?.host_key &&
     ["host_key_unknown", "host_key_changed"].includes(connection.error_code);
   const needsDeploy = connectionHostID === selected && connection?.error_code === "deployment_required";
+  const mac = connectionHostID === selected && host?.platform === "darwin" ? connection?.mac : null;
+  const showInstall = mac?.install && installPrompt === mac.confirmation;
   const phase = connection?.phase || "";
-  const connectingLabel = phase.startsWith("cloud_upload_")
-    ? translate("正在上传部署包 {0}%", phase.slice("cloud_upload_".length))
-    : translate({ cloud_install: "正在安装云端环境…", cloud_detect: "正在检测服务器…", cloud_start: "正在启动服务…" }[phase] || "正在验证…");
+  const connectingLabel = phase.startsWith("mac_download_")
+    ? translate("正在下载 Cage {0}%", phase.slice("mac_download_".length))
+    : phase.startsWith("cloud_upload_")
+      ? translate("正在上传部署包 {0}%", phase.slice("cloud_upload_".length))
+      : translate({
+          cloud_install: hosts.find(h => h.id === connectionHostID)?.platform === "darwin" ? "正在安装…" : "正在安装云端环境…",
+          mac_release: "正在检查版本…",
+          cloud_detect: "正在检测服务器…",
+          cloud_start: "正在启动服务…",
+        }[phase] || "正在验证…");
   const hostName = remote
     ? context.name || "远程主机"
     : local
@@ -342,6 +354,7 @@ function Environment({ context, refresh, children }) {
   }
   const closeSidebar = () => {
     secretForTrust.current = null;
+    setMigrating(false);
     setExpanded(false);
     setPassword("");
     setError("");
@@ -367,12 +380,13 @@ function Environment({ context, refresh, children }) {
     setPassword("");
     await refresh();
   };
-  async function commit(pending, action, status) {
+  async function commit(pending, action, status, migration) {
     try {
       await api("/client/commit", {
         ...route(),
         candidate_id: pending.id,
         local_action: action,
+        migration,
         ...(action === "stop"
           ? { local_controller_id: status?.controller_id }
           : {}),
@@ -406,6 +420,14 @@ function Environment({ context, refresh, children }) {
     await refresh();
   }
   async function verified(pending) {
+    if (pending.mode === "remote" && local && migrating) {
+      const destination = hosts.find(h => h.id === pending.connection.host_id);
+      if (!destination || !pending.connection.manifest?.capabilities?.ssh_import)
+        throw new Error(tr("请更新远端 Cage 后再迁移。"));
+      const { accounts } = await api("/claude-accounts");
+      setDecision({ pending, destination, accounts: accounts || [] });
+      return;
+    }
     if (pending.mode === "remote") {
       const status = await readLocal();
       if (!status.known || occupied(status)) {
@@ -419,9 +441,10 @@ function Environment({ context, refresh, children }) {
   // explicitly resume a verified candidate without applying another window's choice.
   async function requestTarget(
     mode,
-    { item = null, secret = "", cancelled = false, deploy = false, controllerID = "" } = {},
+    { item = null, secret = "", cancelled = false, deploy = false, macConfirmation, controllerID = "" } = {},
   ) {
     setPassword("");
+    const target = item ? { host_id: item.id, passphrase: secret, deploy, mac_confirmation: macConfirmation } : {};
     if (!gateway) {
       const old = context.connection;
       if (old?.state === "connecting") return;
@@ -430,7 +453,7 @@ function Environment({ context, refresh, children }) {
       else {
         if (old?.connection_id)
           await api("/client/disconnect", { connection_id: old.connection_id });
-        await api("/client/connect", { host_id: item.id, passphrase: secret, deploy });
+        await api("/client/connect", target);
       }
       await refresh();
       return;
@@ -440,7 +463,7 @@ function Environment({ context, refresh, children }) {
     const pending = await api("/client/candidate", {
       ...route(),
       mode,
-      ...(item ? { host_id: item.id, passphrase: secret, deploy } : {}),
+      ...target,
       ...(controllerID ? { local_controller_id: controllerID } : {}),
     });
     const request = ++serial.current;
@@ -455,7 +478,7 @@ function Environment({ context, refresh, children }) {
         progress.connection?.state === "failed" ||
         progress.connection?.state === "disconnected"
       ) {
-        if (item && secret && (progress.connection?.host_key || progress.connection?.error_code === "deployment_required"))
+        if (item && secret && (progress.connection?.host_key || progress.connection?.mac || progress.connection?.error_code === "deployment_required"))
           secretForTrust.current = { id: item.id, secret };
         await refresh();
         return;
@@ -535,7 +558,16 @@ function Environment({ context, refresh, children }) {
       {tr(label)}
     </button>
   );
-  const modalOpen = Boolean(form || importSSH || remove || stop || decision);
+  const connectSelected = () => {
+    setInstallPrompt("");
+    return act("verify", () => requestTarget("remote", {
+      item: host,
+      secret: password || ((needsDeploy || mac) && secretForTrust.current?.id === host.id ? secretForTrust.current.secret : ""),
+      deploy: needsDeploy,
+      macConfirmation: mac?.confirmation,
+    }));
+  };
+  const modalOpen = Boolean(form || importSSH || remove || stop || decision || showInstall);
   const decisionBusy = busy === "commit" || busy === "cancel";
   const cancelDecision = () => act("cancel", () => cancel(decision.pending));
   const unlockButton = localLocked && (
@@ -562,6 +594,7 @@ function Environment({ context, refresh, children }) {
   const access = {
     expanded: showHosts,
     open: openSidebar,
+    migrate: local && gateway ? () => { setMigrating(true); openSidebar(); } : undefined,
     reconnectLocal: gateway ? () => act("local", () => requestTarget("local", { cancelled: true })) : undefined,
   };
   const showBackground =
@@ -639,7 +672,7 @@ function Environment({ context, refresh, children }) {
             <div className="sidebar-top">
               <span className="sidebar-brand">
                 <Server size={18} />
-                {tr("SSH 主机")}
+                {tr(migrating ? "目标主机" : "SSH 主机")}
               </span>
               {ready && (
                 <button
@@ -727,19 +760,12 @@ function Environment({ context, refresh, children }) {
                               disabled={
                                 Boolean(busy) || verifying || Boolean(decision)
                               }
-                              onClick={() =>
-                                act("verify", () =>
-                                  requestTarget("remote", {
-                                    item: host,
-                                    secret: password || (needsDeploy && secretForTrust.current?.id === host.id ? secretForTrust.current.secret : ""),
-                                    deploy: needsDeploy,
-                                  }),
-                                )
-                              }
+                              onClick={mac?.install ? () => setInstallPrompt(mac.confirmation) : connectSelected}
                             >
                               {busy === "verify" || verifying
                                 ? connectingLabel
-                                : needsDeploy ? tr("部署并连接") : tr("连接此主机")}
+                                : needsDeploy || mac?.install ? tr("部署并连接")
+                                : mac ? tr("启动并连接") : tr("连接此主机")}
                             </button>
                           )
                         )}
@@ -789,7 +815,7 @@ function Environment({ context, refresh, children }) {
                 </div>
               )}
               {!context.client_only && local && (
-                <p className="ssh-help">{tr("云端连接就绪后再切换工作台。")}</p>
+                <p className="ssh-help">{tr(migrating ? "连接后选择要迁移的本机账号。" : "云端连接就绪后再切换工作台。")}</p>
               )}
               {error && !decision && !stop && !remove && (
                 <p className="error-message" role="alert">
@@ -800,7 +826,7 @@ function Environment({ context, refresh, children }) {
                 (!connectionHostID || connectionHostID === selected) && (
                   <div className="ssh-connection" role="alert">
                     <strong>
-                      {connection.message || tr("连接失败，请重试。")}
+                      {tr(connection.message || "连接失败，请重试。")}
                     </strong>
                     {pinnedFailure && (
                       <>
@@ -869,7 +895,7 @@ function Environment({ context, refresh, children }) {
               </h1>
               <p>
                 {context.client_only
-                  ? tr("通过 SSH 连接服务器，首次连接可自动部署 Cage。项目、应用和网络由服务器管理。")
+                  ? tr("通过 SSH 连接远程工作台。首次连接 Linux 或 macOS 时可自动部署 Cage。")
                   : tr("本机和 SSH 主机使用同一个工作台。项目、应用和网络由选中的环境管理。")}
               </p>
               {!context.client_only &&
@@ -909,7 +935,7 @@ function Environment({ context, refresh, children }) {
               {busy === "local" && <p role="status">{tr("正在连接本机工作台…")}</p>}
               {!showHosts && candidate?.connection?.state === "failed" && (
                 <p role="alert" className="error-message">
-                  {candidate.connection.message}
+                  {tr(candidate.connection.message)}
                 </p>
               )}
             </div>
@@ -976,7 +1002,10 @@ function Environment({ context, refresh, children }) {
           </div>
         </Modal>
       )}
-      {decision && (
+      {decision?.destination && <MigrationChoice host={decision.destination} accounts={decision.accounts}
+        busy={decisionBusy} error={error} onCancel={cancelDecision}
+        onPrepare={account => act("commit", () => commit(decision.pending, "keep", null, account))} />}
+      {decision && !decision.destination && (
         <Modal
           title={tr("切换到 SSH 主机")}
           onClose={decisionBusy ? undefined : cancelDecision}
@@ -1037,6 +1066,25 @@ function Environment({ context, refresh, children }) {
               </p>
             )}
             {unlockButton}
+          </div>
+        </Modal>
+      )}
+      {showInstall && (
+        <Modal
+          title={tr("在远程 Mac 上安装 Cage？")}
+          onClose={() => setInstallPrompt("")}
+          footer={
+            <>
+              <button onClick={() => setInstallPrompt("")}>{tr("取消")}</button>
+              <button className="primary" onClick={connectSelected}>{tr("部署并连接")}</button>
+            </>
+          }
+        >
+          <div className="ssh-dialog-body">
+            <p><strong>{host.name}</strong><br /><bdi>{host.user}@{host.host}:{host.port}</bdi></p>
+            <p>Cage {mac.version} · {mac.arch === "arm64" ? "Apple Silicon" : "Intel"} · {Math.ceil(mac.bytes / 1048576)} MiB</p>
+            <code>{mac.target}</code>
+            <p>{tr("安装应用需至少 2 GiB 可用空间。首次使用还需配置工作环境。")}</p>
           </div>
         </Modal>
       )}

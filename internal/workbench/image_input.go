@@ -17,6 +17,7 @@ import (
 )
 
 const maxImageBytes = 20 << 20
+const maxImagePixels = 40_000_000
 
 type imageInputRequest struct {
 	PNG      string  `json:"png"`
@@ -24,6 +25,7 @@ type imageInputRequest struct {
 	Surface  string  `json:"surface,omitempty"`
 	Target   string  `json:"target"`
 	ID       string  `json:"id"`
+	Desktop  string  `json:"desktop,omitempty"`
 	Transfer string  `json:"transfer,omitempty"`
 	Context  string  `json:"context,omitempty"`
 	Window   uint32  `json:"window,omitempty"`
@@ -34,30 +36,59 @@ type imageInputRequest struct {
 	Handle *string `json:"handle,omitempty"`
 }
 
+// The focused field is the editor's terminal, but too many pastes wait for it.
+var errEditorTerminalBusy = errors.New("环境正在执行其他操作，请稍后重试")
+
 // The built-in editor's integrated terminal (#1834) runs as cage, without
 // the browser display or a clipboard. An image pasted there is saved where
 // that terminal can read it, and its quoted path is pasted into the same
 // xterm, as in a workbench terminal. The guest names the focused terminal
 // only for the editor's exact origin and the bound input context.
-func (s *Server) editorTerminal(ctx context.Context, token, id, inputContext string) string {
+func (s *Server) editorTerminal(ctx context.Context, token, id, inputContext string) (string, error) {
 	if !validInputToken(inputContext) {
-		return ""
+		return "", nil
 	}
 	body, _ := json.Marshal(map[string]string{"id": id, "context": inputContext, "mode": "check"})
 	data, err := s.guestAPI(ctx, token, "POST", "/editor-terminal", body)
 	var reply struct {
 		Terminal string `json:"terminal"`
+		Busy     bool   `json:"busy"`
 	}
 	// A guest without this route keeps the paste it had.
-	if err != nil || json.Unmarshal(data, &reply) != nil || !validInputToken(reply.Terminal) {
-		return ""
+	if err != nil || json.Unmarshal(data, &reply) != nil {
+		return "", nil
 	}
-	return reply.Terminal
+	if reply.Busy {
+		return "", errEditorTerminalBusy
+	}
+	if !validInputToken(reply.Terminal) {
+		return "", nil
+	}
+	return reply.Terminal, nil
+}
+
+// Releases a terminal handle that will not be pasted. The guest ignores one
+// already used, and expires one this request does not reach.
+func (s *Server) cancelEditorTerminal(input imageInputRequest, terminal string) {
+	if input.ID == "" || len(input.ID) > 256 || !validInputToken(input.Context) || !validInputToken(terminal) {
+		return
+	}
+	s.mu.Lock()
+	ready, token := s.ready, s.credentials.Token
+	s.mu.Unlock()
+	if !ready {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	body, _ := json.Marshal(map[string]string{"id": input.ID, "context": input.Context, "mode": "cancel", "terminal": terminal})
+	_, _ = s.guestAPI(ctx, token, "POST", "/editor-terminal", body)
 }
 
 func (s *Server) pasteEditorTerminalImage(ctx context.Context, token string, input imageInputRequest, terminal string, data []byte) (string, error) {
 	result, err := s.guestImage(ctx, "terminal", data)
 	if err != nil {
+		s.cancelEditorTerminal(input, terminal)
 		return "", err
 	}
 	// guestImage accepted only an attachment path without quotes or line breaks.
@@ -89,13 +120,18 @@ func (s *Server) pasteInputStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if input.Target == "desktop" {
+		if _, err := desktopFileSocket(input.Desktop); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		body, _ := json.Marshal(map[string]any{"kind": "image", "window": input.Window, "pid": input.PID, "surface": input.Surface})
-		result, err := s.guestFiles(ctx, "desktop", "POST", "/start", bytes.NewReader(body), "")
+		result, err := s.guestFilesForDesktop(ctx, input.Desktop, "desktop", "POST", "/start", bytes.NewReader(body), "")
 		id, _ := result["id"].(string)
 		if err != nil || !desktopclient.BrowserFileID.MatchString(id) {
 			http.Error(w, "粘贴目标未能绑定，请重新点击输入框。旧客机需要先同步环境组件", http.StatusConflict)
 			return
 		}
+		s.bindDesktopFile(id, desktopFileBinding{desktopID: input.Desktop, imagePaste: true})
 		jsonReply(w, map[string]any{"available": true, "transfer": id})
 		return
 	}
@@ -113,9 +149,48 @@ func (s *Server) pasteInputStart(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		token := s.credentials.Token
 		s.mu.Unlock()
-		reply["terminal"] = s.editorTerminal(ctx, token, input.ID, state.Context)
+		terminal, err := s.editorTerminal(ctx, token, input.ID, state.Context)
+		reply["terminal"] = terminal
+		if err != nil {
+			// The field itself is bound, and text needs no terminal handle.
+			// The viewer refuses only an image.
+			reply["terminalBusy"] = true
+		}
 	}
 	jsonReply(w, reply)
+}
+
+// A prepared paste belongs to one desktop, including the default desktop.
+// Send and cancel consume the same binding. A wrong target must leave it
+// intact so the original viewer can still finish or cancel the transfer.
+func (s *Server) takeDesktopPaste(w http.ResponseWriter, input imageInputRequest, cancelling bool) bool {
+	if _, err := desktopFileSocket(input.Desktop); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return false
+	}
+	s.mu.Lock()
+	owner, found := s.desktopFileOwners[input.Transfer]
+	matched := owner.imagePaste && owner.desktopID == desktopFileInstance(input.Desktop)
+	if matched {
+		delete(s.desktopFileOwners, input.Transfer)
+	}
+	s.mu.Unlock()
+	if !matched {
+		if cancelling && !found {
+			// The viewer disposes its preparation after a successful paste too.
+			jsonReply(w, map[string]bool{"ok": true})
+		} else {
+			http.Error(w, "图片接收位置已变化，请重新粘贴", http.StatusConflict)
+		}
+	}
+	return matched
+}
+
+func (s *Server) cancelDesktopPaste(input imageInputRequest) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	body, _ := json.Marshal(map[string]string{"id": input.Transfer})
+	_, _ = s.guestFilesForDesktop(ctx, input.Desktop, "desktop", "POST", "/cancel", bytes.NewReader(body), "")
 }
 
 func (s *Server) pasteInputCancel(w http.ResponseWriter, r *http.Request) {
@@ -123,11 +198,14 @@ func (s *Server) pasteInputCancel(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &input) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
 	if input.Target == "desktop" && desktopclient.BrowserFileID.MatchString(input.Transfer) {
-		body, _ := json.Marshal(map[string]string{"id": input.Transfer})
-		_, _ = s.guestFiles(ctx, "desktop", "POST", "/cancel", bytes.NewReader(body), "")
+		if !s.takeDesktopPaste(w, input, true) {
+			return
+		}
+		s.cancelDesktopPaste(input)
+	}
+	if input.Target == "browser" && input.Handle != nil {
+		s.cancelEditorTerminal(input, *input.Handle)
 	}
 	jsonReply(w, map[string]bool{"ok": true})
 }
@@ -184,7 +262,7 @@ func validateInputImage(data []byte) ([]byte, error) {
 		return nil, errors.New("图片数据无效")
 	}
 	config, err := png.DecodeConfig(bytes.NewReader(data))
-	if err != nil || config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > 40_000_000 {
+	if err != nil || config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > maxImagePixels {
 		return nil, errors.New("需要有效的 PNG 图片，且不能超过 4000 万像素")
 	}
 	if _, err := png.Decode(bytes.NewReader(data)); err != nil {
@@ -250,8 +328,9 @@ func (s *Server) imageInput(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "图片接收位置已变化，请重新粘贴", http.StatusConflict)
 				return
 			}
-		} else {
-			terminal = s.editorTerminal(ctx, token, input.ID, input.Context)
+		} else if terminal, err = s.editorTerminal(ctx, token, input.ID, input.Context); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
 		}
 		if terminal != "" {
 			path, err := s.pasteEditorTerminalImage(ctx, token, input, terminal, data)
@@ -275,15 +354,19 @@ func (s *Server) imageInput(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "图片目标尚未绑定，请重新点击输入框后粘贴", http.StatusConflict)
 			return
 		}
-		if _, err = s.guestFiles(ctx, "desktop", "POST", "/upload?id="+input.Transfer, bytes.NewReader(data), "image.png"); err == nil {
+		if !s.takeDesktopPaste(w, input, false) {
+			return
+		}
+		if _, err = s.guestFilesForDesktop(ctx, input.Desktop, "desktop", "POST", guestUploadPath(input.Transfer, "image.png"), bytes.NewReader(data), "image.png"); err == nil {
 			body, _ := json.Marshal(map[string]string{"id": input.Transfer})
 			var result map[string]any
-			result, err = s.guestFiles(ctx, "desktop", "POST", "/finish-image", bytes.NewReader(body), "")
+			result, err = s.guestFilesForDesktop(ctx, input.Desktop, "desktop", "POST", "/finish-image", bytes.NewReader(body), "")
 			if err == nil {
 				jsonReply(w, result)
 				return
 			}
 		}
+		s.cancelDesktopPaste(input)
 		http.Error(w, "图片未能交给原输入位置，请核对窗口和客机组件后重新粘贴", http.StatusConflict)
 		return
 	}

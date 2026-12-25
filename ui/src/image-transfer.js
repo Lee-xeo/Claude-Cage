@@ -86,11 +86,16 @@ export async function readClipboardContent() {
   return { text: await navigator.clipboard.readText() };
 }
 
-export function prepareClipboardPaste(target, id, { windowTarget, valid = () => true, terminal = false } = {}) {
-  let disposed = false, sent = false;
-  const destination = { target, id, pid: windowTarget?.pid, window: windowTarget?.window, surface: windowTarget?.surface };
+export function prepareClipboardPaste(target, id, { windowTarget, desktop, valid = () => true, terminal = false } = {}) {
+  let disposed = false, sent = false, terminalBusy = false;
+  const destination = { target, id, ...(desktop ? { desktop } : {}), pid: windowTarget?.pid, window: windowTarget?.window, surface: windowTarget?.surface };
   const check = () => {
     if (disposed || !valid()) throw new Error("粘贴接收位置已切换，请重新粘贴");
+  };
+  // The field is the editor's terminal, but too many pastes wait for it. An
+  // image must stop here: as an ordinary paste it would not reach the program.
+  const checkTerminal = () => {
+    if (terminalBusy) throw new Error("环境正在执行其他操作，请稍后重试");
   };
   // A caller that asks also learns whether the field is the built-in
   // editor's terminal. Its one-time handle, or "" for any other field, goes
@@ -99,6 +104,7 @@ export function prepareClipboardPaste(target, id, { windowTarget, valid = () => 
     if (result?.available !== true || typeof result.transfer !== "string" && typeof result.context !== "string")
       throw new Error("客机尚未确认粘贴接收位置，请同步环境组件后重试");
     const binding = { transfer: result.transfer, context: result.context };
+    terminalBusy = terminal && result.terminalBusy === true;
     return terminal ? { ...binding, handle: typeof result.terminal === "string" ? result.terminal : "" } : binding;
   });
   // Source reading starts independently. A sender using this binding observes
@@ -114,14 +120,16 @@ export function prepareClipboardPaste(target, id, { windowTarget, valid = () => 
       check();
       const binding = await prepared;
       check();
+      if (typeof payload.text !== "string") checkTerminal();
       if (sent) throw new Error("本次粘贴已经提交，请核对接收结果");
       sent = true;
       try { return await api(typeof payload.text === "string" ? "/input/text" : "/input/image", { ...payload, ...destination, ...binding }); }
       finally { dispose(); }
     },
-    // A field that could not be bound is not a terminal. send() still
+    // A field that could not be bound is not a terminal; a busy terminal
+    // rejects instead, so its caller sends no ordinary paste. send() still
     // refuses a view that changed after the terminal was confirmed.
-    terminal: () => prepared.then(binding => Boolean(binding.handle), () => false),
+    terminal: () => prepared.then(binding => { checkTerminal(); return Boolean(binding.handle); }, () => false),
     dispose,
   };
 }

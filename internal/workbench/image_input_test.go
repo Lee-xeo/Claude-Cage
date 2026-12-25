@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/png"
@@ -184,6 +186,129 @@ func TestImageInputEditorTerminalReceivesSavedPath(t *testing.T) {
 	}
 }
 
+// Pastes prepared together keep separate terminal handles. One that is
+// cancelled, or whose image could not be saved, releases only its own.
+func TestEditorTerminalPasteHandlesAreIndependent(t *testing.T) {
+	const field = "cccccccccccccccccccccccccccccccc"
+	const saved = "/home/cage/.local/share/workbench/attachments/image-1.png"
+	s := testServer(t)
+	s.ready = true
+	s.credentials.Token = "guest-test-token"
+	pending := map[string]bool{}
+	issued, pasted, cancels, busy := 0, 0, 0, false
+	s.browserControl = browserClientForTest(t, s, browserTransport(func(r *http.Request) (*http.Response, error) {
+		var input map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			t.Fatal(err)
+		}
+		reply, status := `{"ok":true}`, 200
+		if r.URL.Path == "/ime" {
+			reply = `{"available":true,"context":"` + field + `"}`
+		} else if r.URL.Path != "/editor-terminal" || input["id"] != "tab-1" || input["context"] != field {
+			t.Fatal("unexpected guest request", r.URL.Path, input)
+		} else {
+			handle, _ := input["terminal"].(string)
+			switch input["mode"] {
+			case "check":
+				if busy {
+					reply = `{"terminal":"","busy":true}`
+				} else {
+					issued++
+					handle = fmt.Sprintf("%032x", issued)
+					pending[handle] = true
+					reply = `{"terminal":"` + handle + `"}`
+				}
+			case "paste":
+				if pending[handle] {
+					pasted++
+				} else {
+					reply, status = `{"error":"Input target changed"}`, 400
+				}
+				delete(pending, handle)
+			case "cancel":
+				cancels++
+				delete(pending, handle)
+			default:
+				t.Fatal("unexpected terminal request", input)
+			}
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	}))
+	var saveErr error
+	s.guestImageRun = func(context.Context, string, []byte) ([]byte, error) {
+		return []byte(`{"path":"` + saved + `"}`), saveErr
+	}
+	const start = `{"target":"browser","id":"tab-1","terminal":true}`
+	prepare := func() string {
+		t.Helper()
+		var binding struct {
+			Terminal string `json:"terminal"`
+		}
+		w := request(s, "POST", "/api/input/paste/start", s.origin, start, true)
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &binding) != nil || !pending[binding.Terminal] {
+			t.Fatal("paste start did not bind the terminal", w.Code, w.Body.String())
+		}
+		return binding.Terminal
+	}
+	send := func(route, handle string, want int) {
+		t.Helper()
+		body := `{"target":"browser","id":"tab-1","context":"` + field + `","handle":"` + handle + `"`
+		if route == "image" {
+			body += `,"png":"` + testPNG(t) + `"`
+		}
+		if w := request(s, "POST", "/api/input/"+route, s.origin, body+"}", true); w.Code != want {
+			t.Fatal(route, w.Code, w.Body.String())
+		}
+	}
+
+	a, b := prepare(), prepare()
+	send("image", a, 200)
+	send("image", b, 200)
+	send("image", a, 409)
+	if pasted != 2 {
+		t.Fatal("consecutive pastes did not each arrive once", pasted)
+	}
+
+	a, b = prepare(), prepare()
+	send("paste/cancel", a, 200)
+	if pending[a] || !pending[b] {
+		t.Fatal("cancel did not release exactly its own handle", pending)
+	}
+	send("image", a, 409)
+	send("image", b, 200)
+
+	saveErr = errors.New("disk full")
+	a, b = prepare(), prepare()
+	send("image", a, 409)
+	if pending[a] || !pending[b] {
+		t.Fatal("a failed save did not release exactly its own handle", pending)
+	}
+
+	// An ordinary field has nothing to release in the guest.
+	before := cancels
+	send("paste/cancel", "", 200)
+	send("paste/cancel", "not-a-handle", 200)
+	if cancels != before {
+		t.Fatal("a paste without a terminal reached the guest on cancel")
+	}
+
+	busy = true
+	var refused struct {
+		Available    bool   `json:"available"`
+		Context      string `json:"context"`
+		Terminal     string `json:"terminal"`
+		TerminalBusy bool   `json:"terminalBusy"`
+	}
+	w := request(s, "POST", "/api/input/paste/start", s.origin, start, true)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &refused) != nil || !refused.Available || refused.Context != field || refused.Terminal != "" || !refused.TerminalBusy {
+		t.Fatal("a refused terminal binding was reported as an ordinary field", w.Code, w.Body.String())
+	}
+	// A caller that did not prepare its paste is refused outright.
+	if w := request(s, "POST", "/api/input/image", s.origin, `{"target":"browser","id":"tab-1","context":"`+field+`","png":"`+testPNG(t)+`"}`, true); w.Code != 409 {
+		t.Fatal("an unprepared image was pasted past a busy terminal", w.Code, w.Body.String())
+	}
+}
+
 func TestImageInputAuthenticationAndDestination(t *testing.T) {
 	s := testServer(t)
 	s.ready = true
@@ -227,5 +352,39 @@ func TestImageInputAuthenticationAndDestination(t *testing.T) {
 	s.account.lock()
 	if w := request(s, "POST", path, s.origin, body, true); w.Code != 423 || calls != 1 {
 		t.Fatal("locked account accepted an image")
+	}
+}
+
+func TestImageInputAccountDesktopValidationAndIsolation(t *testing.T) {
+	s := testServer(t)
+	s.ready = true
+
+	// Invalid desktop ID must be rejected on start and image upload.
+	if w := request(s, "POST", "/api/input/paste/start", s.origin, `{"target":"desktop","desktop":"../escape"}`, true); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid desktop on start, got %d", w.Code)
+	}
+	transferID := "10000000-2222-4333-8444-123456789abc"
+	if w := request(s, "POST", "/api/input/image", s.origin, `{"target":"desktop","desktop":"../escape","transfer":"`+transferID+`","png":"`+testPNG(t)+`"}`, true); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid desktop on image, got %d", w.Code)
+	}
+
+	// Transfer bound to one account desktop must be rejected for a different account desktop.
+	accountA := "4295dfac4ad11cb5923ae09f"
+	accountB := "5295dfac4ad11cb5923ae09e"
+	s.bindDesktopFile(transferID, desktopFileBinding{desktopID: accountA, imagePaste: true})
+	if w := request(s, "POST", "/api/input/image", s.origin, `{"target":"desktop","desktop":"`+accountB+`","transfer":"`+transferID+`","png":"`+testPNG(t)+`"}`, true); w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for cross-desktop transfer mismatch, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestImageCancelKeepsOrdinaryFileRequest(t *testing.T) {
+	s := testServer(t)
+	s.ready = true
+	const transfer = "10000000-2222-4333-8444-123456789abc"
+	const account = "4295dfac4ad11cb5923ae09f"
+	s.rememberDesktopFileOwner(transfer, account)
+	w := request(s, "POST", "/api/input/paste/cancel", s.origin, `{"target":"desktop","desktop":"`+account+`","transfer":"`+transfer+`"}`, true)
+	if w.Code != http.StatusConflict || s.desktopFileOwner(transfer) != account {
+		t.Fatalf("image cancellation affected a pending file chooser: %d, owner %q", w.Code, s.desktopFileOwner(transfer))
 	}
 }
