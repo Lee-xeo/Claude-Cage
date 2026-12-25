@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { translate } from "./message-catalog.mjs";
+import { localizeBackendMessage } from "./backend-message.mjs";
 import { shortcutKey } from "./platform.mjs";
 import { caretPollDelay, caretPollFast, caretFreshFor } from "./caret-poll.mjs";
 const source = readFileSync(
@@ -659,6 +660,8 @@ function guestComposition() {
   let chain = null;
   guest.insertComposition = (_id, value) => {
     const result = (chain || Promise.resolve()).then(async () => {
+      // A request whose input fence times out never reaches the guest.
+      if (guest.fence) { const fence = guest.fence; guest.fence = null; await fence(); }
       guest.requests.push(value.mode);
       if (value.mode === "cancel") return { available: false };
       // A transport failure leaves the guest field as it was.
@@ -703,41 +706,135 @@ function nativeGuestFixture() {
   return { f, clock, guest, native, settle, owner: () => owner };
 }
 
-test("an emoji panel commit reaches the field once after its cached context was replaced (#1922)", async () => {
-  const { f, clock, guest, native, settle, owner } = nativeGuestFixture();
-  try {
-    f.win.chrome = { webview: {} };
-    f.win.cageNativeIMEAvailable = true;
-    f.rfb.focus();
-    await clock.advance(0);
-    assert.ok(owner(), "the browser must use the native input control");
-    // The guest replaced the field context after the last caret reading.
-    guest.context = "b".repeat(32);
-    // Win+; commits the selection as a composition whose result follows at once.
-    native("compositionstart");
-    native("compositionend", "😂");
-    await settle();
-    await clock.advance(8);
-    // The commit queued behind the rejected begin never ran; the text is
-    // committed once in a session the guest validates for the new context.
-    assert.deepEqual(guest.requests, ["begin", "begin", "commit"]);
-    assert.deepEqual(guest.committed, ["😂"]);
-    assert.deepEqual(f.texts, [], "the text must not bypass the guest's field validation");
-    assert.deepEqual(f.statuses, []);
+const retypePrompt = "文字输入未完成，请重新输入";
 
-    // The Chinese IME then composes in the same field as before.
-    native("compositionstart");
-    native("compositionupdate", "n");
-    native("compositionupdate", "ni");
-    native("compositionend", "你");
-    await settle();
-    await clock.advance(8);
-    assert.deepEqual(guest.requests.slice(3), ["begin", "update", "update", "commit"]);
-    assert.deepEqual(guest.committed, ["😂", "你"]);
-    assert.deepEqual(f.texts, []);
-    assert.deepEqual(f.statuses, []);
-  } finally { f.controller.dispose(); }
+test("the prompt to enter rejected text again is translated in the status bar (#1922)", () => {
+  const languages = JSON.parse(readFileSync(new URL("../../internal/uilocale/languages.json", import.meta.url), "utf8")).slice(1);
+  for (const { id } of languages) {
+    const catalog = JSON.parse(readFileSync(new URL(`./locales/${id}.json`, import.meta.url), "utf8"));
+    // The status bar shows onStatus text through localizeBackendMessage.
+    const shown = localizeBackendMessage(retypePrompt, source => catalog[source] ?? source);
+    assert.notEqual(shown, retypePrompt, `${id} is missing the prompt`);
+  }
 });
+
+// A new context can be a reset of the same field or another field that the
+// page focused by itself. The text goes to neither; the user enters it again.
+for (const moment of ["before the composition", "before the guest answers"]) {
+  test(`an emoji panel commit is not sent to a context replaced ${moment} (#1922)`, async () => {
+    const { f, clock, guest, native, settle, owner } = nativeGuestFixture();
+    try {
+      f.win.chrome = { webview: {} };
+      f.win.cageNativeIMEAvailable = true;
+      f.rfb.focus();
+      await clock.advance(0);
+      assert.ok(owner(), "the browser must use the native input control");
+      if (moment === "before the composition") guest.context = "b".repeat(32);
+      // Win+; commits the selection as a composition whose result follows at once.
+      native("compositionstart");
+      native("compositionend", "😂");
+      // No click or tab switch: the page moved focus from field A to field B.
+      if (moment === "before the guest answers") guest.context = "b".repeat(32);
+      await settle();
+      await clock.advance(caretPollFast);
+      assert.deepEqual(guest.requests, ["begin"], "the old text must not be sent again");
+      assert.deepEqual(guest.committed, []);
+      assert.deepEqual(f.texts, [], "the text must not bypass the guest's field validation");
+      assert.deepEqual(f.statuses, [retypePrompt]);
+
+      // New input, from the emoji panel or the Chinese IME, works as before.
+      native("compositionstart");
+      native("compositionend", "🙂");
+      await settle();
+      native("compositionstart");
+      native("compositionupdate", "n");
+      native("compositionupdate", "ni");
+      native("compositionend", "你");
+      await settle();
+      await clock.advance(8);
+      assert.deepEqual(guest.requests.slice(1), ["begin", "commit", "begin", "update", "update", "commit"]);
+      assert.deepEqual(guest.committed, ["🙂", "你"]);
+      assert.deepEqual(f.texts, []);
+      assert.deepEqual(f.statuses, [retypePrompt]);
+    } finally { f.controller.dispose(); }
+  });
+}
+
+for (const moved of [true, false]) {
+  for (const ended of [true, false]) {
+    test(`a begin that times out ${ended ? "after" : "during"} its composition drops the text (${moved ? "page moved focus" : "same field"}) (#1922)`, async () => {
+      const { f, clock, guest, native, settle } = nativeGuestFixture();
+      try {
+        f.win.chrome = { webview: {} };
+        f.win.cageNativeIMEAvailable = true;
+        f.rfb.focus();
+        await clock.advance(0);
+        guest.fence = () => new Promise((_, reject) =>
+          clock.setTimeout(() => reject(new Error("Input fence timed out")), 4000));
+        native("compositionstart");
+        native("compositionupdate", "ni");
+        if (ended) native("compositionend", "你");
+        await settle();
+        if (moved) guest.context = "b".repeat(32);
+        assert.deepEqual(f.statuses, []);
+        await clock.advance(4000);
+        await settle();
+        assert.deepEqual(f.statuses, [retypePrompt]);
+        if (!ended) {
+          native("compositionupdate", "nih");
+          native("compositionend", "你");
+        }
+        await settle();
+        await clock.advance(caretPollFast);
+        assert.deepEqual(guest.requests, [], "neither the begin nor its text may be sent again");
+        assert.deepEqual(guest.committed, []);
+        assert.deepEqual(f.texts, []);
+
+        native("compositionstart");
+        native("compositionupdate", "hao");
+        native("compositionend", "好");
+        await settle();
+        await clock.advance(8);
+        assert.deepEqual(guest.requests, ["begin", "update", "commit"]);
+        assert.deepEqual(guest.committed, ["好"]);
+        assert.deepEqual(f.texts, []);
+        assert.deepEqual(f.statuses, [retypePrompt]);
+      } finally { f.controller.dispose(); }
+    });
+  }
+}
+
+for (const cancellation of ["empty result", "native input released"]) {
+  test(`a composition cancelled before its begin is rejected sends and reports nothing (${cancellation}) (#1922)`, async () => {
+    const { f, clock, guest, native, settle } = nativeGuestFixture();
+    try {
+      f.win.chrome = { webview: {} };
+      f.win.cageNativeIMEAvailable = true;
+      f.rfb.focus();
+      await clock.advance(0);
+      native("compositionstart");
+      native("compositionupdate", "ni");
+      if (cancellation === "empty result") native("compositionend", "");
+      else native("deactivated");
+      guest.context = "b".repeat(32);
+      await settle();
+      await clock.advance(caretPollFast);
+      assert.deepEqual(guest.requests, ["begin"]);
+      assert.deepEqual(guest.committed, []);
+      assert.deepEqual(f.texts, []);
+      assert.deepEqual(f.statuses, [], "there is no text to enter again");
+
+      native("compositionstart");
+      native("compositionend", "你");
+      await settle();
+      await clock.advance(8);
+      assert.deepEqual(guest.requests, ["begin", "begin", "commit"]);
+      assert.deepEqual(guest.committed, ["你"]);
+      assert.deepEqual(f.texts, []);
+      assert.deepEqual(f.statuses, []);
+    } finally { f.controller.dispose(); }
+  });
+}
 
 test("a rejected composition begin sends no further updates and keeps its text in its tab (#1922)", async () => {
   const { f, clock, guest, native, settle } = nativeGuestFixture();
@@ -752,11 +849,19 @@ test("a rejected composition begin sends no further updates and keeps its text i
     for (const text of ["z", "zh", "zho", "zhon"]) native("compositionupdate", text);
     native("compositionend", "中");
     await settle();
-    await clock.advance(8);
-    assert.deepEqual(guest.requests, ["begin", "begin", "commit"], "an expired session must not be updated or committed");
-    assert.deepEqual(guest.committed, ["中"]);
+    await clock.advance(caretPollFast);
+    assert.deepEqual(guest.requests, ["begin"], "an expired session must not be updated or committed");
+    assert.deepEqual(guest.committed, []);
     assert.deepEqual(f.texts, []);
-    assert.deepEqual(f.statuses, []);
+    assert.deepEqual(f.statuses, [retypePrompt]);
+
+    // Entering the text again begins a session for the current context.
+    native("compositionstart");
+    native("compositionend", "中");
+    await settle();
+    await clock.advance(8);
+    assert.deepEqual(guest.committed, ["中"]);
+    assert.deepEqual(f.statuses, [retypePrompt]);
 
     // A tab switched before the guest answers does not receive the text.
     guest.context = "c".repeat(32);
@@ -767,7 +872,7 @@ test("a rejected composition begin sends no further updates and keeps its text i
     await clock.advance(8);
     assert.deepEqual(guest.committed, ["中"]);
     assert.deepEqual(f.texts, []);
-    assert.ok(f.statuses.includes("Input target changed"));
+    assert.deepEqual(f.statuses, [retypePrompt, retypePrompt]);
   } finally { f.controller.dispose(); }
 });
 
@@ -791,7 +896,7 @@ for (const interruption of ["click", "owner revoked", "key"]) {
       assert.deepEqual(f.texts, []);
       assert.deepEqual(guest.committed, []);
       assert.deepEqual(guest.requests, ["begin"]);
-      assert.ok(f.statuses.includes("Input target changed"), "the user must learn the text was not entered");
+      assert.ok(f.statuses.includes(retypePrompt), "the user must learn the text was not entered");
     } finally { f.controller.dispose(); }
   });
 }
@@ -810,7 +915,7 @@ test("a begin rejected without a replaced editable context is never sent again (
     await settle();
     await clock.advance(12);
     assert.deepEqual(guest.requests, ["begin"]);
-    assert.deepEqual(f.statuses, ["Input fence timed out"]);
+    assert.deepEqual(f.statuses, [retypePrompt]);
 
     // A field that can no longer take text, such as a password field.
     guest.available = false;
@@ -821,7 +926,7 @@ test("a begin rejected without a replaced editable context is never sent again (
     assert.deepEqual(guest.requests, ["begin", "begin"]);
     assert.deepEqual(guest.committed, []);
     assert.deepEqual(f.texts, []);
-    assert.equal(f.statuses.at(-1), "输入位置已失去焦点，请重新输入");
+    assert.deepEqual(f.statuses, [retypePrompt, retypePrompt], "the prompt must not depend on the reported cause");
   } finally { f.controller.dispose(); }
 });
 

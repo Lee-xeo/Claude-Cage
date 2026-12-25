@@ -101,7 +101,6 @@ export function installRemoteInput(
     });
   };
   const deactivateNative = (returnFocus = false) => {
-    interruptions++;
     const owner = nativeOwner;
     const handoff = owner && returnFocus && window.chrome?.webview
       ? { tabId: nativeTarget }
@@ -111,6 +110,7 @@ export function installRemoteInput(
     nativeOwner = "";
     nativeTarget = "";
     if (!owner) return;
+    releaseKeys();
     if (composing) {
       queueComposition({ mode: "cancel" });
       resetComposition();
@@ -249,7 +249,6 @@ export function installRemoteInput(
     container,
     "pointerdown",
     (event) => {
-      interruptions++;
       acted();
       flushText();
       caretKnown = false;
@@ -289,7 +288,6 @@ export function installRemoteInput(
   };
   const commit = (text) => {
     if (disposed || !isActive() || !text) return;
-    interruptions++;
     if (pendingText && pendingTarget !== getTargetId()) flushText();
     if (!webviewComposition() && !(nativeOwned && window.chrome?.webview)) {
       flushText();
@@ -345,38 +343,22 @@ export function installRemoteInput(
     forgetSymbol(entry);
     return entry.state === "committed" || !symbolTargetValid(entry);
   };
-  // The guest keeps a composition only after accepting its begin. A cached
-  // reading can name a field context the guest has since replaced (#1922).
-  // Clicks, focus changes and later input end the claim of such a
-  // composition's text to the field.
-  let compositionEntry = null, interruptions = 0;
-  const deliverRejected = (entry) => {
-    if (!entry.failed || entry.text === undefined || entry.context === undefined || entry.done) return;
-    entry.done = true;
-    if (!entry.text || disposed) return;
-    if (!entry.context || entry.interruptions !== interruptions || !focused() ||
-        entry.target !== getTargetId() || entry.owner !== nativeOwner) { say(entry.error); return; }
-    // The guest validates the field again; no other path inserts the text.
-    const session = crypto.randomUUID().replaceAll("-", "");
-    insertComposition(entry.target, { session, sequence: 0, mode: "begin", context: entry.context }).catch(() => {});
-    insertComposition(entry.target, { session, sequence: 1, mode: "commit", text: entry.text, selectionStart: 0, selectionEnd: 0 })
-      .catch(error => say(error.message || entry.error));
-  };
-  const rejectBegin = (entry, context, error) => {
-    entry.failed = true;
-    entry.error = error?.message || "输入位置已切换，请重新输入";
-    if (entry.session === compositionSession) {
-      // Later updates and the commit would only expire in the guest.
+  // The guest keeps a composition only after accepting its begin (#1922). A
+  // new context can mean the same field was reset or the page focused another
+  // field, so the text of a composition whose begin failed is never sent again.
+  let compositionBegin = null;
+  const rejectBegin = (session, begin) => {
+    if (session === compositionSession) {
+      // Suppress later updates and the commit. compositionBegin stays set, so
+      // endComposition does not insert the text locally either.
       compositionSession = "";
       previewContext = "";
       showPreedit();
     }
+    // The next composition needs the current field context.
     void syncCaret();
-    // Only a reading showing that the guest replaced the rejected context
-    // names a field. Other failures leave the text undelivered.
-    Promise.resolve(caretRect?.("")).then(value => {
-      entry.context = value?.available && !value.password && value.context && value.context !== context ? value.context : "";
-    }, () => { entry.context = ""; }).then(() => deliverRejected(entry));
+    // A timeout, a disconnect and a changed field all lose the text alike.
+    if (!begin.discarded) say("文字输入未完成，请重新输入");
   };
   const queueComposition = (value) => {
     const targetId = compositionTarget;
@@ -387,9 +369,11 @@ export function installRemoteInput(
     const session = compositionSession;
     const request = insertComposition(targetId, { session, sequence: compositionSequence++, ...value });
     if (value.mode === "begin") {
-      compositionEntry = { session, target: targetId, owner: nativeOwner, accepted: request.then(() => true, () => false) };
+      compositionBegin = { accepted: request.then(() => true, () => false), discarded: false };
     }
-    const entry = compositionEntry?.session === session ? compositionEntry : null;
+    const begin = compositionBegin;
+    // A cancelled or empty composition has no text to enter again.
+    if (begin && (value.mode === "cancel" || (value.mode === "commit" && !value.text))) begin.discarded = true;
     request.then(result => {
       // Wait for the guest to validate the focused field before showing any
       // local text. A cached caret can still describe the previous field.
@@ -399,9 +383,9 @@ export function installRemoteInput(
         showPreedit();
       }
     }).catch((error) => {
-      if (value.mode === "begin") { if (!disposed && entry) rejectBegin(entry, value.context, error); return; }
-      // Requests of a rejected begin fail with it; its entry reports the text.
-      void (entry?.accepted ?? Promise.resolve(true)).then((ok) => {
+      if (value.mode === "begin") { if (!disposed) rejectBegin(session, begin); return; }
+      // Requests queued behind a rejected begin fail with it; report it once.
+      void (begin?.accepted ?? Promise.resolve(true)).then((ok) => {
         if (ok && !disposed && value.mode !== "cancel")
           say(error.message || "输入法组合文字未能同步");
       });
@@ -415,11 +399,10 @@ export function installRemoteInput(
     showPreedit();
     compositionTarget = "";
     compositionSession = "";
-    compositionEntry = null;
+    compositionBegin = null;
     target.value = "";
   };
   const startComposition = () => {
-    interruptions++;
     acted();
     flushText();
     // A click can move guest focus to a field whose input context replaces
@@ -433,7 +416,7 @@ export function installRemoteInput(
     cancelSymbols();
     composing = true;
     compositionTarget = getTargetId();
-    compositionEntry = null;
+    compositionBegin = null;
     if (insertComposition && !afterClick && caretState?.context && caretState.target === compositionTarget &&
         Date.now() - caretState.time < caretFreshFor) {
       compositionSession = crypto.randomUUID().replaceAll("-", "");
@@ -454,15 +437,9 @@ export function installRemoteInput(
     if (composing && late && symbolAnswer.test(text)) {
       if (compositionSession) queueComposition({ mode: "cancel" });
     } else if (composing) {
-      const entry = compositionEntry;
       if (compositionSession) queueComposition({ mode: "commit", text, selectionStart: 0, selectionEnd: 0 });
       // A composition whose begin was rejected never commits locally.
-      else if (!entry && compositionTarget === getTargetId()) commit(text);
-      if (entry) {
-        entry.text = text;
-        entry.interruptions = interruptions;
-        deliverRejected(entry);
-      }
+      else if (!compositionBegin && compositionTarget === getTargetId()) commit(text);
     }
     resetComposition();
     void syncCaret();
@@ -501,7 +478,7 @@ export function installRemoteInput(
     flushText();
     cancelSymbols();
     if (nativeOwned) return;
-    interruptions++;
+    releaseKeys();
     if (composing && compositionSession) queueComposition({ mode: "cancel", text: "", selectionStart: 0, selectionEnd: 0 });
     resetComposition();
   });
@@ -517,7 +494,7 @@ export function installRemoteInput(
     const value = event.detail;
     if (disposed || !value || value.owner !== nativeOwner) return;
     if (value.kind === "deactivated") {
-      interruptions++;
+      releaseKeys();
       nativeOwned = false;
       nativeOwner = "";
       if (composing && compositionSession) queueComposition({ mode: "cancel" });
@@ -580,7 +557,6 @@ export function installRemoteInput(
     return keys;
   };
   const chord = (key, shift = false) => {
-    interruptions++;
     flushText();
     shortcutKeys(key, shift).forEach(value => transport.sendKey(...value));
   };
@@ -663,7 +639,6 @@ export function installRemoteInput(
   };
   const paste = (text) => {
     if (disposed) return false;
-    interruptions++;
     flushText();
     pending++;
     say("正在粘贴…");
@@ -682,7 +657,6 @@ export function installRemoteInput(
   };
   const receive = (content, preparation = preparePaste?.()) => {
     if (disposed || !isActive()) { preparation?.dispose(); return; }
-    interruptions++;
     flushText();
     pending++;
     say("正在传递剪贴板内容…");
@@ -707,7 +681,6 @@ export function installRemoteInput(
   };
   const readAndPaste = (shift = false) => {
     if (disposed || !isActive()) return;
-    interruptions++;
     flushText();
     if (sharedClipboard()) {
       const id = getTargetId();
@@ -766,18 +739,22 @@ export function installRemoteInput(
     }
     suspendedOption.clear();
   };
-  const release = () => {
-    clearTimeout(keyCaretTimer);
-    nativeCaret = null;
+  const releaseKeys = () => {
     pendingAlt = null;
     suspendedOption.clear();
-    flushText();
-    cancelCopy();
-    cancelSymbols();
+    releaseKeyboardKey?.();
     for (const [code, keysym] of remote) transport.sendKey(keysym, code, false);
     remote.clear();
     physical.clear();
     handled.clear();
+  };
+  const release = () => {
+    clearTimeout(keyCaretTimer);
+    nativeCaret = null;
+    flushText();
+    cancelCopy();
+    cancelSymbols();
+    releaseKeys();
   };
   on(window, "cage-input-interrupted", () => { focusHandoff = null; });
   const deactivateWindow = () => { focusHandoff = null; release(); };
@@ -795,8 +772,6 @@ export function installRemoteInput(
     "keydown",
     (event) => {
       focusHandoff = null;
-      // Keys after a composition follow its text; see deliverRejected.
-      if (!composing && !event.isComposing && event.keyCode !== 229 && event.key !== "Process") interruptions++;
       if (pendingText && (composing || event.isComposing || event.metaKey || event.ctrlKey ||
           [...(event.key || "")].length !== 1 || event.key.codePointAt(0) <= 127)) flushText();
       if (!focused()) return;
@@ -829,6 +804,15 @@ export function installRemoteInput(
         // composition text through the authenticated browser IME endpoint.
         event.stopImmediatePropagation();
         return;
+      }
+      // Shift is sent directly, outside noVNC. A native input handoff can
+      // consume its release while the next key still reports the real state.
+      if (event.key !== "Shift" && event.shiftKey === false) {
+        for (const code of ["ShiftLeft", "ShiftRight"]) {
+          if (!physical.delete(code) || !remote.has(code)) continue;
+          transport.sendKey(remote.get(code), code, false);
+          remote.delete(code);
+        }
       }
       const code = getKeycode(event),
         mapping = mode() === "mac",

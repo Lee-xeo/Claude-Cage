@@ -32,8 +32,10 @@ import { isLocalListener } from "./proxy-server.mjs";
 import { groupNodesByRegion } from "./proxy-region.mjs";
 import {
   appliedRouteTestKey,
+  buildSourceEditDNS,
   emptyFormDefaults as emptyForm,
   emptyManualDefaults as emptyManual,
+  hasSourceDNSEdit,
   isSourceFormDirty,
   setupGuideProgress,
   visibleRouteTestResult,
@@ -73,6 +75,8 @@ import { useWindowVisibility } from "./window-visibility";
 import "./proxy.css";
 import { activeInterfaceLanguage, translate, useTranslation } from "./interface-language.mjs";
 import { localizeBackendMessage } from "./backend-message.mjs";
+
+const hasURLCredentials = (text) => /^\s*https?:\/\/[^/?#]*@/i.test(text);
 
 const bytes = (v) => {
   const n = Math.max(0, Number(v) || 0);
@@ -118,7 +122,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     [connections, setConnections] = useState({ connections: [] }),
     [logs, setLogs] = useState([]),
     [port, setPort] = useState(""),
-    [rates, setRates] = useState({ up: 0, down: 0 });
+    [rates, setRates] = useState(null);
   const [manual, setManual] = useState(emptyManual);
   const [routeDraft, setRouteDraft] = useState(null);
   const [routeTest, setRouteTest] = useState(null);
@@ -183,7 +187,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
   const wantConnections = tab === "connections";
   useEffect(() => {
     if (!windowVisible || (!wantConnections && !wantDiagnostics)) return;
-    let cancelled = false;
+    let cancelled = false, timer;
     const tick = async () => {
       try {
         if (wantDiagnostics) {
@@ -194,7 +198,14 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
           const result = await api("/proxy/connections"),
             now = Date.now();
           if (cancelled) return;
-          if (latest.current) {
+          if (result.connected === null) {
+            latest.current = null;
+            setRates(null);
+            setConnections(result);
+            return;
+          }
+          if (latest.current && result.uploadTotal >= latest.current.uploadTotal &&
+              result.downloadTotal >= latest.current.downloadTotal) {
             const seconds = (now - latest.current.time) / 1000;
             if (seconds > 0)
               setRates({
@@ -208,19 +219,25 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                     seconds,
                 ),
               });
-          }
+          } else setRates(null);
           latest.current = { ...result, time: now };
           setConnections(result);
         }
       } catch (e) {
-        if (!cancelled) setError(e.message);
+        if (cancelled) return;
+        if (wantConnections) {
+          latest.current = null;
+          setRates(null);
+          setConnections({ connected: null, connections: [] });
+        } else setError(e.message);
+      } finally {
+        if (!cancelled) timer = setTimeout(tick, 3000);
       }
     };
     tick();
-    const timer = setInterval(tick, 3000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      clearTimeout(timer);
       latest.current = null;
     };
   }, [wantConnections, wantDiagnostics, windowVisible]);
@@ -471,9 +488,13 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         interval_hours: 0,
       };
     }
+    if (form.id) {
+      Object.assign(value, buildSourceEditDNS(form, editedSource));
+    }
     if (form.id && !form.remote && form.content.trim()) {
       // A local source is updated in place from new YAML; node IDs, the
       // selection and exit rules follow unchanged node names (#507).
+      if (dnsEdited) return;
       const id = form.id, content = form.content;
       if (await mutate("edit", value)) await refreshSource({ id, content });
       return;
@@ -482,6 +503,14 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
   };
   const sources = proxy?.sources || [];
   const editedSource = form?.id && sources.find((s) => s.id === form.id);
+  const dnsEdited = hasSourceDNSEdit(form, editedSource);
+  const localYAMLAndDNSConflict = Boolean(form?.id && !form.remote && form.content.trim() !== "" && dnsEdited);
+  const customDNSEmpty = Boolean(
+    form?.id &&
+    form.node_dns_mode === "custom" &&
+    editedSource?.node_dns_mode !== "custom" &&
+    !form.node_dns_text?.trim(),
+  );
   const editableNodes = editedSource
     ? editedSource.nodes.filter((node) => editedSource.remote ? node.reality_mlkem : !node.multiple_endpoints)
     : [];
@@ -2054,6 +2083,8 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                       name: s.name,
                       interval_hours: s.interval_hours,
                       remote: s.remote,
+                      node_dns_mode: s.node_dns_mode || "source",
+                      node_dns_text: "",
                     });
                     setNodeEdit({});
                     setMode("url");
@@ -2126,6 +2157,8 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                 <input
                   autoFocus
                   value={form.name}
+                  type={hasURLCredentials(form.name) ? "password" : "text"}
+                  autoComplete="off"
                   maxLength={100}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                   placeholder={tr("例如：日常代理")}
@@ -2137,7 +2170,8 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                     {form.id ? tr("新订阅链接（留空保留）") : tr("订阅链接")}
                     <input
                       value={form.url}
-                      type="url"
+                      type={hasURLCredentials(form.url) ? "password" : "url"}
+                      inputMode="url"
                       autoComplete="off"
                       onChange={(e) =>
                         setForm({ ...form, url: e.target.value })
@@ -2248,6 +2282,60 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                   </button>
                 </div>
               )}
+              {form.id && (
+                <div className="proxy-source-dns">
+                  <label>
+                    {tr("节点 DNS")}
+                    <InlineSelect
+                      aria-label={tr("节点 DNS")}
+                      value={form.node_dns_mode === "keep_current" ? "custom" : form.node_dns_mode}
+                      disabled={busy}
+                      onValueChange={(next) => setForm({ ...form, node_dns_mode: next })}
+                    >
+                      <option value="source">{tr("跟随来源")}</option>
+                      <option value="custom">{tr("手动指定")}</option>
+                    </InlineSelect>
+                  </label>
+                  {form.node_dns_mode === "source" && (
+                    <p className="field-help">
+                      {editedSource?.source_node_dns_hosts?.length
+                        ? tr("当前使用来源提供的节点 DNS（{0}）；订阅更新时同步替换或清除。", editedSource.source_node_dns_hosts.join("、"))
+                        : tr("来源未提供节点 DNS 时，使用 Cage 的全局节点引导 DNS。")}
+                    </p>
+                  )}
+                  {form.node_dns_mode !== "source" && editedSource?.can_keep_node_dns && (
+                    <label className="check-line">
+                      <input type="checkbox" checked={form.node_dns_mode === "keep_current"} disabled={busy}
+                        onChange={(e) => setForm({ ...form, node_dns_mode: e.target.checked ? "keep_current" : "custom" })} />
+                      {tr("将当前地址保留为手动设置")} ({editedSource.source_node_dns_hosts.join("、")})
+                    </label>
+                  )}
+                  {form.node_dns_mode === "custom" && (
+                    <>
+                      <label>
+                        {editedSource?.node_dns_mode === "custom"
+                          ? tr("HTTPS DoH 地址（每行一个，最多 4 个；留空保留现值）")
+                          : tr("HTTPS DoH 地址（每行一个，最多 4 个）")}
+                        <textarea
+                          rows={3}
+                          value={form.node_dns_text}
+                          disabled={busy}
+                          spellCheck={false}
+                          autoComplete="off"
+                          autoCapitalize="none"
+                          placeholder="https://dns.example.com/dns-query"
+                          onChange={(e) => setForm({ ...form, node_dns_text: e.target.value })}
+                        />
+                      </label>
+                      <p className="field-help">
+                        {editedSource?.node_dns_mode === "custom" && editedSource?.node_dns_hosts?.length
+                          ? tr("当前已保存：{0}。留空保留现有地址，填写新地址将整组替换；更新订阅时保留。", editedSource.node_dns_hosts.join("、"))
+                          : tr("仅用于解析此来源的节点服务器域名，支持带路径或参数的远程 HTTPS DoH，更新订阅时保留。")}
+                      </p>
+                    </>
+                  )}
+                </div>
+              )}
               {form.id && !form.remote && (
                 <>
                   <p className="field-help">{tr("可粘贴或选择新的 YAML 更新此来源；名称不变的节点保留选择与出口规则。留空则只修改名称。")}</p>
@@ -2258,6 +2346,11 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                     onContentChange={(content) => setForm((old) => ({ ...old, content }))}
                     onFileRead={(_, content) => setForm((old) => ({ ...old, content }))}
                   />
+                  {localYAMLAndDNSConflict && (
+                    <p role="alert" className="proxy-source-error">
+                      {tr("请分别保存节点 DNS 设置与新的节点 YAML 配置，避免部分生效。")}
+                    </p>
+                  )}
                 </>
               )}
               {mode === "file" && !form.id && (
@@ -2436,6 +2529,8 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                     busy ||
                     readingFile ||
                     nodeChanged ||
+                    localYAMLAndDNSConflict ||
+                    customDNSEmpty ||
                     (!form.id &&
                       (mode === "url"
                         ? !form.url || !form.name
@@ -2456,16 +2551,17 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
         <>
           <div className="proxy-metrics">
             <span>
-              {tr("上传") + " "}<strong>{bytes(rates.up)}/s</strong>
-              <small>{tr("累计") + " "}{bytes(connections.uploadTotal)}</small>
+              {tr("上传") + " "}<strong>{rates ? bytes(rates.up) + "/s" : "—"}</strong>
+              <small>{tr("累计") + " "}{connections.uploadTotal == null ? "—" : bytes(connections.uploadTotal)}</small>
             </span>
             <span>
-              {tr("下载") + " "}<strong>{bytes(rates.down)}/s</strong>
-              <small>{tr("累计") + " "}{bytes(connections.downloadTotal)}</small>
+              {tr("下载") + " "}<strong>{rates ? bytes(rates.down) + "/s" : "—"}</strong>
+              <small>{tr("累计") + " "}{connections.downloadTotal == null ? "—" : bytes(connections.downloadTotal)}</small>
             </span>
           </div>
           <p className="field-help">
-            {tr("显示当前核心的连接与流量，包含 Cage 自身检测请求；重启核心后累计值重置。")}
+            <strong>{tr("已连接")} {connections.connected ?? "—"}</strong>{" · "}
+            {tr("含检测请求，不含正在拨号的连接。列表最多显示 100 条，重启代理核心后累计流量清零。")}
           </p>
           <div className="proxy-node-list">
             {connections.connections.map((c) => (
@@ -2479,7 +2575,8 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                 </small>
               </div>
             ))}
-            {!connections.connections.length && (
+            {connections.connected === null && <p className="proxy-empty">{tr("不可用")}</p>}
+            {connections.connected === 0 && (
               <p className="proxy-empty">{tr("暂无活动连接")}</p>
             )}
           </div>

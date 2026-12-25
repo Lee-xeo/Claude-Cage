@@ -258,8 +258,9 @@ func TestLoadPluginsCanLeaveHostPluginsOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := false
-	plugins, failures := LoadPlugins(context.Background(), dir, LoadOptions{GuestOnly: true,
-		Guest: func(context.Context, Manifest, string) (*exec.Cmd, error) { started = true; return nil, nil }})
+	plugins, failures := LoadPlugins(context.Background(), dir, LoadOptions{
+		Include: func(m Manifest) bool { return m.Kind == KindGuest },
+		Guest:   func(context.Context, Manifest, string) (*exec.Cmd, error) { started = true; return nil, nil }})
 	if len(plugins) != 0 || len(failures) != 0 || started {
 		t.Fatalf("a plugin on this computer was started: %d %v", len(plugins), failures)
 	}
@@ -301,5 +302,21 @@ func TestEngineSatisfiedEnforcesFeatureFloors(t *testing.T) {
 	}
 	if desktopApp.EngineSatisfied("0.2.0") || !desktopApp.EngineSatisfied("0.2.1") {
 		t.Fatalf("Manifest.EngineSatisfied did not enforce desktopApps floor")
+	}
+}
+
+func TestHostBrowserIsAnIsolatedLocalContribution(t *testing.T) {
+	const item = `{"name":"camoucat","version":"0.1.0","kind":"host","description":"Browser","engines":{"cage":">=0.2.9"},"permissions":["commands","files","network"],"contributes":{"hostBrowser":"camoucat"}}`
+	manifest, err := parseManifest([]byte(item))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.ServerCommand()) != 0 || manifest.EngineSatisfied("0.2.8") {
+		t.Fatal("must not start a plugin program or target an older app")
+	}
+	for _, repl := range [][2]string{{`"host"`, `"guest"`}, {`"name":"camoucat"`, `"name":"other"`}, {`"network"`, `"screen"`}, {`>=0.2.9`, `>=0.2.8`}, {`"hostBrowser":`, `"mcpServers":[{"id":"x","command":["tool"]}],"hostBrowser":`}, {`"hostBrowser":"camoucat"`, `"hostBrowser":"arbitrary"`}} {
+		if _, err := parseManifest([]byte(strings.Replace(item, repl[0], repl[1], 1))); err == nil {
+			t.Errorf("accepted unsafe contribution %v", repl)
+		}
 	}
 }

@@ -32,6 +32,7 @@ type jobManager struct {
 	state        Job
 	previous     Job
 	cancel       context.CancelFunc
+	done         <-chan struct{}
 	cancelBy     string
 	active       *jobExecution
 	afterSuccess func() error
@@ -82,6 +83,7 @@ func (m *jobManager) submitWithInitiatorTarget(operation sync.Locker, kind, targ
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
+	m.done = ctx.Done()
 	m.afterSuccess = afterSuccess
 	previous := m.state
 	if previous.Canceled && previous.CanceledBy == "" && m.cancelBy != "" {
@@ -254,7 +256,7 @@ func jobName(kind string) string {
 	names := map[string]string{
 		guestHostnameJob: "修改主机名",
 		"rebuild":        "重建本机虚拟机",
-		"start":          "启动环境", "stop": "停止环境", "setup": "准备环境", "settings": "应用设置", "project": "连接项目目录", "storage": "迁移环境目录", "restore": "恢复配置", "resources": "应用资源配置", "safety": "检查联网条件", "network-recovery": "恢复联网", "proxy": "应用代理节点", "proxy-network": "恢复代理连接", "environment-update": "更新环境组件", "environment-tools": "更新环境工具", "claude-desktop-install": "安装 Claude Desktop", "claude-desktop-update": "更新 Claude Desktop", "claude-desktop-start": "打开 Claude Desktop", "claude-desktop-stop": "关闭 Claude Desktop", "desktop-app-install": "安装应用", "desktop-app-update": "更新应用", "desktop-app-remove": "卸载应用", "desktop-app-start": "打开应用", "desktop-app-stop": "关闭应用", "device-reset": "重置环境与换机", "device-reset-restore": "恢复旧环境",
+		"start":          "启动环境", "stop": "停止环境", "setup": "准备环境", "settings": "应用设置", "project": "连接项目目录", "storage": "迁移环境目录", "restore": "恢复配置", "resources": "应用资源配置", "safety": "检查联网条件", "network-recovery": "恢复联网", "proxy": "应用代理节点", "proxy-network": "恢复代理连接", "environment-update": "更新环境组件", "environment-tools": "更新环境工具", "claude-desktop-install": "安装 Claude Desktop", "claude-desktop-update": "更新 Claude Desktop", "claude-desktop-start": "打开 Claude Desktop", "claude-desktop-stop": "关闭 Claude Desktop", "desktop-app-install": "安装应用", "desktop-app-update": "更新应用", "desktop-app-remove": "卸载应用", "desktop-app-start": "打开应用", "desktop-app-stop": "关闭应用", "device-migration": "迁移设备", "device-reset": "重置环境与换机", "device-reset-restore": "恢复旧环境",
 	}
 	if name := names[kind]; name != "" {
 		return name
@@ -289,6 +291,23 @@ func supersededJob(previous, next Job) Job {
 		previous.CanceledBy = next.Initiator
 	}
 	return previous
+}
+
+// Wait for this admission only, including time spent waiting for the
+// operation lock. Replacement or cancellation also wakes the caller, which
+// must still read the original ID to distinguish cancellation from success.
+func (m *jobManager) wait(ctx context.Context, id string) {
+	m.mu.Lock()
+	if id != m.state.ID || !m.state.Running {
+		m.mu.Unlock()
+		return
+	}
+	done := m.done
+	m.mu.Unlock()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // find returns the latest job or the job it replaced.

@@ -603,7 +603,13 @@ func (list *claudeAccountList) accountForDesktopLogin(target *claudeAccount, obs
 }
 
 func (s *Server) inspectDesktops(ctx context.Context) (map[string]desktopObservation, error) {
-	data, err := s.guest(ctx, "exec /usr/bin/python3 -I -c "+shellescape.Quote(desktopInspection))
+	return s.readDesktopInspection(ctx, desktopInspection)
+}
+
+func (s *Server) readDesktopInspection(ctx context.Context, probe string) (map[string]desktopObservation, error) {
+	// The catalog includes stopped profiles and identity snapshots. Use the
+	// shared connection's larger reply allowance, as for usage history.
+	data, _, err := s.guestSharedInput(ctx, "exec /usr/bin/python3 -I -c "+shellescape.Quote(probe), nil, 4<<20)
 	var observations map[string]desktopObservation
 	if err != nil || json.Unmarshal(data, &observations) != nil {
 		return nil, errors.New("无法读取 Desktop 运行状态")
@@ -879,5 +885,11 @@ func (s *Server) defaultDesktopScope(ctx context.Context) (string, error) {
 	mode := "shared"
 	config := "[Service]\nBindReadOnlyPaths=" + marker + ":/run/desktop-session/account-scope\n"
 	subject := claudeIdentityHash(account.Email, account.Organization)
-	return "sudo install -d -m 0755 " + directory + "\nprintf '%s\\n' " + shellescape.Quote(account.ID+" "+mode+" "+account.guestID()+" "+subject) + " | sudo tee " + marker + " >/dev/null\nprintf %s " + shellescape.Quote(config) + " | sudo tee " + override + " >/dev/null\n", nil
+	scope := account.ID + " " + mode + " " + account.guestID() + " " + subject
+	// Email login can start entirely inside Desktop. Its browser may have
+	// been claimed before the account existed and have a different ID.
+	if account.DesktopInstanceID == "default" && account.hasBrowser() {
+		scope += " " + account.BrowserInstanceID
+	}
+	return "sudo install -d -m 0755 " + directory + "\nprintf '%s\\n' " + shellescape.Quote(scope) + " | sudo tee " + marker + " >/dev/null\nprintf %s " + shellescape.Quote(config) + " | sudo tee " + override + " >/dev/null\n", nil
 }
