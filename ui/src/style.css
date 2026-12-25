@@ -790,6 +790,17 @@ button.large {
 .status-spacer > .status-feedback {
   min-width: 0;
 }
+/* Long localized labels can shrink without pushing the clock or controls offscreen. */
+.status-bar .status-detail {
+  min-width: 34px;
+}
+.status-bar > button > svg {
+  flex-shrink: 0;
+}
+.status-bar > button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .status-latency {
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
@@ -2560,10 +2571,17 @@ svg {
   .status-feedback.transient .safety-checklist-link {
     pointer-events: auto;
   }
-}
-@container status-bar (max-width: 46rem) {
   .status-network-speed {
     display: none;
+  }
+  .status-bar > button:not(.status-detail) > span {
+    max-width: 8em;
+  }
+}
+@container status-bar (max-width: 46rem) {
+  .status-latency {
+    min-width: 34px;
+    flex-shrink: 1;
   }
 }
 .welcome {

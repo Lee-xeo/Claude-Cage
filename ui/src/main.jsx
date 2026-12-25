@@ -2878,7 +2878,7 @@ function App() {
               <span>{running ? networkLabel(network, tr) : tr("网络检查")}</span>
             </button>
             <span className="status-divider" />
-            <button onClick={() => openSettings("network")}>
+            <button className="status-detail" onClick={() => openSettings("network")}>
               <MapPin size={12} />
               <span className={!networkWait && !status.network_error && (status.location || status.safety?.exit_ip) ? "status-network-value" : undefined}>
                 {networkWait
@@ -2895,10 +2895,12 @@ function App() {
               </span>
             </button>
             <span className="status-divider" />
-            <button onClick={() => openSettings("region")}>
+            <button className="status-detail" onClick={() => openSettings("region")}>
               <Clock3 size={12} />
-              {settings.timezone}
-              {settings.auto_timezone && (" " + (status.location?.retained_timezone ? tr("· 时区分歧") : tr("· 自动")))}
+              <span>
+                {settings.timezone}
+                {settings.auto_timezone && (" " + (status.location?.retained_timezone ? tr("· 时区分歧") : tr("· 自动")))}
+              </span>
             </button>
             <span className="status-divider" />
             <NetworkLatency
