@@ -26,7 +26,7 @@ func validateHardwareOptions(o Options) error {
 		return errors.New("图形渲染后端无效")
 	}
 	switch o.GPUBackend {
-	case "", "default", "virgl":
+	case "", "default", "virgl", "venus":
 	default:
 		return errors.New("虚拟 GPU 后端无效")
 	}
@@ -84,16 +84,30 @@ func (o Options) ValidatePlatform(platform string) error {
 	if o.GPUBackend == "virgl" && platform != "linux" {
 		return errors.New("VirGL 后端当前仅支持 Linux QEMU 客机")
 	}
+	if o.GPUBackend == "venus" && platform != "linux" {
+		return errors.New("Venus 后端当前仅支持 Linux QEMU 客机")
+	}
 	return nil
 }
 
-func (p *Profile) GraphicsFlags() []string {
-	if p == nil {
-		return nil
+// EffectiveGraphicsBackend resolves the graphics backend requested by the profile.
+func (p *Profile) EffectiveGraphicsBackend() string {
+	if p == nil || p.WebGL == "disabled" {
+		return "auto"
 	}
-	switch p.GraphicsBackend {
+	if p.GraphicsBackend != "" && p.GraphicsBackend != "auto" {
+		return p.GraphicsBackend
+	}
+	if p.GPUBackend == "venus" {
+		return "vulkan"
+	}
+	return "auto"
+}
+
+func (p *Profile) GraphicsFlags() []string {
+	switch backend := p.EffectiveGraphicsBackend(); backend {
 	case "metal", "d3d11", "vulkan":
-		return []string{"--use-gl=angle", "--use-angle=" + p.GraphicsBackend, "--enable-zero-copy"}
+		return []string{"--use-gl=angle", "--use-angle=" + backend, "--enable-zero-copy"}
 	case "opengl":
 		return []string{"--use-gl=angle", "--use-angle=gl", "--enable-zero-copy"}
 	case "software":
