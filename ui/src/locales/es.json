@@ -1,4 +1,5 @@
 {
+  "请先在电脑上为此账号授权 Claude Code，再打开会话。": "Primero autoriza Claude Code para esta cuenta en el ordenador y luego abre la sesión.",
   "app.version.certificate": "No se pudo consultar la versión de la aplicación de escritorio. No se pudo validar el certificado del servidor. Revisa la hora del equipo y el proxy sin desactivar la validación.",
   "app.version.forbidden": "No se pudo consultar la versión de la aplicación de escritorio. El servidor denegó el acceso (HTTP 403). Revisa el proxy.",
   "app.version.timeout": "No se pudo consultar la versión de la aplicación de escritorio. Se agotó el tiempo de espera. La descarga del paquete no ha empezado. Inténtalo más tarde.",
