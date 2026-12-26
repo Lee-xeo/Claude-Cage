@@ -13,8 +13,7 @@ import (
 // checked, and kept; later starts use the copy.
 func TestStateFolderIsCopiedOnceAndKept(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	setTestHome(t, home)
 	former := filepath.Join(home, ".config", "cage-tailnet")
 	files := map[string]string{"tailscaled.state": "identity", "settings.json": `{"enabled":true}`, filepath.Join("certs", "host.key"): "ssh-key"}
 	for name, content := range files {
@@ -75,7 +74,7 @@ func TestStateFolderThatCannotBeCopiedStaysInUse(t *testing.T) {
 		t.Skip("creating links needs privileges on Windows")
 	}
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	former := filepath.Join(home, ".config", "cage-tailnet")
 	if err := os.MkdirAll(former, 0o700); err != nil {
 		t.Fatal(err)
@@ -164,8 +163,7 @@ func TestDeviceNameLeavesOutHowTheSystemWasSetUp(t *testing.T) {
 // include of its earlier name goes; everything else stays.
 func TestSSHSettingsFollowTheFolder(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	setTestHome(t, home)
 	sshDir := filepath.Join(home, ".ssh")
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -194,8 +192,7 @@ func TestSSHSettingsFollowTheFolder(t *testing.T) {
 
 func TestRenameNoticeFollowsControlServerAcrossRestart(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	setTestHome(t, home)
 	dir, _ := dataPaths(home)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)

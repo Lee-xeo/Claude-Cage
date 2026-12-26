@@ -133,6 +133,8 @@ try {
         } finally {
             $env:PATH = $testPath
         }
+        # This helper is a separate Go module. Windows resolves its SSH home via USERPROFILE.
+        Invoke-BuildTool 'go' @('-C', 'tools/tailnet', 'test', '-run', '^(TestControlURLPersistenceIsolationAndFailClosed|TestInteractiveAuthorizationFlow|TestSSHSettingsFollowTheFolder)$', './...')
         Invoke-BuildTool 'node' @('scripts/test-proxy-core.mjs', (Join-Path $repository '_output/windows-amd64/app/resources/mihomo.exe'))
         Invoke-BuildTool 'go' @('test', 'github.com/lima-vm/lima/v2/pkg/driver/qemu', '-run', 'Test(WindowsFirmwareArgument|WindowsPackagedFirmwareBeatsOldUserCopy|WHPXQEMU64Features|WindowsCPUResolution|QemuExecutionErrorWindows)$')
         Invoke-BuildTool 'go' @('test', 'github.com/lima-vm/lima/v2/pkg/hostagent', '-run', '^TestResourceProbeCommand$')
