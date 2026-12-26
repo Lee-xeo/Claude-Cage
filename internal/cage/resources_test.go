@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -587,6 +588,25 @@ boot 11111111-2222-3333-4444-555555555555
 		p.next(now, s, true)
 		if got := p.next(now.Add(hostPressureReclaimDelay), s, true); (got < p.maximum) != (missing == "") {
 			t.Errorf("missing %q: target = %d MiB", missing, got>>20)
+		}
+	}
+}
+
+func TestGuestResourceProbeOnLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("resource probe reads the Linux guest's /proc and GNU df")
+	}
+	out, err := exec.Command("/bin/sh", "-c", resourceProbe).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := parseResources(out)
+	if err != nil || s.DiskTotal == 0 || s.cpuTotal == 0 || s.Total == 0 {
+		t.Fatalf("missing resource readings: %v, %s", err, out)
+	}
+	for file, field := range map[string]string{"/proc/pressure/memory": "memory_psi some ", "/proc/pressure/io": "io_psi some "} {
+		if data, err := os.ReadFile(file); err == nil && strings.HasPrefix(string(data), "some ") && !strings.Contains(string(out), field) {
+			t.Errorf("missing %s", field)
 		}
 	}
 }

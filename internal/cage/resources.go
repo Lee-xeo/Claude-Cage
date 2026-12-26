@@ -60,16 +60,22 @@ func vmCPULimit(goos string, cpus int) int {
 	return cpus
 }
 
+// One awk process reads the proc files and the disk sample. Optional files
+// use getline so a missing pressure or swap source cannot abort the probe.
 const resourceProbe = `LC_ALL=C; export LC_ALL
-awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {print $1,$2}' /proc/meminfo
-awk '$1 ~ /^\/dev\/zram[0-9]+$/ {used+=$4} END {printf "zram_used %.0f\n",used}' /proc/swaps 2>/dev/null || true
-awk '/^(oom_kill|balloon_inflate|balloon_deflate) / {print $1,$2}' /proc/vmstat
-printf 'page_size '; getconf PAGESIZE
-awk 'NR==1 {print "memory_psi", $0}' /proc/pressure/memory 2>/dev/null || true
-awk 'NR==1 {print "io_psi", $0}' /proc/pressure/io 2>/dev/null || true
-head -n 1 /proc/stat
-df -B1 --output=size,used,avail / 2>/dev/null | awk 'NR==2 {print "disk_root",$1,$2,$3}'
-printf 'boot '; cat /proc/sys/kernel/random/boot_id`
+df -B1 --output=size,used,avail / 2>/dev/null | awk '
+/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {print $1,$2}
+/^(oom_kill|balloon_inflate|balloon_deflate) / {print $1,$2}
+FILENAME=="-" && FNR==2 {print "disk_root",$1,$2,$3}
+END {
+    while ((getline < "/proc/swaps") > 0) if ($1 ~ /^\/dev\/zram[0-9]+$/) used+=$4
+    printf "zram_used %.0f\n",used
+    if ((getline < "/proc/pressure/memory") > 0) print "memory_psi", $0
+    if ((getline < "/proc/pressure/io") > 0) print "io_psi", $0
+    if ((getline < "/proc/stat") > 0) print
+    if ((getline < "/proc/sys/kernel/random/boot_id") > 0) print "boot", $0
+}' /proc/meminfo /proc/vmstat -
+printf 'page_size '; getconf PAGESIZE`
 
 type ResourceSample struct {
 	Total             uint64  `json:"total_bytes"`
