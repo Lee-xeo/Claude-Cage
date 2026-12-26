@@ -1,4 +1,5 @@
 {
+  "请先在电脑上为此账号授权 Claude Code，再打开会话。": "Autorisez d’abord Claude Code pour ce compte sur votre ordinateur, puis ouvrez la session.",
   "app.version.certificate": "Impossible de vérifier la version de l’application. Le certificat du serveur est invalide. Vérifiez l’heure et le proxy sans désactiver la validation.",
   "app.version.forbidden": "Impossible de vérifier la version de l’application. Le serveur a refusé l’accès (HTTP 403). Vérifiez le proxy.",
   "app.version.timeout": "Impossible de vérifier la version de l’application. Le délai est dépassé. Le téléchargement du paquet n’a pas commencé. Réessayez plus tard.",

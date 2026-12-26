@@ -137,6 +137,7 @@ export const backendMessageKeys = [
   "Claude 账号登录",
   signInHistoryHint,
   "授权回调未通过，请从原窗口重新授权。",
+  "请先在电脑上为此账号授权 Claude Code，再打开会话。",
   "Claude Code 换取凭据失败，请重新授权。",
   "无法连接 Claude 授权服务，请检查账号网络。",
   "Claude 拒绝了本次授权。",
