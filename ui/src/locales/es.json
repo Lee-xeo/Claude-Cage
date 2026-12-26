@@ -4842,5 +4842,8 @@
   "宿主 GPU 加速（自动探测 VirGL / Venus）": "Aceleración de GPU del host (detección automática de VirGL / Venus)",
   "设为默认账号": "Establecer como cuenta predeterminada",
   "请先授权 Code，再设为默认账号": "Autoriza Code primero antes de establecerla como cuenta predeterminada",
-  "请先重新登录，再设为默认账号": "Vuelve a iniciar sesión primero antes de establecerla como cuenta predeterminada"
+  "请先重新登录，再设为默认账号": "Vuelve a iniciar sesión primero antes de establecerla como cuenta predeterminada",
+  "Chrome 自动托管 Claude 扩展": "Gestionar extensión Claude en Chrome",
+  "默认关闭；通过托管策略锁死语言并启用官方扩展。": "Desactivado por defecto; bloquea el idioma mediante políticas y activa la extensión oficial.",
+  "通过 Chrome 托管策略锁定语言并禁用偏好同步防语言回流，同时托管安装官方 Claude in Chrome 扩展。下次启动环境时生效。": "Bloquea el idioma y desactiva la sincronización de preferencias mediante políticas gestionadas de Chrome para evitar cambios de idioma, e instala la extensión oficial Claude in Chrome. Se aplica en el próximo inicio."
 }

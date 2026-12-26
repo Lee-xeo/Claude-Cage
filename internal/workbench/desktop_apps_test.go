@@ -570,3 +570,23 @@ func TestDesktopAppMaintenanceJobCarriesTarget(t *testing.T) {
 	s.jobs.cancelRunning()
 	s.jobs.close()
 }
+
+func TestDesktopAppChromeLaunch(t *testing.T) {
+	_, start, found := strings.Cut(linuxAppDesktop, "case \"${command[0]}\" in")
+	body, _, end := strings.Cut(start, "esac")
+	if !found || !end {
+		t.Fatal("missing desktop launch selection")
+	}
+	script := "command=(\"$@\")\ncase \"${command[0]}\" in" + body + "esac\nprintf '%s\\n' \"${command[@]}\""
+	for _, program := range []string{"/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/opt/google/chrome/google-chrome", "/usr/bin/firefox-esr", "/opt/other/google-chrome"} {
+		cmd := exec.Command("bash", "-c", script, "test", program, "--profile-directory=Profile 2")
+		got, err := cmd.CombinedOutput()
+		want := program + "\n--profile-directory=Profile 2\n"
+		if program != "/usr/bin/firefox-esr" && program != "/opt/other/google-chrome" {
+			want = "/usr/local/bin/chrome-managed-launch\n" + want
+		}
+		if err != nil || string(got) != want {
+			t.Fatalf("%s launch: %q, %v, want %q", program, got, err, want)
+		}
+	}
+}

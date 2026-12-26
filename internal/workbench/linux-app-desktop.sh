@@ -269,6 +269,12 @@ if [[ -x /usr/local/libexec/input-session ]]; then
 fi
 # The neutral launcher keeps the application's own state out of the
 # environment it passes on and renames the audio and input socket paths.
+# The recorded executable was validated above. Preserve it and its
+# arguments. Only a new Chrome session needs profile preparation.
+case "${command[0]}" in
+  /usr/bin/google-chrome|/usr/bin/google-chrome-stable|/opt/google/chrome/google-chrome)
+    command=(/usr/local/bin/chrome-managed-launch "${command[@]}") ;;
+esac
 client_runtime=()
 if [[ -r /usr/local/bin/client_runtime.py ]]; then client_runtime=(/usr/bin/python3 -I /usr/local/bin/client_runtime.py); fi
 ${input_session[@]+"${input_session[@]}"} ${client_runtime[@]+"${client_runtime[@]}"} "${command[@]}" >/dev/null 2>&1 &

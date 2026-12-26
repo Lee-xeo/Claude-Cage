@@ -4842,5 +4842,8 @@
   "宿主 GPU 加速（自动探测 VirGL / Venus）": "Dardargelinta GPU ee martigeliyaha (VirGL / Venus otomaatig ah)",
   "设为默认账号": "Ka dhig akoonka caadiga ah",
   "请先授权 Code，再设为默认账号": "Fadlan marka hore oggolow Code ka hor intaadan ka dhigin akoonka caadiga ah",
-  "请先重新登录，再设为默认账号": "Fadlan marka hore dib u soo gal ka hor intaadan ka dhigin akoonka caadiga ah"
+  "请先重新登录，再设为默认账号": "Fadlan marka hore dib u soo gal ka hor intaadan ka dhigin akoonka caadiga ah",
+  "Chrome 自动托管 Claude 扩展": "Si toos ah u maamul kordhinta Claude ee Chrome",
+  "默认关闭；通过托管策略锁死语言并启用官方扩展。": "Waa dansan tahay asal ahaan; luqadda ayey ku xirtaa siyaasad waxayna shiddaa kordhinta rasmiga ah.",
+  "通过 Chrome 托管策略锁定语言并禁用偏好同步防语言回流，同时托管安装官方 Claude in Chrome 扩展。下次启动环境时生效。": "Waxay isticmaashaa siyaasadaha la maamulo ee Chrome si ay luqadda ugu xirto una joojiso wadaagga dookhyada si looga hortago in luqaddu is beddesho, iyadoo sidoo kale rakibaysa kordhinta rasmiga ah ee Claude in Chrome. Waxay dhaqan galaysaa bilowga xiga."
 }

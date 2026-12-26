@@ -25,6 +25,7 @@ sudo install -d -m 0755 /etc/workbench
 printf 'TZ=%s\nLANG=%s\nLC_ALL=%s\nBROWSER=/usr/local/bin/xdg-open\n' "$CAGE_TZ" "$CAGE_LOCALE" "$CAGE_LOCALE" | sudo tee /etc/workbench/environment >/dev/null
 # Only the browser service reads its interface language.
 printf 'BROWSER_LANG=%s\n' "$BROWSER_LANG" | sudo tee /etc/workbench/browser.env >/dev/null
+printf '%s\n' "${CHROME_CLAUDE_EXT:-0}" | sudo tee /etc/workbench/chrome-claude-extension >/dev/null
 if [ "${CAGE_DISABLE_CLI_TELEMETRY:-0}" = "1" ]; then
   printf 'DISABLE_TELEMETRY=1\nDISABLE_ERROR_REPORTING=1\nCLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n' | sudo tee /etc/workbench/cli-telemetry.env >/dev/null
 else

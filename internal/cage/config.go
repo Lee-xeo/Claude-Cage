@@ -41,6 +41,8 @@ type Config struct {
 	BlockThirdPartyTelemetry bool `json:"-"`
 	// DisableCLITelemetry is loaded from workbench.json for the same reason.
 	DisableCLITelemetry bool `json:"-"`
+	// ChromeClaudeExtension is loaded from workbench.json for managed Chrome policies.
+	ChromeClaudeExtension bool `json:"-"`
 }
 
 func DefaultConfig() Config {
@@ -73,6 +75,7 @@ func Load(path string) (Config, error) {
 	c.TLSClientHelloSplit = loadTLSClientHelloSplit(filepath.Dir(path))
 	c.BlockThirdPartyTelemetry = loadBlockThirdPartyTelemetry(filepath.Dir(path))
 	c.DisableCLITelemetry = loadDisableCLITelemetry(filepath.Dir(path))
+	c.ChromeClaudeExtension = loadChromeClaudeExtension(filepath.Dir(path))
 	c.GuestProfile, err = guestprofile.Load(filepath.Dir(path))
 	return c, err
 }
@@ -86,6 +89,17 @@ func loadDisableCLITelemetry(dir string) bool {
 		return false
 	}
 	return prefs.DisableCLITelemetry
+}
+
+func loadChromeClaudeExtension(dir string) bool {
+	var prefs struct {
+		ChromeClaudeExtension bool `json:"chrome_claude_extension"`
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "workbench.json"))
+	if err != nil || len(data) > 1<<20 || json.Unmarshal(data, &prefs) != nil {
+		return false
+	}
+	return prefs.ChromeClaudeExtension
 }
 
 func loadBlockThirdPartyTelemetry(dir string) bool {
