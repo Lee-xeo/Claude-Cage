@@ -1151,6 +1151,7 @@
   "文件读取失败，请重新选择或粘贴配置。": "No se pudo leer el archivo; vuelva a seleccionarlo o pegue la configuración.",
   "文件超过 8 MiB，请精简配置后重试。": "El archivo supera 8 MiB; simplifique la configuración y vuelva a intentarlo.",
   "文字": "Texto",
+  "文字输入未完成，请重新输入": "La entrada de texto no se completó; vuelva a escribir el texto",
   "文字输入未完成，请重新点击输入框": "La entrada de texto no se completó; vuelva a hacer clic en el campo de entrada",
   "文本传递": "Transferencia de texto",
   "断开连接": "Desconectar",

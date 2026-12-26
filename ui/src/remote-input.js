@@ -343,6 +343,23 @@ export function installRemoteInput(
     forgetSymbol(entry);
     return entry.state === "committed" || !symbolTargetValid(entry);
   };
+  // The guest keeps a composition only after accepting its begin (#1922). A
+  // new context can mean the same field was reset or the page focused another
+  // field, so the text of a composition whose begin failed is never sent again.
+  let compositionBegin = null;
+  const rejectBegin = (session, begin) => {
+    if (session === compositionSession) {
+      // Suppress later updates and the commit. compositionBegin stays set, so
+      // endComposition does not insert the text locally either.
+      compositionSession = "";
+      previewContext = "";
+      showPreedit();
+    }
+    // The next composition needs the current field context.
+    void syncCaret();
+    // A timeout, a disconnect and a changed field all lose the text alike.
+    if (!begin.discarded) say("文字输入未完成，请重新输入");
+  };
   const queueComposition = (value) => {
     const targetId = compositionTarget;
     if (!insertComposition || !compositionSession || !targetId || disposed ||
@@ -350,7 +367,14 @@ export function installRemoteInput(
     // Reserve the shared RFB input queue in this event handler. Deferring this
     // call to another promise would let the next Enter overtake the commit.
     const session = compositionSession;
-    insertComposition(targetId, { session, sequence: compositionSequence++, ...value }).then(result => {
+    const request = insertComposition(targetId, { session, sequence: compositionSequence++, ...value });
+    if (value.mode === "begin") {
+      compositionBegin = { accepted: request.then(() => true, () => false), discarded: false };
+    }
+    const begin = compositionBegin;
+    // A cancelled or empty composition has no text to enter again.
+    if (begin && (value.mode === "cancel" || (value.mode === "commit" && !value.text))) begin.discarded = true;
+    request.then(result => {
       // Wait for the guest to validate the focused field before showing any
       // local text. A cached caret can still describe the previous field.
       if (value.mode === "begin" && composing && session === compositionSession &&
@@ -359,8 +383,12 @@ export function installRemoteInput(
         showPreedit();
       }
     }).catch((error) => {
-        if (!disposed && value.mode !== "cancel")
+      if (value.mode === "begin") { if (!disposed) rejectBegin(session, begin); return; }
+      // Requests queued behind a rejected begin fail with it; report it once.
+      void (begin?.accepted ?? Promise.resolve(true)).then((ok) => {
+        if (ok && !disposed && value.mode !== "cancel")
           say(error.message || "输入法组合文字未能同步");
+      });
     });
   };
   const resetComposition = () => {
@@ -371,6 +399,7 @@ export function installRemoteInput(
     showPreedit();
     compositionTarget = "";
     compositionSession = "";
+    compositionBegin = null;
     target.value = "";
   };
   const startComposition = () => {
@@ -387,6 +416,7 @@ export function installRemoteInput(
     cancelSymbols();
     composing = true;
     compositionTarget = getTargetId();
+    compositionBegin = null;
     if (insertComposition && !afterClick && caretState?.context && caretState.target === compositionTarget &&
         Date.now() - caretState.time < caretFreshFor) {
       compositionSession = crypto.randomUUID().replaceAll("-", "");
@@ -408,7 +438,8 @@ export function installRemoteInput(
       if (compositionSession) queueComposition({ mode: "cancel" });
     } else if (composing) {
       if (compositionSession) queueComposition({ mode: "commit", text, selectionStart: 0, selectionEnd: 0 });
-      else if (compositionTarget === getTargetId()) commit(text);
+      // A composition whose begin was rejected never commits locally.
+      else if (!compositionBegin && compositionTarget === getTargetId()) commit(text);
     }
     resetComposition();
     void syncCaret();

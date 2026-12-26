@@ -1150,6 +1150,7 @@
   "文件读取失败，请重新选择或粘贴配置。": "Akhriska faylka waa fashilmay, fadlan dib u dooro ama dheji habaynta.",
   "文件超过 8 MiB，请精简配置后重试。": "Faylku wuxuu dhaafay 8 MiB, fadlan yaree habaynta oo isku day mar kale.",
   "文字": "Qoraal",
+  "文字输入未完成，请重新输入": "Gelinta qoraalka lama dhammaystirin, fadlan dib u qor",
   "文字输入未完成，请重新点击输入框": "Gelinta qoraalka lama dhammaystirin, fadlan mar kale guji sanduuqa wax-gelinta",
   "文本传递": "Gudbinta qoraalka",
   "断开连接": "Xiriirka ka jar",
