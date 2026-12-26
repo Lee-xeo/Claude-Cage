@@ -71,6 +71,17 @@ export async function prepareFirefox(profile, language, proxyPort, downloadPath)
   await runFile("/usr/bin/python3", ["-I", profileHelper, profile, language, JSON.stringify(prefs)]);
 }
 
+// Firefox reports its WebDriver BiDi control connection through
+// navigator.webdriver, while Chromium's CDP does not. Keep the native property
+// shape while returning false so sites do not treat this ordinary browser as
+// automation. The wrapper runs before any page script.
+export const hideAutomationMarker = `() => {
+  const descriptor = Object.getOwnPropertyDescriptor(Navigator.prototype, "webdriver");
+  if (!descriptor?.configurable || typeof descriptor.get !== "function") return;
+  const getter = new Proxy(descriptor.get, { apply: () => false });
+  Object.defineProperty(Navigator.prototype, "webdriver", { ...descriptor, get: getter });
+}`;
+
 export class Firefox {
   static async start(binary, args, env, signal, port = allocate()) {
     const instance = new Firefox();
@@ -142,6 +153,7 @@ export class Firefox {
           "script.message",
         ],
       });
+      await instance.hideAutomation();
       signal?.throwIfAborted();
       return instance;
     } catch (error) {
@@ -153,6 +165,20 @@ export class Firefox {
   sequence = 0;
   pending = new Map();
   documents = new Map();
+  async hideAutomation() {
+    await this.request("script.addPreloadScript", { functionDeclaration: hideAutomationMarker });
+    // Restored tabs can finish loading before the preload script is registered.
+    const { contexts } = await this.request("browsingContext.getTree", {});
+    const patch = async (item) => {
+      await this.request("script.evaluate", {
+        target: { context: item.context },
+        expression: "(" + hideAutomationMarker + ")()",
+        awaitPromise: false,
+      }).catch(() => {});
+      if (item.children?.length) await Promise.all(item.children.map(patch));
+    };
+    await Promise.all(contexts.map(patch));
+  }
   async close() {
     if (this.stopping) return this.closed;
     this.stopping = true;
