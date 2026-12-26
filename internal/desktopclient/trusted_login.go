@@ -6,6 +6,14 @@ import (
 
 const HostBrowserPath = "/api/host-browser"
 
+// An agent also carries a desktop cookie. When a gateway connects on a
+// window's behalf, its private controller cookie cannot grant window consent.
+func (s *Endpoint) LocalProfileWindow(r *http.Request) bool {
+	return s.HasTrustedView(r) && RequestInitiator(r) == JobInitiatorDesktop && r.Header.Get(untrustedProfileHeader) == ""
+}
+
+const untrustedProfileHeader = "X-Cage-Untrusted-Profile-View"
+
 func (s *Endpoint) CanUseHostBrowser(r *http.Request) bool {
 	return s.HasTrustedView(r) && RequestInitiator(r) == JobInitiatorDesktop
 }

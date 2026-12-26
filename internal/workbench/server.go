@@ -234,6 +234,9 @@ func serve(l *desktopclient.Listener, fullConfigPath string) (returned error) {
 	defer s.clientState.UIApprovals.Close()
 	defer s.remote.Close()
 	if workload {
+		if err = recoverInterruptedUpgrade(profile); err != nil {
+			return fmt.Errorf("恢复中断的配置回滚失败：%w", err)
+		}
 		if err = s.prepareWorkbench(); err != nil {
 			return err
 		}
@@ -387,6 +390,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/environment/resources", s.applyResources)
 	mux.HandleFunc("POST /api/environment/update", s.updateEnvironment)
 	mux.HandleFunc("POST /api/environment/tools", s.updateEnvironmentTools)
+	mux.HandleFunc("GET /api/environment/upgrade-snapshots", s.getUpgradeSnapshots)
+	mux.HandleFunc("POST /api/environment/upgrade-snapshots/rollback", s.rollbackUpgradeSnapshot)
 	mux.HandleFunc("GET /api/host/debian-mirrors", s.hostDebianMirrors)
 	mux.HandleFunc("POST /api/host/debian-mirrors", s.chooseDebianMirror)
 	mux.HandleFunc("GET /api/appearance", s.getAppearance)

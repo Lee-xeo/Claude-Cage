@@ -316,6 +316,10 @@ func (s *Endpoint) RouteRemote(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "请切换到本机 Mac 环境管理 Agent 防休眠", http.StatusForbidden)
 		return true
 	}
+	if (r.URL.Path == "/api/environment/upgrade-snapshots" || r.URL.Path == "/api/environment/upgrade-snapshots/rollback") && (remote || !s.LocalProfileWindow(r)) {
+		http.Error(w, "请在本机 Cage 窗口管理升级快照", http.StatusForbidden)
+		return true
+	}
 	if remote && (r.URL.Path == "/api/environment/storage" || r.URL.Path == "/api/environment/storage/recover") {
 		http.Error(w, "请在虚拟机所在电脑上调整环境存储", http.StatusForbidden)
 		return true

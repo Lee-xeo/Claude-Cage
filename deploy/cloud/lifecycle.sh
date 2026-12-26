@@ -84,6 +84,125 @@ extract_engine() {
     check_elf_arch "$stage/engine-tools/$binary" || exit 78
   done
 }
+# The managed container has a persistent writable layer. A service upgrade
+# must keep its pinned image, engine and data root. New images need migration.
+check_image() {
+  local pinned
+  [[ -f "$profile/container.json" && ! -L "$profile/container.json" ]] || return 1
+  pinned=$(sed -n 's/.*"image"[[:space:]]*:[[:space:]]*"\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$profile/container.json")
+  [[ "$pinned" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+  if exists "$root/image-id"; then
+    [[ -f "$root/image-id" && ! -L "$root/image-id" && $(cat "$root/image-id") == "$pinned" ]] || return 1
+  fi
+  "$docker" image inspect "$pinned" >/dev/null || return 1
+  image=$pinned
+}
+
+stage_upgrade() {
+  local name member current candidate
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+  cat > "$stage/payload.tar" || return 1
+  (cd "$stage" && printf '%s  payload.tar\n' "$digest" | sha256sum -c --status -) || return 1
+  tar -tf "$stage/payload.tar" > "$stage/members" || return 1
+  # The desktop ships compressed executables. Offline kits use plain files.
+  for name in cage mihomo; do
+    member=$(grep -Ex "(\./)?$name(\.gz)?" "$stage/members") || return 1
+    [[ "$member" != *$'\n'* ]] || return 1
+    tar -xOf "$stage/payload.tar" -- "$member" > "$stage/$name.bin" || return 1
+    if [[ "$member" == *.gz ]]; then
+      gzip -dc "$stage/$name.bin" > "$stage/$name" || return 1
+    else
+      mv "$stage/$name.bin" "$stage/$name" || return 1
+    fi
+    check_elf_arch "$stage/$name" || return 1
+    chmod 700 "$stage/$name" || return 1
+  done
+  if member=$(grep -Ex '(\./)?image-id' "$stage/members"); then
+    [[ "$member" != *$'\n'* ]] || return 1
+    tar -xOf "$stage/payload.tar" -- "$member" > "$stage/target-image" || return 1
+    [[ $(cat "$stage/target-image") == "$image" ]] || return 1
+  fi
+  # A different tar digest alone does not prove the service was upgraded.
+  current=$(cd "$root/bin" && sha256sum cage mihomo) || return 1
+  candidate=$(cd "$stage" && sha256sum cage mihomo) || return 1
+  [[ "$current" != "$candidate" ]] || return 1
+  printf '%s\n' "$candidate" > "$stage/SHA256SUMS" || return 1
+  printf '%s' "$digest" > "$stage/kit-id"
+}
+
+backup_profile_tar() {
+  local rb=$1 f files=()
+  for f in "${config##*/}" container.json workbench.json dns.json projects.json guest-profile.json; do
+    if exists "$profile/$f"; then
+      [[ -f "$profile/$f" && ! -L "$profile/$f" ]] || return 1
+      files+=("$f")
+    fi
+  done
+  [[ -f "$config" ]] || return 1
+  tar -czf "$rb/profile.tar.gz" -C "$profile" -- "${files[@]}" || return 1
+  tar -tzf "$rb/profile.tar.gz" >/dev/null || return 1
+  for f in cage mihomo; do
+    [[ -f "$root/bin/$f" && ! -L "$root/bin/$f" ]] || return 1
+    cp "$root/bin/$f" "$rb/$f" || return 1
+  done
+  [[ -f "$root/kit-id" && ! -L "$root/kit-id" ]] || return 1
+  cp "$root/kit-id" "$rb/kit-id" || return 1
+  printf '%s' "$image" > "$rb/image-id" || return 1
+  (cd "$rb" && sha256sum cage mihomo image-id kit-id profile.tar.gz > SHA256SUMS && sha256sum -c --status SHA256SUMS)
+}
+
+publish_file() {
+  local tmp
+  tmp=$(mktemp "$2.new.XXXXXX") || return 1
+  if ! install -m "$3" "$1" "$tmp" || ! mv -fT -- "$tmp" "$2"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+service_ready() {
+  local i
+  systemctl --user start "$unit.service" || return 1
+  for i in {1..15}; do
+    if systemctl --user is-active --quiet "$unit.service" &&
+       timeout 5 "$root/bin/cage" server-entry --json >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+restore_rollback_point() {
+  local rb=$1 name from
+  [[ -d "$rb" && ! -L "$rb" ]] || return 1
+  (cd "$rb" && sha256sum -c --status SHA256SUMS) || return 1
+  [[ $(cat "$rb/image-id") == "$image" ]] || return 1
+  tar -tzf "$rb/profile.tar.gz" >/dev/null || return 1
+  from=$(mktemp -d "$stage/restore.XXXXXX") || return 1
+  tar -xzf "$rb/profile.tar.gz" -C "$from" || return 1
+  [[ -f "$from/${config##*/}" && -f "$from/container.json" ]] || return 1
+  systemctl --user stop "$unit.service" || return 1
+  for name in cage mihomo; do
+    publish_file "$rb/$name" "$root/bin/$name" 700 || return 1
+  done
+  for name in "${config##*/}" container.json workbench.json dns.json projects.json guest-profile.json; do
+    if [[ -f "$from/$name" ]]; then
+      publish_file "$from/$name" "$profile/$name" 600 || return 1
+    fi
+  done
+  publish_file "$rb/kit-id" "$root/kit-id" 600 || return 1
+  service_ready
+}
+
+apply_upgrade() {
+  local name
+  for name in cage mihomo; do
+    publish_file "$stage/$name" "$root/bin/$name" 700 || return 1
+  done
+  (cd "$root/bin" && sha256sum -c --status -) < "$stage/SHA256SUMS" || return 1
+  publish_file "$stage/kit-id" "$root/kit-id" 600 || return 1
+  service_ready
+}
+
 case "$action" in
 probe)
   if [[ "$exe" == cage ]] && owned; then
@@ -271,5 +390,38 @@ install)
   "$cage" setup >"$root/setup.log" 2>&1 || exit 72
   systemctl --user enable --now "$unit.service" || exit 73
   touch "$root/ready" ;;
+upgrade|rollback)
+  preflight
+  for tool in timeout install gzip; do command -v "$tool" >/dev/null || exit 62; done
+  [[ "$exe" == cage ]] && installed || exit 65
+  exec 9>"$root/install.lock"
+  flock -n 9 || exit 67
+  stage=$(mktemp -d "$root/update.XXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  export DOCKER_HOST="unix:///run/user/$(id -u)/$engine/docker.sock" DOCKER_CONFIG="$root/engine/client"
+  unset DOCKER_CONTEXT
+  docker="$root/engine/tools/docker"
+  check_image || exit 71
+  if [[ "$action" == rollback ]]; then
+    point=$(cat "$root/rollback-point") || exit 72
+    [[ "$point" =~ ^snapshot\.[a-zA-Z0-9]+$ ]] || exit 72
+    restore_rollback_point "$root/$point" || exit 73
+    exit 0
+  fi
+  digest=${4:-}
+  stage_upgrade || exit 69
+  rb=$(mktemp -d "$root/snapshot.XXXXXXXX")
+  "$docker" tag "$image" cage-guest:previous || exit 71
+  systemctl --user stop "$unit.service" || exit 73
+  # Publish a complete, immutable recovery point before replacing any file.
+  if ! backup_profile_tar "$rb" || ! printf '%s\n' "${rb##*/}" > "$stage/point" ||
+     ! mv -fT "$stage/point" "$root/rollback-point"; then
+    systemctl --user start "$unit.service" || exit 73
+    exit 72
+  fi
+  if ! apply_upgrade; then
+    restore_rollback_point "$rb" || { echo "Upgrade and rollback failed; keep $rb for recovery" >&2; exit 72; }
+    exit 73
+  fi ;;
 *) exit 2 ;;
 esac

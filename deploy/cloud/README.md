@@ -203,6 +203,21 @@ systemctl --user enable --now cage-server.service
 
 更新前保存任务并停止环境，保留配置目录、引擎 `data` 目录和服务器项目。替换应用文件后使用相同配置路径恢复服务。镜像升级需要显式迁移已有完整文件系统；不能用删除容器、替换 data-root 或重新创建账户完成升级。禁止对保存工作环境的引擎执行 `docker system prune` 或批量 `docker rm`。
 
+### 更新自动部署的控制服务
+
+在受管 Linux 主机上，使用原部署用户、原配置文件绝对路径和同架构的可信部署包。以下命令中的 `digest` 取自发布方提供的 SHA-256 校验文件。升级与回滚分别执行。
+
+```sh
+config="$HOME/.claude-cage/config.json"
+kit=cloud-linux-amd64.tar
+digest=$(awk 'NR==1 {print $1}' "$kit.sha256")
+bash deploy/cloud/lifecycle.sh upgrade cage "$config" "$digest" < "$kit"
+```
+
+脚本检查包摘要、程序架构和当前镜像，只更新 `cage` 与 `mihomo`。相同程序或指定其他镜像的包会在停服前被拒绝。引擎、容器镜像和数据目录保持原样。服务启动或连接检查失败时，脚本尝试恢复原程序与备份时存在的配置文件，升级命令仍返回失败。
+
+需要手动恢复最近一次升级前的程序和配置时，执行 `bash deploy/cloud/lifecycle.sh rollback cage "$config"`。恢复会覆盖这些文件在升级后的修改，请先备份。回滚点保存在配置目录的 `cloud-host/snapshot.*` 中，由 `cloud-host/rollback-point` 指向。若校验或恢复失败，请保留该目录以便排查。已经迁移到其他镜像的环境不能用此命令回退。
+
 诊断优先检查用户服务状态、当前配置下的容器网络日志及实际 rootless/cgroup 状态。无登录常驻、宿主重启恢复和各客户端的原生交互分别验收，不能由单次容器启动结果代替。
 
 ## 实机验证范围
