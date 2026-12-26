@@ -31,6 +31,7 @@ import {
 import { api } from "./api";
 import "./settings.css";
 import { SafetyMessage } from "./safety-message";
+import { localizeBackendMessage } from "./backend-message.mjs";
 import { AppearanceSettings } from "./appearance-settings";
 import { NotificationSettings } from "./notification-settings";
 import { ProxySettings } from "./proxy-settings";
@@ -1038,7 +1039,7 @@ export function SettingsPanel({
           <footer className="settings-footer">
             <span className="save-note">
               {status.job?.running
-                ? status.job.message
+                ? localizeBackendMessage(status.job.message, tr)
                 : proxyDirty
                   ? tr("代理修改待应用，请点击「应用代理」")
                   : environmentChanged && status.vm_running
