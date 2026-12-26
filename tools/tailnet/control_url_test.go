@@ -46,6 +46,8 @@ func TestNormalizeControlURL(t *testing.T) {
 }
 
 func TestControlURLPersistenceIsolationAndFailClosed(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
 	dir := t.TempDir()
 	n, err := newNode(dir)
 	if err != nil {
@@ -61,6 +63,11 @@ func TestControlURLPersistenceIsolationAndFailClosed(t *testing.T) {
 	st, err := n.run(context.Background(), request{Action: "set-control-url", ControlURL: &serverA})
 	if err != nil || st.ControlURL != "https://hs-a.example.com:8443" || st.Enabled {
 		t.Fatalf("set server A: %+v %v", st, err)
+	}
+	// Changing control servers also resets SSH routing, even before login.
+	config, err := os.ReadFile(filepath.Join(home, ".ssh", "config"))
+	if err != nil || !strings.Contains(string(config), filepath.ToSlash(filepath.Join(dir, "ssh_config"))) {
+		t.Fatalf("expected SSH include in the isolated home, got %q, %v", config, err)
 	}
 	dirA, err := n.stateDir()
 	if err != nil || !strings.HasPrefix(dirA, filepath.Join(dir, "servers")+string(os.PathSeparator)) {

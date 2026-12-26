@@ -29,9 +29,17 @@ import (
 	"time"
 )
 
+// setTestHome isolates the home directory under both conventions: Unix reads
+// HOME, Windows reads USERPROFILE (os.UserHomeDir). Setting only HOME let the
+// Windows tests write SSH config into the real user profile (#2021).
+func setTestHome(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+}
+
 func TestBidirectionalSSHAndPersistentIdentity(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	setTestHome(t, t.TempDir())
 	t.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
 	envknob.SetenvForTest(t, "TS_DEBUG_ALWAYS_USE_DERP", "true")
 	netns.SetEnabled(false)
@@ -277,7 +285,7 @@ type bufferedConnection struct {
 
 func (c *bufferedConnection) Read(b []byte) (int, error) { return c.reader.Read(b) }
 func TestRejectPrivateKeysAndMultipleKeys(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setTestHome(t, t.TempDir())
 	n, err := newNode(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -290,7 +298,7 @@ func TestRejectPrivateKeysAndMultipleKeys(t *testing.T) {
 }
 
 func TestInteractiveAuthorizationFlow(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setTestHome(t, t.TempDir())
 	t.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
 	netns.SetEnabled(false)
 	defer netns.SetEnabled(true)
