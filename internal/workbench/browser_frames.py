@@ -36,6 +36,7 @@ def equal_edge(a, b, start, end, *, suffix=False):
 def scroll_region(current, previous, stride, height):
     """Propose a vertical offset and its horizontal extent in bytes."""
     new, old = memoryview(current).cast('B'), memoryview(previous).cast('B')
+    new_words, old_words = new.cast("I"), old.cast("I")
     band = min(384, stride)
     step = max(1, height // 48)
     # A single narrow sample avoids hashing an entire Retina framebuffer.
@@ -49,6 +50,14 @@ def scroll_region(current, previous, stride, height):
             if key != zlib.crc32(old[i:i+band]):
                 anchors[key] = i // stride if key not in anchors else None
         if len(anchors) <= best:
+            continue
+        # A matching band must also have a matching first pixel. During
+        # video playback most columns can skip hashing every previous row.
+        # Only unique anchors participate in the vote below.
+        first = left // 4
+        pitch = stride // 4
+        leading = {new_words[first + y * pitch] for y in anchors.values() if y is not None}
+        if leading.isdisjoint(old_words[first::pitch]):
             continue
         votes = Counter()
         for i in range(left, height * stride, stride):
