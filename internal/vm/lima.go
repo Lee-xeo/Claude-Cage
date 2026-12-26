@@ -573,12 +573,23 @@ func (l *Lima) RotateIdentity(ctx context.Context, name string, next *guestident
 	if err := next.Validate(); err != nil {
 		return nil, false, err
 	}
+	unlock, err := lockLimaConfig(name)
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlock()
 	inst, err := l.inspect(ctx, name)
 	if err != nil {
 		return nil, false, err
 	}
 	if inst.Status == limatype.StatusRunning {
 		return nil, false, fmt.Errorf("cannot rotate identity of the running VM %s", name)
+	}
+	if err := pendingHostAgent(inst); err != nil {
+		return nil, false, err
+	}
+	if inst.Config == nil {
+		return nil, false, errors.Join(inst.Errors...)
 	}
 	previous = inst.Config.GuestIdentity
 	encoded, err := json.Marshal(next)
@@ -600,11 +611,19 @@ func (l *Lima) RotateIdentity(ctx context.Context, name string, next *guestident
 
 // SetGuestHostname updates the boot metadata of an existing stopped instance.
 func (l *Lima) SetGuestHostname(ctx context.Context, name, hostname string) error {
+	unlock, err := lockLimaConfig(name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	inst, err := l.inspect(ctx, name)
 	if err != nil {
 		return err
 	}
-	if inst.Status != limatype.StatusStopped || inst.Config.GuestIdentity == nil {
+	if err := pendingHostAgent(inst); err != nil {
+		return err
+	}
+	if inst.Status != limatype.StatusStopped || inst.Config == nil || inst.Config.GuestIdentity == nil {
 		return errors.New("the Lima instance must be stopped and have a guest identity")
 	}
 	next := *inst.Config.GuestIdentity
@@ -622,6 +641,7 @@ func (l *Lima) SetGuestHostname(ctx context.Context, name, hostname string) erro
 	return nil
 }
 
+// The caller holds the instance configuration lock from before inspection.
 func editLimaConfig(ctx context.Context, inst *limatype.Instance, expression string) error {
 	path := filepath.Join(inst.Dir, filenames.LimaYAML)
 	old, err := os.ReadFile(path)
@@ -671,9 +691,58 @@ func editLimaConfig(ctx context.Context, inst *limatype.Instance, expression str
 	return nil
 }
 
+type configLock struct {
+	mu    sync.Mutex
+	users int // holder and waiters, guarded by configLocks
+}
+
+var configLocks = struct {
+	sync.Mutex
+	byDir map[string]*configLock
+}{byDir: make(map[string]*configLock)}
+
+// Inspect opens lima.yaml itself, even for an empty edit. On Windows that
+// open can prevent another editor from replacing the file. Start the critical
+// section before inspection so queued edits also check the latest VM state.
+func lockLimaConfig(name string) (func(), error) {
+	dir, err := dirnames.InstanceDir(name)
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "windows" {
+		dir = strings.ToLower(dir)
+	}
+	configLocks.Lock()
+	lock := configLocks.byDir[dir]
+	if lock == nil {
+		lock = &configLock{}
+		configLocks.byDir[dir] = lock
+	}
+	lock.users++
+	configLocks.Unlock()
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		configLocks.Lock()
+		lock.users--
+		if lock.users == 0 {
+			delete(configLocks.byDir, dir)
+		}
+		configLocks.Unlock()
+	}, nil
+}
+
 // Edit applies s as `limactl edit` does: the same checks, and nothing is
 // written when one fails.
 func (l *Lima) Edit(ctx context.Context, name string, s Settings) error {
+	unlock, err := lockLimaConfig(name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	inst, err := l.inspect(ctx, name)
 	if err != nil {
 		return err
