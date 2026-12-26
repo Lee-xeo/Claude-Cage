@@ -77,12 +77,14 @@ func (a *HostApprovals) Approve(ctx context.Context, request hostbridge.CommandR
 		grantPerms = []string{"commands"}
 	}
 	options := ""
-	if len(request.Env) != 0 || request.Background || request.TimeoutSeconds > 0 {
+	if len(request.Env) != 0 || request.Background || request.Detached || request.TimeoutSeconds > 0 {
 		fields := struct {
 			Env            map[string]string `json:"env,omitempty"`
 			Background     bool              `json:"background,omitempty"`
+			Detached       bool              `json:"detached,omitempty"`
+			Persistent     bool              `json:"runs_until_stopped_across_disconnects,omitempty"`
 			TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
-		}{request.Env, request.Background, request.TimeoutSeconds}
+		}{request.Env, request.Background, request.Detached, request.Detached, request.TimeoutSeconds}
 		encoded, err := json.MarshalIndent(fields, "", "  ")
 		if err != nil {
 			return err

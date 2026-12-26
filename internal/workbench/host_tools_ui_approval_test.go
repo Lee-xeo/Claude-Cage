@@ -18,6 +18,21 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 )
 
+func TestHostApprovalShowsDetachedMode(t *testing.T) {
+	approvals := desktopclient.NewHostApprovals()
+	approvals.UIAsk = func(_ context.Context, request desktopclient.UIApprovalRequest) (desktop.Scope, bool) {
+		var options map[string]any
+		if err := json.Unmarshal([]byte(request.Options), &options); err != nil || options["detached"] != true || options["runs_until_stopped_across_disconnects"] != true {
+			t.Fatalf("missing persistence disclosure: %q", request.Options)
+		}
+		return desktop.Once, true
+	}
+	approvals.Ask = nil
+	if err := approvals.Approve(t.Context(), hostbridge.CommandRequest{Command: "echo sample", Detached: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHostApprovalPrefersUIAndFallsBackToNative(t *testing.T) {
 	var broker desktopclient.UIApprovalBroker
 	broker.Grace = 60 * time.Millisecond

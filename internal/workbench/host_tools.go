@@ -314,7 +314,7 @@ func (s *Server) startHostTools(serving bool, pages *hostTools) error {
 	s.mu.Lock()
 	prefs := s.preferences
 	s.mu.Unlock()
-	tools.jobs = hostbridge.NewJobs()
+	tools.jobs = hostbridge.NewJobsInDir(filepath.Join(s.profile, "state", "host-jobs"))
 	ctx := tools.ctx
 	var plugins []hostbridge.Plugin
 	if !slices.Contains(hostPluginsOff(prefs), desktopclient.HostCommandsPlugin) {
