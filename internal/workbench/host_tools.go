@@ -317,6 +317,7 @@ func (s *Server) startHostTools(serving bool, pages *hostTools) error {
 	var plugins []hostbridge.Plugin
 	if !slices.Contains(hostPluginsOff(prefs), desktopclient.HostCommandsPlugin) {
 		plugins = append(plugins, hostbridge.Command{
+			Offline:       true,
 			Dirs:          s.hostToolDirs,
 			DefaultDir:    s.hostActiveProjectDir,
 			MapDir:        paths.FromGitBash,
