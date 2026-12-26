@@ -3,6 +3,7 @@ import React, { useEffect, useState } from "react";
 import { FolderOpen, LoaderCircle, PencilLine, Plus, Trash2 } from "lucide-react";
 import { api, native, nativeAvailable } from "./api";
 import { SafetyMessage } from "./safety-message";
+import { localizeBackendMessage } from "./backend-message.mjs";
 import { Modal } from "./views";
 import { ProjectRecovery } from "./project-recovery";
 import { projectGroups, projectName, projectSaveOpens, rememberClientProjectName } from "./workspace-state.mjs";
@@ -118,7 +119,7 @@ export function ProjectDialog({
         footer={
           <>
             <span className="save-note">
-              {busy ? submitting ? tr("正在移除项目…") : status.job?.message : tr("会话历史保留")}
+              {busy ? submitting ? tr("正在移除项目…") : localizeBackendMessage(status.job?.message, tr) : tr("会话历史保留")}
             </span>
             <button disabled={busy} onClick={onClose}>
               {tr("取消")}
@@ -214,7 +215,7 @@ export function ProjectDialog({
         <>
           <span className="save-note">
             {busy
-              ? submitting ? removeTarget ? tr("正在移除项目…") : tr("正在连接项目…") : status.job?.message
+              ? submitting ? removeTarget ? tr("正在移除项目…") : tr("正在连接项目…") : localizeBackendMessage(status.job?.message, tr)
               : adding ? editing ? tr("会话历史保留") : tr("首个文件夹为默认目录") : tr("使用已授权的 Cage 项目")}
           </span>
           <button disabled={busy} onClick={onClose}>

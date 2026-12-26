@@ -101,6 +101,7 @@ import {
   togglePinnedProject,
   readProjectAppearances,
   persistProjectAppearance,
+  localizedTabTitle,
   tabName,
   sameState,
   mergeTabs,
@@ -1688,11 +1689,11 @@ function App() {
       stream.close();
     };
   }, [status?.ready]);
+  const windowTitle = current && localizedTabTitle(current, tr);
   useEffect(() => {
-    document.title =
-      (current?.title && current.title !== "新标签页"
-        ? current.title + " · "
-        : "") + "Cage";
+    document.title = windowTitle && windowTitle !== "新标签页" ? windowTitle + " · Cage" : "Cage";
+  }, [windowTitle]);
+  useEffect(() => {
     if (current && !current.incognito) rememberActive(active);
   }, [current?.id, current?.url, current?.title, current?.incognito, active, rememberActive]);
   useEffect(() => {
@@ -2591,7 +2592,7 @@ function App() {
             />}
             {status.environment_update_required && !busy && (
               <div className="environment-update-banner" role="status">
-                <span>{status.environment_update_error || tr("环境组件需要更新。请先保存编辑器中的文件。")}</span>
+                <span>{localizeBackendMessage(status.environment_update_error, tr) || tr("环境组件需要更新。请先保存编辑器中的文件。")}</span>
                 <button onClick={() => openSettings("project")}>{tr("查看并更新")}</button>
               </div>
             )}
