@@ -155,7 +155,9 @@ export const RemoteView = forwardRef(function RemoteView(
           );
           const preparePaste = () => {
             const id = current.current.tabId;
+            // A browser paste binds the editor terminal focused at the gesture.
             return prepareClipboardPaste(desktop ? "desktop" : "browser", id, {
+              terminal: !desktop,
               valid: () => !disposed && current.current.visible && current.current.tabId === id,
             });
           };
@@ -192,6 +194,17 @@ export const RemoteView = forwardRef(function RemoteView(
               }
             }),
             preparePaste,
+            // The editor's integrated terminal runs without this display's
+            // clipboard. The host saves the synced image and pastes its path
+            // into the terminal confirmed here; a changed view stops it.
+            pasteTerminalImage: desktop ? undefined : async (png) => {
+              const prepared = preparePaste();
+              try {
+                if (!(await prepared.terminal())) return false;
+                await prepared.send({ png });
+                return true;
+              } finally { prepared.dispose(); }
+            },
             pasteContent: (content, prepared) => {
               const id = current.current.tabId;
               const valid = () => !disposed && current.current.visible && current.current.tabId === id;
