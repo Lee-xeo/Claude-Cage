@@ -8,7 +8,10 @@ import (
 	"time"
 )
 
-type retryError struct{ at time.Time }
+type retryError struct {
+	at                time.Time
+	apiQuotaExhausted bool
+}
 
 func (e *retryError) Error() string      { return "更新源请求受限，请稍后重试" }
 func (e *retryError) RetryAt() time.Time { return e.at }
@@ -44,5 +47,5 @@ func updateSourceError(resp *http.Response, now time.Time) error {
 	if !at.After(now) {
 		at = now.Add(5 * time.Minute)
 	}
-	return &retryError{at: at}
+	return &retryError{at: at, apiQuotaExhausted: exhausted}
 }

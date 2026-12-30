@@ -63,12 +63,14 @@ func (c *AboutChecks) check(ctx context.Context, client *http.Client, b version.
 	}
 	c.mu.Lock()
 	previous := c.last
-	// All endpoints use GitHub's shared quota. Keep the original sample time,
-	// but do not claim an earlier partial success is still current.
-	if at := previous.retryAfter(); time.Now().Before(at) {
+	// When both source and release checks hit GitHub's shared quota without
+	// a fallback, keep the original sample time and wait until reset.
+	now := time.Now()
+	sourceWait := retryAfterTime(previous.Source.RetryAt)
+	releaseWait := retryAfterTime(previous.Release.RetryAt)
+	if now.Before(sourceWait) && now.Before(releaseWait) {
 		c.mu.Unlock()
-		item := checkFailure(&retryError{at: at})
-		return aboutResult(b, item, item, previous.CheckedAt, previous)
+		return aboutResult(b, checkFailure(&retryError{at: sourceWait}), checkFailure(&retryError{at: releaseWait}), previous.CheckedAt, previous)
 	}
 	call := c.pending
 	if call == nil {
@@ -106,9 +108,14 @@ func (c *AboutChecks) check(ctx context.Context, client *http.Client, b version.
 	}
 }
 
+func retryAfterTime(raw string) time.Time {
+	t, _ := time.Parse(time.RFC3339, raw)
+	return t
+}
+
 func (a AboutCheck) retryAfter() time.Time {
-	source, _ := time.Parse(time.RFC3339, a.Source.RetryAt)
-	release, _ := time.Parse(time.RFC3339, a.Release.RetryAt)
+	source := retryAfterTime(a.Source.RetryAt)
+	release := retryAfterTime(a.Release.RetryAt)
 	if source.After(release) {
 		return source
 	}
@@ -129,8 +136,23 @@ func aboutResult(b version.Build, source, release CheckItem, at string, previous
 func checkAbout(ctx context.Context, client *http.Client, b version.Build, previous AboutCheck) AboutCheck {
 	var source, release CheckItem
 	var wg sync.WaitGroup
-	wg.Go(func() { source = checkSource(ctx, client, b.Commit, previous) })
-	wg.Go(func() { release = checkPublishedRelease(ctx, client, b.Version) })
+	now := time.Now()
+	sourceWait := retryAfterTime(previous.Source.RetryAt)
+	releaseWait := retryAfterTime(previous.Release.RetryAt)
+	wg.Go(func() {
+		if now.Before(sourceWait) {
+			source = checkFailure(&retryError{at: sourceWait})
+			return
+		}
+		source = checkSource(ctx, client, b.Commit, previous)
+	})
+	wg.Go(func() {
+		if now.Before(releaseWait) {
+			release = checkFailure(&retryError{at: releaseWait})
+			return
+		}
+		release = checkPublishedRelease(ctx, client, b.Version)
+	})
 	wg.Wait()
 	return aboutResult(b, source, release, time.Now().UTC().Format(time.RFC3339), previous)
 }
@@ -216,6 +238,11 @@ func checkSource(ctx context.Context, client *http.Client, current string, previ
 func checkPublishedRelease(ctx context.Context, client *http.Client, current string) CheckItem {
 	var releases []release
 	if err := metadata(ctx, client, releasesURL, &releases); err != nil {
+		if isAPIQuotaExhausted(err) && semver.Prerelease("v"+current) == "" {
+			if tag, fallbackErr := resolveLatestStableTag(ctx, client); fallbackErr == nil {
+				return releaseCheckItem(tag, false, current)
+			}
+		}
 		return checkFailure(err)
 	}
 	item := CheckItem{Status: "missing"}
@@ -231,9 +258,17 @@ func checkPublishedRelease(ctx context.Context, client *http.Client, current str
 	if item.Version == "" {
 		return item
 	}
-	item.Status = "unknown"
-	if tag := "v" + current; semver.IsValid(tag) && semver.Canonical(tag) == tag {
-		switch semver.Compare("v"+item.Version, tag) {
+	return releaseCheckItem("v"+item.Version, item.Prerelease, current)
+}
+
+func releaseCheckItem(tag string, prerelease bool, current string) CheckItem {
+	item := CheckItem{
+		Status:     "unknown",
+		Version:    strings.TrimPrefix(tag, "v"),
+		Prerelease: prerelease,
+	}
+	if currentTag := "v" + current; semver.IsValid(currentTag) && semver.Canonical(currentTag) == currentTag {
+		switch semver.Compare(tag, currentTag) {
 		case 1:
 			item.Status = "available"
 		case 0:

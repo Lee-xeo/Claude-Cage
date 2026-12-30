@@ -103,6 +103,39 @@ func Select(releases []Release, current, goos, goarch string) (*Candidate, error
 	return best, nil
 }
 
+// StableCandidate constructs a verifiable stable-channel candidate from a
+// resolved release tag without using the GitHub Releases API. The caller must
+// still verify SHA256SUMS and confirm the archive size before downloading.
+func StableCandidate(tag, current, goos, goarch string) (*Candidate, error) {
+	if _, err := archiveName(current, goos, goarch); err != nil {
+		return nil, err
+	}
+	currentTag := "v" + current
+	if !semver.IsValid(currentTag) || semver.Canonical(currentTag) != currentTag {
+		return nil, errors.New("当前应用版本无效，无法安全比较更新")
+	}
+	if semver.Prerelease(currentTag) != "" {
+		return nil, errors.New("预发布更新通道不使用稳定版备用源")
+	}
+	if !strings.HasPrefix(tag, "v") || !semver.IsValid(tag) || semver.Canonical(tag) != tag || semver.Prerelease(tag) != "" {
+		return nil, errors.New("稳定版备用源返回了无效版本号")
+	}
+	if semver.Compare(tag, currentTag) <= 0 {
+		return nil, nil
+	}
+	v := strings.TrimPrefix(tag, "v")
+	name, err := archiveName(v, goos, goarch)
+	if err != nil {
+		return nil, err
+	}
+	base := "https://github.com/" + Repository + "/releases/download/" + tag + "/"
+	return &Candidate{
+		Version:   v,
+		Archive:   Asset{Name: name, URL: base + name, State: "uploaded"},
+		Checksums: Asset{Name: "SHA256SUMS", URL: base + "SHA256SUMS", State: "uploaded"},
+	}, nil
+}
+
 func DigestValue(raw string) (string, error) {
 	if !strings.HasPrefix(raw, "sha256:") {
 		return "", errors.New("发行包缺少有效的 SHA-256 摘要")

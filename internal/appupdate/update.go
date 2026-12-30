@@ -26,10 +26,12 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 	"github.com/Lee-xeo/Claude-Cage/internal/version"
+	"golang.org/x/mod/semver"
 )
 
 const repository = catalog.Repository
 const releasesURL = catalog.ReleasesURL
+const latestReleaseURL = "https://github.com/" + repository + "/releases/latest"
 const maxArchive = catalog.MaxArchive
 const metadataTimeout = 2 * time.Minute
 
@@ -204,7 +206,18 @@ func allowedURL(u *url.URL, redirect bool) bool {
 		}
 		return false
 	case "github.com":
-		return strings.HasPrefix(u.Path, "/"+repository+"/releases/download/") && !strings.Contains(u.Path, "/../")
+		if strings.HasPrefix(u.Path, "/"+repository+"/releases/download/") && !strings.Contains(u.Path, "/../") {
+			return true
+		}
+		if !redirect && u.RawQuery == "" && u.Path == "/"+repository+"/releases/latest" {
+			return true
+		}
+		if redirect && u.RawQuery == "" {
+			if _, ok := stableReleaseTag(u.Path); ok {
+				return true
+			}
+		}
+		return false
 	case "release-assets.githubusercontent.com", "objects.githubusercontent.com":
 		return redirect
 	}
@@ -286,9 +299,109 @@ func findRelease(ctx context.Context, client *http.Client, current string) (*can
 	return findReleaseFor(ctx, client, current, runtime.GOOS, runtime.GOARCH)
 }
 
+func stableReleaseTag(path string) (string, bool) {
+	tag, ok := strings.CutPrefix(path, "/"+repository+"/releases/tag/")
+	if !ok || strings.Contains(tag, "/") || !strings.HasPrefix(tag, "v") || !semver.IsValid(tag) || semver.Canonical(tag) != tag || semver.Prerelease(tag) != "" {
+		return "", false
+	}
+	return tag, true
+}
+
+func isAPIQuotaExhausted(err error) bool {
+	var limited *retryError
+	return errors.As(err, &limited) && limited.apiQuotaExhausted
+}
+
+func resolveLatestStableTag(ctx context.Context, client *http.Client) (string, error) {
+	u, err := url.Parse(latestReleaseURL)
+	if err != nil || !allowedURL(u, false) {
+		return "", errors.New("更新地址不属于 Cage 的受信发布源")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestReleaseURL, nil)
+	if err != nil {
+		return "", errors.New("更新请求无效")
+	}
+	noRedirect := *client
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		return "", err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMovedPermanently &&
+		resp.StatusCode != http.StatusFound &&
+		resp.StatusCode != http.StatusSeeOther &&
+		resp.StatusCode != http.StatusTemporaryRedirect &&
+		resp.StatusCode != http.StatusPermanentRedirect {
+		return "", fmt.Errorf("稳定版跳转返回 HTTP %d", resp.StatusCode)
+	}
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if loc == "" {
+		return "", errors.New("稳定版跳转缺少目标地址")
+	}
+	target, err := req.URL.Parse(loc)
+	if err != nil || !allowedURL(target, true) {
+		return "", errors.New("稳定版跳转目标不属于 Cage 的受信发布源")
+	}
+	tag, ok := stableReleaseTag(target.Path)
+	if !ok {
+		return "", errors.New("稳定版跳转未指向有效的正式版本")
+	}
+	return tag, nil
+}
+
+func headAssetSize(ctx context.Context, client *http.Client, raw string) (int64, error) {
+	u, err := url.Parse(raw)
+	if err != nil || !allowedURL(u, false) {
+		return 0, errors.New("更新地址不属于 Cage 的受信发布源")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, raw, nil)
+	if err != nil {
+		return 0, errors.New("更新请求无效")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ContentLength <= 0 || resp.ContentLength > maxArchive {
+		return 0, errors.New("无法可靠确认发行包大小")
+	}
+	return resp.ContentLength, nil
+}
+
+func findReleaseFallback(ctx context.Context, client *http.Client, current, platform, arch string) (*candidate, error) {
+	tag, err := resolveLatestStableTag(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	c, err := catalog.StableCandidate(tag, current, platform, arch)
+	if err != nil || c == nil {
+		return nil, err
+	}
+	digest, err := releaseDigest(ctx, client, *c)
+	if err != nil {
+		return nil, err
+	}
+	size, err := headAssetSize(ctx, client, c.Archive.URL)
+	if err != nil {
+		return nil, err
+	}
+	c.Archive.Digest = "sha256:" + digest
+	c.Archive.Size = size
+	return c, nil
+}
+
 func findReleaseFor(ctx context.Context, client *http.Client, current, platform, arch string) (*candidate, error) {
 	resp, err := request(ctx, client, releasesURL)
 	if err != nil {
+		if isAPIQuotaExhausted(err) {
+			if fallback, fallbackErr := findReleaseFallback(ctx, client, current, platform, arch); fallbackErr == nil {
+				return fallback, nil
+			}
+		}
 		return nil, err
 	}
 	b, err := limitedBody(resp, maxMetadata)
