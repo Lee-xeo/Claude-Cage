@@ -19,6 +19,7 @@ const repositoryAPI = "https://api.github.com/repos/" + repository
 // CheckItem keeps independent failures visible without discarding other results.
 type CheckItem struct {
 	Status        string `json:"status"`
+	Scope         string `json:"scope,omitempty"`
 	Version       string `json:"version,omitempty"`
 	Commit        string `json:"commit,omitempty"`
 	Prerelease    bool   `json:"prerelease,omitempty"`
@@ -239,13 +240,17 @@ func checkPublishedRelease(ctx context.Context, client *http.Client, current str
 	var releases []release
 	if err := metadata(ctx, client, releasesURL, &releases); err != nil {
 		if isAPIQuotaExhausted(err) && semver.Prerelease("v"+current) == "" {
-			if tag, fallbackErr := resolveLatestStableTag(ctx, client); fallbackErr == nil {
-				return releaseCheckItem(tag, false, current)
+			tag, fallbackErr := resolveLatestStableTag(ctx, client)
+			if fallbackErr == nil {
+				return releaseCheckItem(tag, false, current, "stable")
+			}
+			if errors.Is(fallbackErr, context.DeadlineExceeded) || errors.Is(fallbackErr, context.Canceled) {
+				return checkFailure(fallbackErr)
 			}
 		}
 		return checkFailure(err)
 	}
-	item := CheckItem{Status: "missing"}
+	item := CheckItem{Status: "missing", Scope: "all"}
 	for _, r := range releases {
 		if r.Draft || !semver.IsValid(r.Tag) || semver.Canonical(r.Tag) != r.Tag {
 			continue
@@ -258,12 +263,13 @@ func checkPublishedRelease(ctx context.Context, client *http.Client, current str
 	if item.Version == "" {
 		return item
 	}
-	return releaseCheckItem("v"+item.Version, item.Prerelease, current)
+	return releaseCheckItem("v"+item.Version, item.Prerelease, current, "all")
 }
 
-func releaseCheckItem(tag string, prerelease bool, current string) CheckItem {
+func releaseCheckItem(tag string, prerelease bool, current, scope string) CheckItem {
 	item := CheckItem{
 		Status:     "unknown",
+		Scope:      scope,
 		Version:    strings.TrimPrefix(tag, "v"),
 		Prerelease: prerelease,
 	}

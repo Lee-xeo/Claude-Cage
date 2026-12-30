@@ -126,6 +126,16 @@ func TestFallbackRespectsPrereleaseChannelAndSecurityGuards(t *testing.T) {
 			location: "https://github.com/evil/Claude-Cage/releases/tag/v0.2.9",
 		},
 		{
+			name:     "redirect to download CDN host is rejected",
+			current:  "0.2.8",
+			location: "https://release-assets.githubusercontent.com/" + repository + "/releases/tag/v0.2.9",
+		},
+		{
+			name:     "redirect to objects CDN host is rejected",
+			current:  "0.2.8",
+			location: "https://objects.githubusercontent.com/" + repository + "/releases/tag/v0.2.9",
+		},
+		{
 			name:     "redirect to prerelease tag is rejected",
 			current:  "0.2.8",
 			location: "https://github.com/" + repository + "/releases/tag/v0.3.0-rc.1",
@@ -205,8 +215,8 @@ func TestAboutCheckReleaseFallsBackWhileSourceKeepsRateLimitRetryAt(t *testing.T
 	var checks AboutChecks
 	build := version.Build{Version: "0.2.8", Commit: strings.Repeat("a", 40)}
 	first := checks.check(context.Background(), client, build)
-	if first.Release.Status != "available" || first.Release.Version != "0.2.9" || first.Release.RetryAt != "" {
-		t.Fatalf("expected fallback release 0.2.9, got %+v", first.Release)
+	if first.Release.Status != "available" || first.Release.Scope != "stable" || first.Release.Version != "0.2.9" || first.Release.RetryAt != "" {
+		t.Fatalf("expected fallback release 0.2.9 with stable scope, got %+v", first.Release)
 	}
 	if first.Source.Status != "failed" || first.Source.RetryAt != reset.Format(time.RFC3339) {
 		t.Fatalf("expected source to keep rate limit retryAt %s, got %+v", reset.Format(time.RFC3339), first.Source)
@@ -218,10 +228,101 @@ func TestAboutCheckReleaseFallsBackWhileSourceKeepsRateLimitRetryAt(t *testing.T
 	if commitCalls.Load() != 1 {
 		t.Fatalf("expected commits/main to stay cooled down, got %d calls", commitCalls.Load())
 	}
-	if second.Release.Status != "available" || second.Release.Version != "0.2.9" {
+	if second.Release.Status != "available" || second.Release.Scope != "stable" || second.Release.Version != "0.2.9" {
 		t.Fatalf("expected release to remain available during source cooldown, got %+v", second.Release)
 	}
 	if second.Source.Status != "failed" || second.Source.RetryAt != reset.Format(time.RFC3339) {
 		t.Fatalf("expected source cooldown preserved, got %+v", second.Source)
+	}
+}
+
+func TestFallbackTimeoutAfterRateLimitDoesNotLockIntoCooldown(t *testing.T) {
+	reset := time.Now().Add(30 * time.Minute).UTC().Truncate(time.Second)
+	client := updateHTTPClient(roundTrip(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case releasesURL:
+			return rateLimitedResponse(req, reset), nil
+		case "https://github.com/" + repository + "/releases/latest":
+			return nil, context.DeadlineExceeded
+		default:
+			t.Fatalf("unexpected request: %s", req.URL)
+			return nil, nil
+		}
+	}))
+
+	// Check path: first request explicitly rate-limited, second fallback request times out.
+	c, err := findReleaseFor(context.Background(), client, "0.2.8", "windows", "amd64")
+	if c != nil || err == nil {
+		t.Fatalf("expected timeout error, got candidate=%#v err=%v", c, err)
+	}
+	var delayed interface{ RetryAt() time.Time }
+	if asRetryAt(err, &delayed) {
+		t.Fatalf("timeout after rate limit must not lock into API cooldown: %v", err)
+	}
+
+	// About release check: timeout clears RetryAt so user can retry immediately.
+	item := checkPublishedRelease(context.Background(), client, "0.2.8")
+	if item.Status != "failed" || item.RetryAt != "" {
+		t.Fatalf("expected retryable failure without API cooldown, got %+v", item)
+	}
+}
+
+func TestFullUpdaterCheckToDownloadUnderAPIRateLimit(t *testing.T) {
+	payload := "full-check-to-download-payload"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
+	sums := digest + "  Cage-0.2.9-macos-arm64.dmg\n" +
+		digest + "  Cage-0.2.9-macos-amd64.dmg\n" +
+		digest + "  Cage-0.2.9-windows-amd64-setup.exe\n" +
+		digest + "  Cage-0.2.9-linux-amd64.deb\n" +
+		digest + "  Cage-0.2.9-android-arm64.apk\n"
+	reset := time.Now().Add(20 * time.Minute).UTC().Truncate(time.Second)
+
+	const (
+		latestURL = "https://github.com/" + repository + "/releases/latest"
+		tagURL    = "https://github.com/" + repository + "/releases/tag/v0.2.9"
+		baseDL    = "https://github.com/" + repository + "/releases/download/v0.2.9/"
+		cdnURL    = "https://release-assets.githubusercontent.com/github-production-release-asset/0.2.9/asset"
+	)
+
+	client := updateHTTPClient(roundTrip(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.URL.String() == releasesURL:
+			return rateLimitedResponse(req, reset), nil
+		case req.URL.String() == latestURL:
+			h := make(http.Header)
+			h.Set("Location", tagURL)
+			return &http.Response{StatusCode: http.StatusFound, Header: h, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+		case req.URL.String() == baseDL+"SHA256SUMS":
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(sums)), ContentLength: int64(len(sums)), Request: req}, nil
+		case strings.HasPrefix(req.URL.String(), baseDL+"Cage-0.2.9-"):
+			h := make(http.Header)
+			h.Set("Location", cdnURL)
+			return &http.Response{StatusCode: http.StatusFound, Header: h, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+		case req.URL.String() == cdnURL:
+			if req.Method == http.MethodHead {
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), ContentLength: int64(len(payload)), Request: req}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload)), ContentLength: int64(len(payload)), Request: req}, nil
+		default:
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
+			return nil, nil
+		}
+	}))
+
+	c, err := findRelease(context.Background(), client, "0.2.8")
+	if err != nil || c == nil || c.Version != "0.2.9" {
+		t.Fatalf("findRelease under rate limit failed: candidate=%#v err=%v", c, err)
+	}
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	var phases []string
+	state, err := fetchArchive(context.Background(), client, configPath, *c, c.Archive.Name, State{CurrentVersion: "0.2.8"}, func(st State) {
+		phases = append(phases, st.Phase)
+	})
+	if err != nil || state.Phase != "downloaded" || state.SHA256 != digest {
+		t.Fatalf("full download path failed: state=%+v err=%v phases=%v", state, err, phases)
+	}
+	data, err := os.ReadFile(state.ArchivePath)
+	if err != nil || string(data) != payload {
+		t.Fatalf("downloaded archive mismatch: %q %v", data, err)
 	}
 }

@@ -20,6 +20,10 @@ const releaseMessages = {
   unknown: "当前版本无法比较，请核对发行说明",
   missing: "暂无可比较的公开发行版",
 };
+const stableReleaseMessages = {
+  ...releaseMessages,
+  current: "已是最新正式版",
+};
 
 function RepositoryLink({ kind, onError, children }) {
   const url = `${repository}/${kind === "source" ? "commits/main" : "releases"}`;
@@ -37,16 +41,19 @@ function checkTime(value) {
 
 function CheckResult({ label, item, source, onError }) {
   const tr = useTranslation();
+  const stableOnly = !source && item?.scope === "stable";
+  const messages = source ? sourceMessages : stableOnly ? stableReleaseMessages : releaseMessages;
   return <section className="about-result" aria-label={tr(label)}>
     <h4>{tr(label)}</h4>
     {!item ? <p className="footnote">{tr("尚未检查")}</p> : <>
       <p className={item.error ? "error-message" : "about-result-status"}>
         {item.retryAt ? tr("更新源请求受限") : item.error
           ? localizeBackendMessage(item.error, tr)
-          : tr((source ? sourceMessages : releaseMessages)[item.status])}
+          : tr(messages[item.status])}
       </p>
       {item.retryAt && <p className="footnote">{tr("可于 {0} 后重试", checkTime(item.retryAt))}</p>}
       {item.retryAt && item.lastSuccessAt && <p className="footnote">{tr("上次成功检查 {0}", checkTime(item.lastSuccessAt))}</p>}
+      {stableOnly && !item.error && <p className="footnote">{tr("更新接口受限，本次仅核对官方正式版，不含预发行版")}</p>}
       {source && item.commit && <p className="about-result-detail">{tr("主分支提交") + " "}<code title={item.commit}>{item.commit.slice(0, 12)}</code></p>}
       {source && item.status === "available" && item.aheadBy > 0 && <p className="footnote">{tr("主分支新增 {0} 个提交", item.aheadBy.toLocaleString(activeInterfaceLanguage()))}</p>}
       {!source && item.version && <p className="about-result-detail">{item.version} · {item.prerelease ? tr("预发行版") : tr("正式版")}</p>}
@@ -63,13 +70,17 @@ export function AboutSettings() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [clock, setClock] = useState(Date.now);
-  const retryAt = Math.max(Date.parse(result?.source?.retryAt || "") || 0, Date.parse(result?.release?.retryAt || "") || 0);
-  const coolingDown = retryAt > clock;
+  const sourceRetryAt = Date.parse(result?.source?.retryAt || "") || 0;
+  const releaseRetryAt = Date.parse(result?.release?.retryAt || "") || 0;
+  const sourceCooling = sourceRetryAt > clock;
+  const releaseCooling = releaseRetryAt > clock;
+  const coolingDown = sourceCooling && releaseCooling;
+  const nextRetryAt = [sourceRetryAt, releaseRetryAt].filter(value => value > clock).reduce((min, value) => Math.min(min, value), 0);
   useEffect(() => {
-    if (!coolingDown) return;
-    const timer = setTimeout(() => setClock(Date.now()), Math.min(60000, retryAt - Date.now()));
+    if (!nextRetryAt) return;
+    const timer = setTimeout(() => setClock(Date.now()), Math.min(60000, nextRetryAt - Date.now()));
     return () => clearTimeout(timer);
-  }, [clock, coolingDown, retryAt]);
+  }, [clock, nextRetryAt]);
   const request = useRef(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -79,7 +90,8 @@ export function AboutSettings() {
     return () => { controller.abort(); request.current?.abort(); };
   }, []);
   const check = async () => {
-    if (request.current || retryAt > Date.now()) return;
+    const now = Date.now();
+    if (request.current || (sourceRetryAt > now && releaseRetryAt > now)) return;
     const controller = new AbortController();
     request.current = controller;
     setBusy(true); setError(""); setResult(null);
@@ -92,6 +104,7 @@ export function AboutSettings() {
       if (!controller.signal.aborted) setBusy(false);
     }
   };
+  const releaseLabel = result?.release?.scope === "stable" ? "发行版更新（仅正式版）" : "发行版更新（含预发行）";
   return <section className="about-settings" aria-label={tr("关于 Cage")}>
     <div className="section-title"><h3>{tr("关于")}</h3><p>{tr("Cage 的版本与更新信息")}</p></div>
     <dl className="about-build">
@@ -111,7 +124,7 @@ export function AboutSettings() {
     {error && <p className="error-message" role="alert">{localizeBackendMessage(error, tr)}</p>}
     <div className="about-results" aria-live="polite" aria-busy={busy}>
       <CheckResult label={tr("源码更新")} item={result?.source} source onError={setError} />
-      <CheckResult label={tr("发行版更新（含预发行）")} item={result?.release} onError={setError} />
+      <CheckResult label={tr(releaseLabel)} item={result?.release} onError={setError} />
     </div>
   </section>;
 }

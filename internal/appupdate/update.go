@@ -312,6 +312,14 @@ func isAPIQuotaExhausted(err error) bool {
 	return errors.As(err, &limited) && limited.apiQuotaExhausted
 }
 
+func officialReleaseTagURL(u *url.URL) (string, bool) {
+	if u == nil || u.Scheme != "https" || u.Hostname() != "github.com" ||
+		(u.Port() != "" && u.Port() != "443") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return stableReleaseTag(u.Path)
+}
+
 func resolveLatestStableTag(ctx context.Context, client *http.Client) (string, error) {
 	u, err := url.Parse(latestReleaseURL)
 	if err != nil || !allowedURL(u, false) {
@@ -342,12 +350,12 @@ func resolveLatestStableTag(ctx context.Context, client *http.Client) (string, e
 		return "", errors.New("稳定版跳转缺少目标地址")
 	}
 	target, err := req.URL.Parse(loc)
-	if err != nil || !allowedURL(target, true) {
+	if err != nil {
 		return "", errors.New("稳定版跳转目标不属于 Cage 的受信发布源")
 	}
-	tag, ok := stableReleaseTag(target.Path)
+	tag, ok := officialReleaseTagURL(target)
 	if !ok {
-		return "", errors.New("稳定版跳转未指向有效的正式版本")
+		return "", errors.New("稳定版跳转未指向本仓库官方正式版本页")
 	}
 	return tag, nil
 }
@@ -398,8 +406,15 @@ func findReleaseFor(ctx context.Context, client *http.Client, current, platform,
 	resp, err := request(ctx, client, releasesURL)
 	if err != nil {
 		if isAPIQuotaExhausted(err) {
-			if fallback, fallbackErr := findReleaseFallback(ctx, client, current, platform, arch); fallbackErr == nil {
+			fallback, fallbackErr := findReleaseFallback(ctx, client, current, platform, arch)
+			if fallbackErr == nil {
 				return fallback, nil
+			}
+			if errors.Is(fallbackErr, context.DeadlineExceeded) || errors.Is(fallbackErr, context.Canceled) {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return nil, errors.New("更新检查已取消")
+				}
+				return nil, &transientError{usererror.Wrap("连接应用更新源", fallbackErr, "GitHub API 已达限额，备用官方发布页请求超时，请检查网络后重试。")}
 			}
 		}
 		return nil, err
