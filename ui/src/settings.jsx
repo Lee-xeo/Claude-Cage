@@ -51,6 +51,7 @@ import { DiagnosticSettings } from "./diagnostics.jsx";
 import { AccountSettings } from "./account";
 import { AboutSettings } from "./about-settings";
 import { useTranslation } from "./interface-language.mjs";
+import { MAX_TERMINAL_LIMIT, MIN_TERMINAL_LIMIT, TERMINAL_LIMIT } from "./session-order.mjs";
 
 function ExitIPDetails({ location, checked, tr }) {
   const { network, ip_classification: classification } = location;
@@ -165,6 +166,8 @@ export function SettingsPanel({
     if (!copy.location_ipinfo_fallback) delete copy.location_ipinfo_fallback;
     if (!copy.location_ip2location_fallback) delete copy.location_ip2location_fallback;
     if (!copy.auto_dismiss_host_terminals) delete copy.auto_dismiss_host_terminals;
+    if (!copy.close_host_terminals_on_disconnect) delete copy.close_host_terminals_on_disconnect;
+    if (copy.max_terminals === undefined || copy.max_terminals === null) copy.max_terminals = TERMINAL_LIMIT;
     return JSON.stringify(copy);
   };
   const changed = settingsSnapshot(draft) !== settingsSnapshot(current);
@@ -300,7 +303,13 @@ export function SettingsPanel({
       }))
     )
       return;
-    const payload = { ...draft };
+    const rawLimit = draft.max_terminals === undefined || draft.max_terminals === null ? TERMINAL_LIMIT : draft.max_terminals;
+    const parsedLimit = rawLimit === "" ? NaN : Number(rawLimit);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < MIN_TERMINAL_LIMIT || parsedLimit > MAX_TERMINAL_LIMIT) {
+      setError(tr("最大同时运行终端数须为 1 到 64 之间的整数"));
+      return;
+    }
+    const payload = { ...draft, max_terminals: parsedLimit };
     delete payload.browser_home_url;
     if (saveStaticDraft) payload.save_static_draft = true;
     await submitJob("/settings", payload);
@@ -896,6 +905,35 @@ export function SettingsPanel({
                     <input type="checkbox" role="switch" checked={Boolean(draft.auto_dismiss_host_terminals)}
                       onChange={(event) => update("auto_dismiss_host_terminals", event.target.checked)} />
                   </label>
+                  <label className="settings-row settings-switch-row">
+                    <span className="settings-row-copy">
+                      <strong>{tr("本机终端断开时关闭对应的 Cage 会话")}</strong>
+                      <small>{tr("默认关闭。开启后，关闭本机终端窗口会同步结束由它启动的交互式 Claude 进程，无需每次加 --cage-close-on-disconnect。")}</small>
+                    </span>
+                    <input type="checkbox" role="switch" checked={Boolean(draft.close_host_terminals_on_disconnect)}
+                      onChange={(event) => update("close_host_terminals_on_disconnect", event.target.checked)} />
+                  </label>
+                  <div className="settings-row">
+                    <span className="settings-row-copy">
+                      <strong>{tr("最大同时运行终端数")}</strong>
+                      <small>{tr("默认 12，范围 1–64。调高后同时运行的终端会占用更多内存和 CPU。")}</small>
+                    </span>
+                    <div className="settings-row-control">
+                      <input
+                        className="settings-number-input"
+                        type="number"
+                        aria-label={tr("最大同时运行终端数")}
+                        min={MIN_TERMINAL_LIMIT}
+                        max={MAX_TERMINAL_LIMIT}
+                        step="1"
+                        value={draft.max_terminals ?? TERMINAL_LIMIT}
+                        onChange={(event) => {
+                          const raw = event.target.value;
+                          update("max_terminals", raw === "" ? "" : Number(raw));
+                        }}
+                      />
+                    </div>
+                  </div>
                 </div>
                 <h4>{tr("键盘习惯")}</h4>
                 <div className="choice-list choice-list--grid">

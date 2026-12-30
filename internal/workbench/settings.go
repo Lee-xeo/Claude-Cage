@@ -32,6 +32,11 @@ func locationOptions(p Preferences) exitpolicy.LookupOptions {
 }
 
 const defaultBrowserHomeURL = "https://www.bing.com/"
+const errInvalidTerminalLimit = "最大同时运行终端数须为 1 到 64 之间的整数"
+
+func effectiveTerminalLimit(p Preferences) int {
+	return normalizeTerminalLimit(p.MaxTerminals)
+}
 
 func claudeTerminalCommand(p Preferences) string {
 	if strings.TrimSpace(p.ClaudeTerminalCommand) == "" {
@@ -181,6 +186,7 @@ func settingsView(c cage.Config, p Preferences) Settings {
 	}
 	p.BrowserHomeURL = browserHomeURL(p)
 	p.ClaudeTerminalCommand = claudeTerminalCommand(p)
+	p.MaxTerminals = effectiveTerminalLimit(p)
 	return Settings{Preferences: p, DNSURL: c.DNSURL, DNSFallbackURLs: nonNil(c.DNS.FallbackURLs()), DNSPublicFallback: c.DNS.PublicFallback, DNSBootstrapURLs: nonNil(c.DNS.BootstrapURLs()), Timezone: c.Timezone, Locale: c.Locale, BrowserLanguage: c.BrowserLanguage, ExitPolicy: c.ExitPolicy.Normalized()}
 }
 func proposedSettings(input Settings, old cage.Config, profile string) (cage.Config, Preferences, error) {
@@ -206,6 +212,12 @@ func proposedSettings(input Settings, old cage.Config, profile string) (cage.Con
 		return c, p, errors.New("Claude 终端命令必须为一行，且不超过 4096 字节")
 	}
 	p.ClaudeTerminalCommand = claudeTerminalCommand(p)
+	if p.MaxTerminals == 0 {
+		p.MaxTerminals = defaultTerminalLimit
+	}
+	if p.MaxTerminals < minTerminalLimit || p.MaxTerminals > maxTerminalLimit {
+		return c, p, errors.New(errInvalidTerminalLimit)
+	}
 	egress, egressErr := managedproxy.NormalizeEgressInterface(p.EgressInterface)
 	if egressErr != nil {
 		return c, p, egressErr

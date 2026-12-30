@@ -237,6 +237,7 @@ func serve(l *desktopclient.Listener, fullConfigPath string) (returned error) {
 		if err = s.prepareWorkbench(); err != nil {
 			return err
 		}
+		s.terminals.setLimit(effectiveTerminalLimit(s.preferences))
 		s.instanceID, err = ensureRemoteInstance(profile)
 		if err != nil {
 			return err
@@ -686,6 +687,8 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	input.LocationIPInfoFallback = s.preferences.LocationIPInfoFallback
 	input.LocationIP2LocationFallback = s.preferences.LocationIP2LocationFallback
 	input.AutoDismissHostTerminals = s.preferences.AutoDismissHostTerminals
+	input.CloseHostTerminalsOnDisconnect = s.preferences.CloseHostTerminalsOnDisconnect
+	input.MaxTerminals = effectiveTerminalLimit(s.preferences)
 	input.EgressInterface = s.preferences.EgressInterface
 	s.mu.Unlock()
 	// Clients predating the DNS options keep the saved ones.
@@ -695,6 +698,10 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 		input.DNSBootstrapURLs = current.DNS.BootstrapURLs()
 	}
 	if !readJSON(w, r, &input) {
+		return savedProfile{}, false, false
+	}
+	if input.MaxTerminals == 0 {
+		requestError(w, errors.New(errInvalidTerminalLimit))
 		return savedProfile{}, false, false
 	}
 	// The tools that act on this computer have their own route, open only to

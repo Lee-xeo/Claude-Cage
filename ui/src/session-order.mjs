@@ -2,6 +2,16 @@ export const sessionKey = tab => tab.cli_session_id ? `session:${tab.cli_session
 
 // Mirrors the host limit, which counts only terminals whose process is still running.
 export const TERMINAL_LIMIT = 12;
+export const MIN_TERMINAL_LIMIT = 1;
+export const MAX_TERMINAL_LIMIT = 64;
+export function effectiveTerminalLimit(value) {
+  if (value === "" || value === null || value === undefined) return TERMINAL_LIMIT;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < MIN_TERMINAL_LIMIT || parsed > MAX_TERMINAL_LIMIT) {
+    return TERMINAL_LIMIT;
+  }
+  return parsed;
+}
 export const liveTerminalCount = tabs => tabs.filter(tab => tab.kind === "terminal" && !tab.closed).length;
 
 // Listed terminal tabs only; history rows and background logins are not terminals.

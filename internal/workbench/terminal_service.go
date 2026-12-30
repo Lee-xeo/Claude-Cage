@@ -20,8 +20,32 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
-const terminalLimit = 12
+const (
+	minTerminalLimit     = 1
+	defaultTerminalLimit = 12
+	maxTerminalLimit     = 64
+	terminalLimit        = defaultTerminalLimit
+)
 const terminalLimitMessage = "最多同时运行 %d 个终端，请先关闭或归档不用的会话"
+
+type terminalLimitError struct {
+	limit int
+}
+
+func (e terminalLimitError) Error() string {
+	return fmt.Sprintf(terminalLimitMessage, e.limit)
+}
+
+func (e terminalLimitError) Is(target error) bool {
+	return target == errTerminalLimit
+}
+
+func normalizeTerminalLimit(limit int) int {
+	if limit < minTerminalLimit || limit > maxTerminalLimit {
+		return defaultTerminalLimit
+	}
+	return limit
+}
 
 var (
 	errTerminalsClosed  = errors.New("后台正在退出，请重新打开 Cage。")
@@ -56,9 +80,23 @@ type terminalManager struct {
 	mu       sync.Mutex
 	sessions map[string]*terminalSession
 	sequence int
+	limit    int
 	closed   bool
 	workers  sync.WaitGroup
 	exits    atomic.Uint64 // finished sessions, for cached session lists
+}
+
+func (m *terminalManager) setLimit(limit int) {
+	m.mu.Lock()
+	m.limit = normalizeTerminalLimit(limit)
+	m.mu.Unlock()
+}
+
+func (m *terminalManager) maxLimitLocked() int {
+	if m.limit == 0 {
+		return defaultTerminalLimit
+	}
+	return normalizeTerminalLimit(m.limit)
 }
 
 func (m *terminalManager) startSession(cmd *exec.Cmd, workspace, kind string, selection claudeSelection, finished func(*terminalSession)) (*terminalSession, error) {
@@ -314,12 +352,13 @@ func (m *terminalManager) admissionErrorLocked(previous *terminalSession) error 
 		}
 		return nil
 	}
+	limit := m.maxLimitLocked()
 	live := 0
 	for _, session := range m.sessions {
 		if !session.ended() {
 			live++
-			if live >= terminalLimit {
-				return errTerminalLimit
+			if live >= limit {
+				return terminalLimitError{limit: limit}
 			}
 		}
 	}
@@ -327,7 +366,10 @@ func (m *terminalManager) admissionErrorLocked(previous *terminalSession) error 
 }
 
 func (m *terminalManager) evictEndedLocked() []*terminalSession {
-	if len(m.sessions) < terminalLimit {
+	// Keep live concurrency limit separate from ended-tab history retention so
+	// lowering max_terminals never wipes previously finished tabs or output.
+	retentionCap := max(terminalLimit, m.maxLimitLocked())
+	if len(m.sessions) < retentionCap {
 		return nil
 	}
 	var ended []*terminalSession
@@ -339,7 +381,7 @@ func (m *terminalManager) evictEndedLocked() []*terminalSession {
 	sort.Slice(ended, func(i, j int) bool {
 		return ended[i].creationOrder < ended[j].creationOrder
 	})
-	evicted := ended[:min(len(ended), len(m.sessions)-terminalLimit+1)]
+	evicted := ended[:min(len(ended), len(m.sessions)-retentionCap+1)]
 	for _, session := range evicted {
 		session.mu.Lock()
 		session.dismissed = true
@@ -599,6 +641,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	}
 	// Reject a full manager before opening project shares. start checks again
 	// atomically with process publication because shutdown can race this work.
+	s.terminals.setLimit(s.maxTerminals())
 	if input.Kind != "claude-login" && input.afterLogin == nil {
 		if err := s.terminals.canStart(); err != nil {
 			return nil, err

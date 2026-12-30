@@ -18,7 +18,7 @@ import {
   terminalWorktreeRequest,
 } from "./terminal-menu-state.mjs";
 
-export function TerminalMenu({ choice, suspended = false, busy, atLimit = false, profiles, usesOfficialCLI, onClose, onSelect }) {
+export function TerminalMenu({ choice, suspended = false, busy, atLimit = false, limit = TERMINAL_LIMIT, profiles, usesOfficialCLI, onClose, onSelect }) {
   const tr = useTranslation();
   const accounts = useMemo(() => profiles.accounts?.filter(profile => !profile.browser_profile || profile.email) ?? null, [profiles.accounts]);
   const menu = useRef(null);
@@ -185,7 +185,7 @@ export function TerminalMenu({ choice, suspended = false, busy, atLimit = false,
     <div ref={menu} id="terminal-create-menu" className="menu terminal-create-menu" role="menu" aria-label={choice.split?.side === "right" ? tr("向右拆分") : choice.split?.side === "bottom" ? tr("向下拆分") : tr("新建终端")}
       aria-describedby={atLimit ? "terminal-limit-note" : undefined}>
       {atLimit && <p id="terminal-limit-note" className="terminal-limit-note">
-        {tr(terminalLimitMessage, TERMINAL_LIMIT)}
+        {tr(terminalLimitMessage, limit)}
       </p>}
       <button role="menuitem" disabled={busy || atLimit} onClick={() => onSelect("shell")}>
         <TerminalSquare size={16} />{tr("普通终端")}

@@ -48,6 +48,14 @@ type Preferences struct {
 	// started from a host terminal once its process exits normally. Off by
 	// default; a stop, disconnect or lock keeps the ended tab listed.
 	AutoDismissHostTerminals bool `json:"auto_dismiss_host_terminals,omitempty"`
+	// CloseHostTerminalsOnDisconnect stops the guest PTY of an interactive
+	// Claude session started from a host terminal when that host terminal
+	// disconnects, without needing --cage-close-on-disconnect every time.
+	// Off by default so host disconnects leave sessions running in the workbench.
+	CloseHostTerminalsOnDisconnect bool `json:"close_host_terminals_on_disconnect,omitempty"`
+	// MaxTerminals overrides the maximum number of concurrently running
+	// terminals allowed by the workbench (1..64; 0 uses the default 12).
+	MaxTerminals int `json:"max_terminals,omitempty"`
 	// EgressInterface is the host NIC the proxy core binds to. Empty means
 	// automatic selection. Save the picker's selection, which is the
 	// interface name plus a local identity check for tunnels only.

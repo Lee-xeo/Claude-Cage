@@ -233,3 +233,13 @@ func TestHostCLILanguageSafetyFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestHostCLILanguageTranslatesCustomTerminalLimit(t *testing.T) {
+	s := agentTestController(t)
+	setHostCLILanguage(t, s, "ru")
+	messages := hostCLIMessages(s.profile)
+	got := messages.text("最多同时运行 20 个终端，请先关闭或归档不用的会话")
+	if !strings.Contains(got, "20") || strings.ContainsFunc(got, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
+		t.Fatalf("custom terminal limit not localized: %q", got)
+	}
+}

@@ -967,6 +967,7 @@ func (s *Server) applyWithOptions(v savedProfile, validate, saveStaticDraft bool
 	s.preferences = v.Preferences
 	token, ready := s.credentials.Token, s.ready
 	s.mu.Unlock()
+	s.terminals.setLimit(effectiveTerminalLimit(v.Preferences))
 	s.jobs.execution().settingsSaved()
 	if changed && wasReady {
 		s.setMessage("正在重新连接客机…")

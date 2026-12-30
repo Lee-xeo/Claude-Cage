@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -319,6 +320,75 @@ func TestHostTerminalAutoDismissPreferenceIsOptIn(t *testing.T) {
 	}
 }
 
+func TestHostTerminalCloseOnDisconnectAndMaxTerminalsPreferences(t *testing.T) {
+	s := testServer(t)
+	if s.closeHostTerminalsOnDisconnect() {
+		t.Fatal("close-on-disconnect enabled by default")
+	}
+	if got := s.maxTerminals(); got != terminalLimit {
+		t.Fatalf("default max terminals: got %d want %d", got, terminalLimit)
+	}
+	c, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := settingsView(c, s.preferences)
+	if settings.MaxTerminals != terminalLimit || settings.CloseHostTerminalsOnDisconnect {
+		t.Fatalf("unexpected default settings view: %+v", settings.Preferences)
+	}
+	settings.CloseHostTerminalsOnDisconnect = true
+	settings.MaxTerminals = 24
+	data, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := httptest.NewRequest("POST", "/api/settings", bytes.NewReader(data))
+	save.Header.Set("Content-Type", "application/json")
+	next, ok := s.proposed(httptest.NewRecorder(), save)
+	if !ok {
+		t.Fatal("valid terminal preferences rejected")
+	}
+	if err := s.apply(next, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(s.profile, "workbench.json"))
+	var saved Preferences
+	if err != nil || json.Unmarshal(raw, &saved) != nil ||
+		!saved.CloseHostTerminalsOnDisconnect || !s.closeHostTerminalsOnDisconnect() ||
+		saved.MaxTerminals != 24 || s.maxTerminals() != 24 {
+		t.Fatalf("terminal preferences not saved: err=%v saved=%+v max=%d", err, saved, s.maxTerminals())
+	}
+	// A client predating both fields preserves the saved values.
+	var legacy map[string]any
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	delete(legacy, "close_host_terminals_on_disconnect")
+	delete(legacy, "max_terminals")
+	legacyData, _ := json.Marshal(legacy)
+	r := httptest.NewRequest("POST", "/api/settings", bytes.NewReader(legacyData))
+	r.Header.Set("Content-Type", "application/json")
+	proposed, ok := s.proposed(httptest.NewRecorder(), r)
+	if !ok || !proposed.Preferences.CloseHostTerminalsOnDisconnect || proposed.Preferences.MaxTerminals != 24 {
+		t.Fatalf("legacy client reset terminal preferences: ok=%v prefs=%+v", ok, proposed.Preferences)
+	}
+	// Out-of-range explicit values are rejected.
+	for _, invalid := range []int{0, -1, 65} {
+		var bad map[string]any
+		if err := json.Unmarshal(data, &bad); err != nil {
+			t.Fatal(err)
+		}
+		bad["max_terminals"] = invalid
+		body, _ := json.Marshal(bad)
+		req := httptest.NewRequest("POST", "/api/settings", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		if _, ok := s.proposed(w, req); ok {
+			t.Fatalf("invalid max_terminals=%d was accepted", invalid)
+		}
+	}
+}
+
 func TestTerminalBulkRoutesAndRuntimeStatusCounts(t *testing.T) {
 	s := agentTestController(t)
 	setHostCLILanguage(t, s, "zh-CN")
@@ -425,5 +495,45 @@ func TestTerminalOverviewInBrowser(t *testing.T) {
 	}
 	if s.terminals.get(pending.id) != pending || s.terminals.counts() != (terminalCounts{Ended: 1}) {
 		t.Fatal("cleanup should leave only the login still awaiting replacement")
+	}
+}
+
+func TestLoweringMaxTerminalsPreservesEndedHistoryAndOutput(t *testing.T) {
+	var manager terminalManager
+	t.Cleanup(manager.close)
+
+	// Finish three terminals with distinct outputs under the default limit.
+	var ended []*terminalSession
+	for i := range 3 {
+		session, file := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+		if _, err := file.writer.Write([]byte(fmt.Sprintf("history-output-%d\n", i))); err != nil {
+			t.Fatal(err)
+		}
+		exitNormally(t, session, file)
+		ended = append(ended, session)
+	}
+
+	// Lower concurrent live terminal limit to 1 and start a new terminal.
+	manager.setLimit(1)
+	live, liveFile := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+	defer exitNormally(t, live, liveFile)
+
+	// All three ended tabs and their recorded outputs must remain intact.
+	for i, session := range ended {
+		if got := manager.get(session.id); got != session {
+			t.Fatalf("ended tab %d was evicted when max_terminals dropped to 1", i)
+		}
+		want := fmt.Sprintf("history-output-%d\n", i)
+		sub := session.subscribe()
+		history := string(sub.History)
+		sub.Close()
+		if !strings.Contains(history, want) {
+			t.Fatalf("ended tab %d output lost: got %q, want substring %q", i, history, want)
+		}
+	}
+
+	// A second live terminal is rejected while 1 live terminal is running.
+	if err := manager.canStart(); err == nil {
+		t.Fatal("allowed a second live terminal above limit 1")
 	}
 }

@@ -62,7 +62,7 @@ import { SessionAccount } from "./session-account";
 import { accountCaption } from "./account-privacy";
 import { accountRedactor, anonymousDesktop, dialogTitle } from "./account-privacy-state.mjs";
 import { TerminalMenu } from "./terminal-menu";
-import { TERMINAL_LIMIT, endedTerminalTargets, liveTerminalCount, runningTerminalTargets, terminalCounts, terminalResultMatches, terminalTabs } from "./session-order.mjs";
+import { effectiveTerminalLimit, endedTerminalTargets, liveTerminalCount, runningTerminalTargets, terminalCounts, terminalResultMatches, terminalTabs } from "./session-order.mjs";
 import { InitializationGate } from "./initialization";
 import { EnvironmentStorage } from "./environment-storage";
 import { ProjectRecovery } from "./project-recovery";
@@ -1112,13 +1112,17 @@ function App() {
       anchor: terminalTrigger.current, surface: workspaceBox.current, returnFocus: document.activeElement,
     });
   };
-  const terminalMenuAt = (location) => terminalChoice && (terminalChoice.anchor?.dataset.terminalLocation ?? "workspace") === location && (
-    <TerminalMenu choice={terminalChoice} suspended={settingsOpen} busy={busy} profiles={claudeProfiles}
-      atLimit={liveTerminalCount(tabs) + (enrollmentID ? 1 : 0) >= TERMINAL_LIMIT}
-      usesOfficialCLI={(settings?.claude_terminal_command?.trim() || "claude") === "claude"}
-      onClose={() => setTerminalChoice(null)}
-      onSelect={(kind, accountId, autoHandoff, worktree) => createTerminal(terminalChoice.path, kind, accountId, autoHandoff, terminalChoice.split, worktree).catch((e) => notify(e.message))} />
-  );
+  const terminalMenuAt = (location) => {
+    const limit = effectiveTerminalLimit(settings?.max_terminals);
+    return terminalChoice && (terminalChoice.anchor?.dataset.terminalLocation ?? "workspace") === location && (
+      <TerminalMenu choice={terminalChoice} suspended={settingsOpen} busy={busy} profiles={claudeProfiles}
+        limit={limit}
+        atLimit={liveTerminalCount(tabs) + (enrollmentID ? 1 : 0) >= limit}
+        usesOfficialCLI={(settings?.claude_terminal_command?.trim() || "claude") === "claude"}
+        onClose={() => setTerminalChoice(null)}
+        onSelect={(kind, accountId, autoHandoff, worktree) => createTerminal(terminalChoice.path, kind, accountId, autoHandoff, terminalChoice.split, worktree).catch((e) => notify(e.message))} />
+    );
+  };
   const openEditor = async (path = workspace) => {
     if (!path) { setProjectDialog({}); return; }
     browserDismissed.current = false;

@@ -850,3 +850,110 @@ func TestHostCLIDebianPassiveProject(t *testing.T) {
 		t.Fatalf("project grant: %v %v", got, err)
 	}
 }
+
+func TestHostCLICloseOnDisconnectPreferenceEndsSessionWithoutFlag(t *testing.T) {
+	s := agentTestController(t)
+	s.ready = true
+	s.preferences.CloseHostTerminalsOnDisconnect = true
+	s.claudeAccounts.probe = func(context.Context, string) (claudeGuestSnapshot, error) {
+		return claudeGuestSnapshot{LoggedIn: true, Email: "fixture@example.test"}, nil
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.projectShares = map[string]*projectShare{dir: {}}
+	mobileTestSSHRewrite(t, s, t.TempDir(), []string{"PATH=/usr/bin:/bin"}, func(string) string {
+		return `printf 'guest-pid<%s>\n' $$; while read -r line; do test "$line" = /exit && exit 0; printf 'guest-saw<%s>\n' "$line"; done`
+	})
+	t.Cleanup(s.terminals.close)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	c, err := desktopclient.AgentConnect(ctx, s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	dial := func() *websocket.Conn {
+		t.Helper()
+		u, _ := url.Parse(c.Origin)
+		headers := http.Header{"Origin": {c.Origin}, hostCLIHeader: {hostCLIProof(c.Record.Token)}}
+		for _, cookie := range c.HTTP.Jar.Cookies(u) {
+			headers.Add("Cookie", cookie.String())
+		}
+		ws, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(c.Origin, "http")+"/api/host-cli", headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ws.Close() })
+		return ws
+	}
+	pidPattern := regexp.MustCompile(`guest-pid<(\d+)>`)
+	startPlain := func() (*websocket.Conn, *terminalSession, int) {
+		t.Helper()
+		before := map[string]bool{}
+		s.terminals.mu.Lock()
+		for id := range s.terminals.sessions {
+			before[id] = true
+		}
+		s.terminals.mu.Unlock()
+		ws := dial()
+		// CloseOnDisconnect is intentionally omitted (false): the global preference governs.
+		if err := ws.WriteJSON(hostCLIRequest{Action: "run", Directory: dir, TTY: true, Cols: 80, Rows: 24}); err != nil {
+			t.Fatal(err)
+		}
+		_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
+		var text string
+		var match []string
+		for match == nil {
+			_, chunk, err := ws.ReadMessage()
+			if err != nil {
+				t.Fatalf("guest did not report its PID: %v output=%q", err, text)
+			}
+			text += string(chunk)
+			match = pidPattern.FindStringSubmatch(text)
+		}
+		pid, _ := strconv.Atoi(match[1])
+		var session *terminalSession
+		s.terminals.mu.Lock()
+		for id, entry := range s.terminals.sessions {
+			if !before[id] {
+				session = entry
+			}
+		}
+		s.terminals.mu.Unlock()
+		if session == nil {
+			t.Fatal("host CLI PTY was not registered")
+		}
+		return ws, session, pid
+	}
+	alive := func(pid int) bool { return syscall.Kill(pid, 0) == nil }
+	awaitGone := func(pid int) {
+		t.Helper()
+		for alive(pid) {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("guest %d outlived its disconnected host client", pid)
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}
+
+	ws, session, pid := startPlain()
+	if err := ws.WriteMessage(websocket.BinaryMessage, []byte("pref-disconnect\r")); err != nil {
+		t.Fatal(err)
+	}
+	readTerminalViewerUntil(t, ws, "guest-saw<pref-disconnect>")
+	_ = ws.Close()
+	awaitTerminalSignal(t, session.done)
+	awaitGone(pid)
+	if s.terminals.get(session.id) != session {
+		t.Fatal("closed session left the workbench list")
+	}
+	session.mu.Lock()
+	history := string(session.history)
+	session.mu.Unlock()
+	if !strings.Contains(history, "guest-saw<pref-disconnect>") {
+		t.Fatalf("closed session lost its history: %q", history)
+	}
+}

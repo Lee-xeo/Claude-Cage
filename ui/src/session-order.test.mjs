@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { detachedHostTerminals, SESSION_PREVIEW_LIMIT, TERMINAL_LIMIT, endedTerminalTargets, liveTerminalCount, previewSessionRows, projectSessionRows, runningTerminalTargets, sessionKey, terminalCounts, terminalResultMatches, groupProjectSessions } from "./session-order.mjs";
+import { detachedHostTerminals, effectiveTerminalLimit, MAX_TERMINAL_LIMIT, MIN_TERMINAL_LIMIT, SESSION_PREVIEW_LIMIT, TERMINAL_LIMIT, endedTerminalTargets, liveTerminalCount, previewSessionRows, projectSessionRows, runningTerminalTargets, sessionKey, terminalCounts, terminalResultMatches, groupProjectSessions } from "./session-order.mjs";
 
 test("recovery lists only detached host terminals with a known generation", () => {
   const tab = { kind: "terminal", sessionId: "host", generation: 3, host_started: true, host_input: false };
@@ -117,6 +117,14 @@ test("only running terminals count toward the host limit", () => {
   ];
   assert.equal(liveTerminalCount(tabs), 1);
   assert.equal(liveTerminalCount(Array.from({ length: TERMINAL_LIMIT }, (_, i) => ({ id: `t${i}`, kind: "terminal" }))), TERMINAL_LIMIT);
+});
+test("effectiveTerminalLimit accepts valid integers and falls back to the default", () => {
+  assert.equal(effectiveTerminalLimit(MIN_TERMINAL_LIMIT), MIN_TERMINAL_LIMIT);
+  assert.equal(effectiveTerminalLimit(20), 20);
+  assert.equal(effectiveTerminalLimit(MAX_TERMINAL_LIMIT), MAX_TERMINAL_LIMIT);
+  for (const invalid of [undefined, null, "", 0, -1, MAX_TERMINAL_LIMIT + 1, 12.5, "abc"]) {
+    assert.equal(effectiveTerminalLimit(invalid), TERMINAL_LIMIT);
+  }
 });
 test("terminal counts and bulk targets keep ended and running terminals apart", () => {
   const terminal = (id, fields) => ({ id: `terminal:${id}`, sessionId: id, kind: "terminal", generation: 1, ...fields });

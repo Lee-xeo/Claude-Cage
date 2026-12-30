@@ -116,6 +116,7 @@ func (s *Server) connectTerminal(w http.ResponseWriter, r *http.Request, automat
 		}
 		mode := "active"
 		if automatic {
+			s.terminals.setLimit(s.maxTerminals())
 			if err := s.terminals.canStart(); err != nil {
 				http.Error(w, err.Error(), 409)
 				return
