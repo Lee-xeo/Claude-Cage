@@ -587,3 +587,90 @@ func TestHostCLIAdditionalDirectoriesAreExplicitAndReferenceCounted(t *testing.T
 		t.Fatal("private profile was shareable")
 	}
 }
+
+func TestHostCLITemporaryShareRequest(t *testing.T) {
+	plain, err := json.Marshal(hostCLIRequest{Action: "run", Args: []string{"-p", "hi"}})
+	if err != nil || bytes.Contains(plain, []byte("TemporaryShare")) {
+		t.Fatalf("default request changed: %s %v", plain, err)
+	}
+	var decoded hostCLIRequest
+	opted, _ := json.Marshal(hostCLIRequest{Action: "run", TemporaryShare: true})
+	if err := json.Unmarshal(opted, &decoded); err != nil || !decoded.TemporaryShare {
+		t.Fatalf("opt-in lost: %s %v", opted, err)
+	}
+	for _, action := range []string{"run-by-name", "start", "status", "login", "account"} {
+		code, err := HostCLIWithOptions(context.Background(), filepath.Join(t.TempDir(), "config.json"), action, nil, HostCLIOptions{TemporaryShare: true}, nil, nil, nil)
+		if code != 2 || err == nil {
+			t.Errorf("%s accepted TemporaryShare: %d %v", action, code, err)
+		}
+	}
+}
+
+func TestHostCLITemporaryShareLifecycleAndConcurrency(t *testing.T) {
+	s := agentTestController(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tempA := filepath.Join(root, "temp-a")
+	tempB := filepath.Join(root, "temp-b")
+	persisted := filepath.Join(root, "persisted")
+	for _, dir := range []string{tempA, tempB, persisted} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.rememberSharedProject(persisted); err != nil {
+		t.Fatal(err)
+	}
+	s.projectShares = map[string]*projectShare{
+		tempA:     {},
+		tempB:     {},
+		persisted: {},
+	}
+	// An unauthorized or locked context must be rejected without granting tempA.
+	if err := s.shareTemporaryCLIProject(context.Background(), tempA, &hostCLIUse{}); !errors.Is(err, errMobileLocked) {
+		t.Fatalf("locked context allowed temporary share: %v", err)
+	}
+	s.account.mu.Lock()
+	ctx := context.WithValue(context.Background(), accountEpochKey{}, s.account.epoch)
+	s.account.mu.Unlock()
+	// Two concurrent temporary runs in tempA: neither persists to projects.json,
+	// and the mount stays up until the second run finishes.
+	first := &hostCLIUse{workspace: tempA, folders: []string{tempA}}
+	second := &hostCLIUse{workspace: tempA, folders: []string{tempA}}
+	for _, use := range []*hostCLIUse{first, second} {
+		if err := s.shareTemporaryCLIProject(ctx, tempA, use); err != nil {
+			t.Fatalf("shareTemporaryCLIProject: %v", err)
+		}
+		s.registerCLIUse(use)
+	}
+	grants, err := s.projectPaths()
+	if err != nil || slices.Contains(grants, tempA) {
+		t.Fatalf("temporary share polluted persistent grants: %v %v", grants, err)
+	}
+	s.releaseCLIProcess(first)
+	if s.projectShares[tempA] == nil {
+		t.Fatal("released temporary share while concurrent task was still running")
+	}
+	s.releaseCLIProcess(second)
+	if s.projectShares[tempA] != nil {
+		t.Fatal("temporary share was not detached after last process exited")
+	}
+	// A temporary share manually promoted to persistent mid-task survives exit.
+	promoted := &hostCLIUse{workspace: tempB, folders: []string{tempB}}
+	if err := s.shareTemporaryCLIProject(ctx, tempB, promoted); err != nil {
+		t.Fatalf("shareTemporaryCLIProject tempB: %v", err)
+	}
+	s.registerCLIUse(promoted)
+	if err := s.rememberSharedProject(tempB); err != nil {
+		t.Fatal(err)
+	}
+	s.releaseCLIProcess(promoted)
+	if s.projectShares[tempB] == nil {
+		t.Fatal("promoted persistent project was detached on temporary CLI exit")
+	}
+	if s.projectShares[persisted] == nil {
+		t.Fatal("unrelated persistent project was affected")
+	}
+}

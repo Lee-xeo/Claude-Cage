@@ -415,6 +415,10 @@ type HostCLIOptions struct {
 	// leaving it running for the workbench. Pipe and --print runs already end
 	// with their connection.
 	CloseOnDisconnect bool
+	// TemporaryShare shares an ungranted current directory only for this
+	// invocation without saving it to projects.json, and unshares it once the
+	// last process using it exits.
+	TemporaryShare bool
 }
 
 // HostCLI is the entry point of the installed local command. Management
@@ -460,6 +464,48 @@ func HostCLIWithOptions(ctx context.Context, config, action string, args []strin
 func (messages cliMessages) run(ctx context.Context, config, action string, args []string, options HostCLIOptions, in, out, errOut *os.File) (int, error) {
 	if options.CloseOnDisconnect && action != "run" {
 		return 2, errors.New("--cage-close-on-disconnect 只能用于 cage claude")
+	}
+	if options.TemporaryShare && action != "run" {
+		return 2, errors.New("--cage-temp-share 只能用于 cage claude")
+	}
+	if action == "prune-projects" {
+		apply := false
+		switch {
+		case len(args) == 0:
+		case len(args) == 1 && args[0] == "--apply":
+			apply = true
+		default:
+			return 2, errors.New("用法：cage prune-projects [--apply]")
+		}
+		c, err := connectHostCage(ctx, config, true)
+		if err != nil {
+			return 1, err
+		}
+		defer c.Close()
+		var result pruneMissingProjectsResponse
+		if err := cliCall(ctx, c, "POST", "/api/projects/prune-missing", map[string]bool{"apply": apply}, &result); err != nil {
+			return 1, err
+		}
+		if len(result.Missing) == 0 && len(result.Removed) == 0 && len(result.Skipped) == 0 {
+			fmt.Fprintln(out, "没有失效的项目路径需要清理。")
+			return 0, nil
+		}
+		if apply {
+			for _, p := range result.Removed {
+				fmt.Fprintf(out, "已解除共享：%s\n", p)
+			}
+		} else {
+			for _, p := range result.Missing {
+				fmt.Fprintf(out, "待解除共享（目录已不存在）：%s\n", p)
+			}
+		}
+		for _, item := range result.Skipped {
+			fmt.Fprintf(errOut, "已跳过使用中的失效项目：%s（%s）\n", item.Path, item.Reason)
+		}
+		if !apply && len(result.Missing) > 0 {
+			fmt.Fprintln(out, "以上为预览，未修改项目列表；执行清理请运行：cage prune-projects --apply")
+		}
+		return 0, nil
 	}
 	if action == "up" {
 		if err := launchHostCLIDesktop(config, true); err != nil {
@@ -633,7 +679,7 @@ func (messages cliMessages) run(ctx context.Context, config, action string, args
 			return 1, err
 		}
 	}
-	request := hostCLIRequest{Action: action, Account: selector, Name: name, Args: args, Directory: dir, TTY: tty, CloseOnDisconnect: tty && options.CloseOnDisconnect}
+	request := hostCLIRequest{Action: action, Account: selector, Name: name, Args: args, Directory: dir, TTY: tty, CloseOnDisconnect: tty && options.CloseOnDisconnect, TemporaryShare: options.TemporaryShare}
 	if tty {
 		cols, rows, _ := term.GetSize(int(out.Fd()))
 		request.Cols, request.Rows = uint16(cols), uint16(rows)

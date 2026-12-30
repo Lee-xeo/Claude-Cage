@@ -248,3 +248,96 @@ func TestAgentProjectRemovalUsesSharedOwner(t *testing.T) {
 		t.Fatal("agent removal did not revoke grant", err)
 	}
 }
+
+func TestPruneMissingProjectsPreviewApplyAndSkipInUse(t *testing.T) {
+	s := testServer(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing := filepath.Join(root, "existing")
+	staleIdle := filepath.Join(root, "stale-idle")
+	staleBusy := filepath.Join(root, "stale-busy")
+	for _, dir := range []string{existing, staleIdle, staleBusy} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.rememberSharedProject(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(existing, "keep.txt")
+	if err := os.WriteFile(marker, []byte("host-data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(staleIdle); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(staleBusy); err != nil {
+		t.Fatal(err)
+	}
+	s.projectShares = map[string]*projectShare{
+		existing:  {},
+		staleIdle: {},
+		staleBusy: {},
+	}
+	busyUse := &hostCLIUse{workspace: staleBusy, folders: []string{staleBusy}}
+	s.registerCLIUse(busyUse)
+	defer s.releaseCLIProcess(busyUse)
+
+	// Preview mode reports missing/skipped without mutating grants or shares.
+	w := request(s, "POST", "/api/projects/prune-missing", s.origin, `{"apply":false}`, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("preview status %d: %s", w.Code, w.Body.String())
+	}
+	var preview struct {
+		Apply   bool     `json:"apply"`
+		Missing []string `json:"missing"`
+		Removed []string `json:"removed"`
+		Skipped []struct {
+			Path   string `json:"path"`
+			Reason string `json:"reason"`
+		} `json:"skipped"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if preview.Apply || !slices.Equal(preview.Missing, []string{staleIdle}) || len(preview.Removed) != 0 || len(preview.Skipped) != 1 || preview.Skipped[0].Path != staleBusy {
+		t.Fatalf("unexpected preview: %+v", preview)
+	}
+	paths, err := s.projectPaths()
+	if err != nil || !slices.Contains(paths, staleIdle) || s.projectShares[staleIdle] == nil {
+		t.Fatal("preview mutated projects or shares")
+	}
+
+	// Apply mode unshares only idle missing paths, skips in-use, preserves host files.
+	w = request(s, "POST", "/api/projects/prune-missing", s.origin, `{"apply":true}`, true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("apply status %d: %s", w.Code, w.Body.String())
+	}
+	var applied struct {
+		Apply   bool     `json:"apply"`
+		Missing []string `json:"missing"`
+		Removed []string `json:"removed"`
+		Skipped []struct {
+			Path   string `json:"path"`
+			Reason string `json:"reason"`
+		} `json:"skipped"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &applied); err != nil {
+		t.Fatal(err)
+	}
+	if !applied.Apply || !slices.Equal(applied.Removed, []string{staleIdle}) || len(applied.Skipped) != 1 || applied.Skipped[0].Path != staleBusy {
+		t.Fatalf("unexpected apply result: %+v", applied)
+	}
+	paths, err = s.projectPaths()
+	if err != nil || slices.Contains(paths, staleIdle) || !slices.Contains(paths, existing) || !slices.Contains(paths, staleBusy) {
+		t.Fatalf("unexpected grants after prune: %v %v", paths, err)
+	}
+	if s.projectShares[staleIdle] != nil || s.projectShares[existing] == nil || s.projectShares[staleBusy] == nil {
+		t.Fatal("unexpected share map after prune")
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "host-data" {
+		t.Fatal("prune touched host files")
+	}
+}

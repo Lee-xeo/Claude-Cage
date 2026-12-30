@@ -7,16 +7,35 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/workbench"
 )
 
-const closeOnDisconnectFlag = "--cage-close-on-disconnect"
+const (
+	closeOnDisconnectFlag = "--cage-close-on-disconnect"
+	temporaryShareFlag    = "--cage-temp-share"
+)
 
-// claudeHostOptions takes Cage's own option only as the first word after
-// `cage claude`. Every other word, including a literal "--" and anything
-// after it, is a Claude argument and reaches the guest unchanged.
+// claudeHostOptions takes Cage's own leading options after `cage claude`.
+// Each option is consumed at most once at the front; every other word,
+// including a literal "--" and anything after it, reaches the guest unchanged.
 func claudeHostOptions(args []string) (workbench.HostCLIOptions, []string) {
-	if len(args) > 0 && args[0] == closeOnDisconnectFlag {
-		return workbench.HostCLIOptions{CloseOnDisconnect: true}, args[1:]
+	var options workbench.HostCLIOptions
+	for len(args) > 0 {
+		switch args[0] {
+		case closeOnDisconnectFlag:
+			if options.CloseOnDisconnect {
+				return options, args
+			}
+			options.CloseOnDisconnect = true
+			args = args[1:]
+		case temporaryShareFlag:
+			if options.TemporaryShare {
+				return options, args
+			}
+			options.TemporaryShare = true
+			args = args[1:]
+		default:
+			return options, args
+		}
 	}
-	return workbench.HostCLIOptions{}, args
+	return options, args
 }
 
 // Only explicit Claude and named-account invocations may forward arguments

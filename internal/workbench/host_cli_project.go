@@ -66,6 +66,25 @@ func (s *Server) shareCLIProject(ctx context.Context, dir string) error {
 	return err
 }
 
+// Caller holds the environment operation lock. Shares dir only for the lifetime
+// of use (and any concurrent processes referencing it), without persisting to
+// projects.json.
+func (s *Server) shareTemporaryCLIProject(ctx context.Context, dir string, use *hostCLIUse) error {
+	s.account.mu.Lock()
+	authorized := s.mobileAuthorized(ctx)
+	s.account.mu.Unlock()
+	if !authorized {
+		return errMobileLocked
+	}
+	if err := s.ensureProjectShare(dir); err != nil {
+		return err
+	}
+	if !slices.Contains(use.extra, dir) {
+		use.extra = append(use.extra, dir)
+	}
+	return nil
+}
+
 func (s *Server) registerCLIUse(use *hostCLIUse) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -84,7 +103,7 @@ func (s *Server) releaseCLIUse(use *hostCLIUse) {
 	for _, path := range use.extra {
 		used := false
 		for other := range s.hostCLIUses {
-			if slices.Contains(other.extra, path) {
+			if slices.Contains(other.extra, path) || slices.Contains(other.folders, path) {
 				used = true
 				break
 			}
@@ -101,7 +120,19 @@ func (s *Server) releaseCLIUse(use *hostCLIUse) {
 	if err != nil {
 		return
 	}
-	s.detachProjectFolders(slices.DeleteFunc(unused, func(p string) bool { return slices.Contains(grants, p) }))
+	persisted := make(map[string]bool, len(grants))
+	for _, grant := range grants {
+		persisted[grant] = true
+	}
+	if groups, err := s.projectGroups(); err == nil {
+		for _, group := range groups {
+			persisted[group.Workspace] = true
+			for _, folder := range group.Folders {
+				persisted[folder] = true
+			}
+		}
+	}
+	s.detachProjectFolders(slices.DeleteFunc(unused, func(p string) bool { return persisted[p] }))
 }
 
 func (s *Server) releaseCLIProcess(use *hostCLIUse) {

@@ -88,3 +88,33 @@ func TestClaudeCloseOnDisconnectOption(t *testing.T) {
 		t.Fatal("overview does not document the option")
 	}
 }
+
+func TestClaudeTemporaryShareOption(t *testing.T) {
+	for _, tc := range []struct {
+		args, claude []string
+		close, temp  bool
+	}{
+		{[]string{temporaryShareFlag}, []string{}, false, true},
+		{[]string{temporaryShareFlag, "-p", "hi"}, []string{"-p", "hi"}, false, true},
+		{[]string{temporaryShareFlag, closeOnDisconnectFlag, "-p", "hi"}, []string{"-p", "hi"}, true, true},
+		{[]string{closeOnDisconnectFlag, temporaryShareFlag, "-c"}, []string{"-c"}, true, true},
+		{[]string{"-p", temporaryShareFlag}, []string{"-p", temporaryShareFlag}, false, false},
+		{[]string{"--", temporaryShareFlag}, []string{"--", temporaryShareFlag}, false, false},
+		{[]string{temporaryShareFlag, temporaryShareFlag}, []string{temporaryShareFlag}, false, true},
+		{[]string{temporaryShareFlag + "=1"}, []string{temporaryShareFlag + "=1"}, false, false},
+	} {
+		options, claude := claudeHostOptions(tc.args)
+		if options.CloseOnDisconnect != tc.close || options.TemporaryShare != tc.temp || !slices.Equal(claude, tc.claude) {
+			t.Errorf("%q -> %+v %q; want close=%v temp=%v %q", tc.args, options, claude, tc.close, tc.temp, tc.claude)
+		}
+	}
+	if got, named, err := cageArgs([]string{"claude", temporaryShareFlag, "-p", "hi"}); err != nil || named || len(got) != 4 {
+		t.Fatalf("routing: %q %v %v", got, named, err)
+	}
+	if got, named, err := cageArgs([]string{"prune-projects", "--apply"}); err != nil || named || !slices.Equal(got, []string{"prune-projects", "--apply"}) {
+		t.Fatalf("prune-projects routing: %q %v %v", got, named, err)
+	}
+	if !strings.Contains(help, temporaryShareFlag) || !strings.Contains(help, "prune-projects") {
+		t.Fatal("overview does not document temporary share or prune-projects")
+	}
+}

@@ -44,6 +44,9 @@ cage claude [args...]   Run Claude Code with the default account in the current
                    --cage-close-on-disconnect, given first, ends this interactive
                    session when the terminal disconnects instead of keeping it
                    for the workbench
+                   --cage-temp-share, given first, shares the current folder only
+                   for this invocation without adding it to saved projects and
+                   unshares it after the last process using it exits
 cage <name> [args...]   Use the named Cage account for this invocation.
                    Example: cage sarah -p "Review this project"
                    Project invocations share the current folder automatically.
@@ -58,6 +61,7 @@ cage account list  Show account numbers, stable IDs, names, Claude emails and st
 cage account use SELECTOR|auto    Set the shared default account or enable automatic allocation
 cage account run SELECTOR [--] ARGS   Use an account just for this invocation
 cage account rename SELECTOR NAME     Change the local name used by cage <name>
+cage prune-projects [--apply]  Preview or unshare saved projects whose host directory no longer exists
 cage restart       Restart the local Cage service and environment using the existing disk
                    Running tasks are interrupted.
 cage update [--check] [--yes]   Update the installed Cage application
@@ -266,7 +270,7 @@ func run() int {
 		}
 		return installTerminalCommand()
 	}
-	if namedAccount || slices.Contains([]string{"claude", "account", "start", "up", "status", "restart", "login"}, args[0]) || args[0] == "stop" && len(args) == 1 {
+	if namedAccount || slices.Contains([]string{"claude", "account", "prune-projects", "start", "up", "status", "restart", "login"}, args[0]) || args[0] == "stop" && len(args) == 1 {
 		action := args[0]
 		parameters := args[1:]
 		var options workbench.HostCLIOptions
@@ -275,7 +279,7 @@ func run() int {
 		} else if action == "claude" {
 			action = "run"
 			options, parameters = claudeHostOptions(parameters)
-		} else if action != "account" && action != "start" && action != "login" && len(args) != 1 {
+		} else if action != "account" && action != "prune-projects" && action != "start" && action != "login" && len(args) != 1 {
 			return fail(fmt.Errorf("usage: cage %s", action))
 		}
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -42,6 +42,9 @@ type hostCLIRequest struct {
 	// client goes away. Without it the session stays reconnectable from the
 	// workbench. Omitted when false so default requests are unchanged.
 	CloseOnDisconnect bool `json:",omitempty"`
+	// TemporaryShare shares an ungranted current directory only for the
+	// lifetime of this invocation, without saving it to projects.json.
+	TemporaryShare bool `json:",omitempty"`
 }
 
 type hostCLIEvent struct {
@@ -376,19 +379,32 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 			s.releaseCLIUse(use)
 		}
 	}()
+	temporaryRoot := false
 	if !global {
 		if project == "" {
-			if err = s.shareCLIProject(ctx, dir); err != nil {
-				return nil, err
+			if in.TemporaryShare {
+				if err = s.shareTemporaryCLIProject(ctx, dir, use); err != nil {
+					return nil, err
+				}
+				project = dir
+				temporaryRoot = true
+			} else {
+				if err = s.shareCLIProject(ctx, dir); err != nil {
+					return nil, err
+				}
+				project = dir
 			}
-			project = dir
 		} else if _, err = s.connectProject(project, false); err != nil {
 			return nil, err
 		}
 		use.workspace = project
-		use.folders, err = s.projectFolders(project)
-		if err != nil {
-			return nil, err
+		if temporaryRoot {
+			use.folders = []string{project}
+		} else {
+			use.folders, err = s.projectFolders(project)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	args := in.Args
@@ -465,8 +481,8 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 		return nil, err
 	}
 	published = true
-	// A single-use account does not become the project's next automatic pick.
-	if !explicit && account.ID != "" {
+	// A single-use account or temporary directory does not become a saved project pick.
+	if !explicit && !temporaryRoot && account.ID != "" {
 		s.noteClaudeSelection(account.ID, project)
 	}
 	return p, nil

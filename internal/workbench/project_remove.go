@@ -105,6 +105,141 @@ func (s *Server) removeProject(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, map[string]string{"workspace": s.workspace()})
 }
 
+type skippedMissingProject struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+type pruneMissingProjectsResponse struct {
+	Apply   bool                    `json:"apply"`
+	Missing []string                `json:"missing"`
+	Removed []string                `json:"removed"`
+	Skipped []skippedMissingProject `json:"skipped"`
+}
+
+// pruneMissingProjects previews or batch-unshares persistent projects whose
+// host directory no longer exists, skipping any project still in use and never
+// touching host files.
+func (s *Server) pruneMissingProjects(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Apply bool `json:"apply"`
+	}
+	if !readJSON(w, r, &input) {
+		return
+	}
+	if !s.op.TryLock() {
+		http.Error(w, "另一个操作仍在进行，请稍候", http.StatusConflict)
+		return
+	}
+	defer s.op.Unlock()
+	s.mu.Lock()
+	closing, ready, preferences := s.closing, s.ready, s.preferences
+	s.mu.Unlock()
+	if closing || s.busy() {
+		http.Error(w, "环境正在处理其他操作，请稍后重试", http.StatusConflict)
+		return
+	}
+	if !ready {
+		running, err := controllerVMState(s.profile)
+		if err != nil || running {
+			http.Error(w, "环境仍在运行或运行状态无法确认。请恢复连接，或保存工作并停止环境后再移除项目。", http.StatusConflict)
+			return
+		}
+	}
+	projects, err := s.projectPaths()
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	var missing []string
+	var detachFolders []string
+	skipped := make([]skippedMissingProject, 0)
+	for _, path := range projects {
+		if path == "" || isClientMountPath(path) {
+			continue
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			continue
+		}
+		folders, err := s.projectFolders(path)
+		if err != nil {
+			requestError(w, err)
+			return
+		}
+		allMissing := true
+		for _, folder := range folders {
+			if _, err := os.Stat(folder); !os.IsNotExist(err) {
+				allMissing = false
+				break
+			}
+		}
+		if !allMissing {
+			continue
+		}
+		if err := s.checkProjectFoldersIdle(r.Context(), folders, ready); err != nil {
+			skipped = append(skipped, skippedMissingProject{Path: path, Reason: err.Error()})
+			continue
+		}
+		missing = append(missing, path)
+		for _, folder := range folders {
+			if !slices.Contains(detachFolders, folder) {
+				detachFolders = append(detachFolders, folder)
+			}
+		}
+	}
+	var removed []string
+	if input.Apply && len(missing) > 0 {
+		var saved sharedProjects
+		filename := filepath.Join(s.profile, "projects.json")
+		data, err := os.ReadFile(filename)
+		if err == nil {
+			err = json.Unmarshal(data, &saved)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			requestError(w, err)
+			return
+		}
+		if slices.Contains(detachFolders, preferences.Workspace) {
+			if !slices.Contains(saved.Paths, preferences.Workspace) {
+				saved.Paths = append(saved.Paths, preferences.Workspace)
+				if err = writePrivate(filename, saved); err != nil {
+					requestError(w, err)
+					return
+				}
+			}
+			preferences.Workspace = ""
+			for _, project := range projects {
+				if !slices.Contains(detachFolders, project) && !isClientMountPath(project) {
+					preferences.Workspace = project
+					break
+				}
+			}
+			if err = writePrivate(filepath.Join(s.profile, "workbench.json"), preferences); err != nil {
+				requestError(w, err)
+				return
+			}
+			s.mu.Lock()
+			s.preferences.Workspace = preferences.Workspace
+			s.mu.Unlock()
+		}
+		deleteProject := func(value string) bool { return slices.Contains(detachFolders, value) }
+		saved.Paths = slices.DeleteFunc(saved.Paths, deleteProject)
+		saved.Groups = slices.DeleteFunc(saved.Groups, func(g projectGroup) bool { return slices.Contains(detachFolders, g.Workspace) })
+		if err = writePrivate(filename, saved); err != nil {
+			requestError(w, err)
+			return
+		}
+		s.detachProjectFolders(detachFolders)
+		removed = missing
+	}
+	jsonReply(w, pruneMissingProjectsResponse{
+		Apply:   input.Apply,
+		Missing: nonNil(missing),
+		Removed: nonNil(removed),
+		Skipped: skipped,
+	})
+}
+
 func (s *Server) checkProjectFoldersIdle(ctx context.Context, folders []string, ready bool) error {
 	if len(folders) == 0 {
 		return nil
