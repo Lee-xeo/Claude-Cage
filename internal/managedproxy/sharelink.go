@@ -7,11 +7,16 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
+
+const maxShareLinkChainDepth = 8
+
+var errShareLinkChainInvalid = errors.New("代理链依赖的中转分享链接无效或暂不支持")
 
 // shareLinkNodes converts a share-link subscription into Mihomo proxy maps.
 // The body is either newline-separated links or the same text in Base64, as
@@ -25,23 +30,96 @@ func shareLinkNodes(data []byte) (nodes []map[string]any, reasons []string, ok b
 	if !ok {
 		return nil, nil, false
 	}
+	seen := map[string]map[string]any{}
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		p, err := parseShareLink(line)
+		expanded, err := expandShareLink(line, 0)
 		if err != nil {
 			// Keep the entry so the import report counts it; only the protocol
-			// and a name taken from the fragment are shown.
-			p = map[string]any{"name": shareLinkName(line), "type": shareLinkScheme(line)}
+			// and a name taken from the fragment or remarks are shown.
+			p := map[string]any{"name": shareLinkName(line), "type": shareLinkScheme(line)}
+			nodes = append(nodes, p)
 			reasons = append(reasons, err.Error())
-		} else {
+			continue
+		}
+		// Embedded relay hops precede the exit node; identical embedded relays
+		// already present in the same import batch are emitted once.
+		for _, relay := range expanded[:len(expanded)-1] {
+			name, _ := relay["name"].(string)
+			if prev, exists := seen[name]; exists && reflect.DeepEqual(prev, relay) {
+				continue
+			}
+			if _, exists := seen[name]; !exists {
+				seen[name] = relay
+			}
+			nodes = append(nodes, relay)
 			reasons = append(reasons, "")
 		}
-		nodes = append(nodes, p)
+		leaf := expanded[len(expanded)-1]
+		if name, _ := leaf["name"].(string); name != "" {
+			if _, exists := seen[name]; !exists {
+				seen[name] = leaf
+			}
+		}
+		nodes = append(nodes, leaf)
+		reasons = append(reasons, "")
 	}
 	return nodes, reasons, len(nodes) > 0
+}
+
+func expandShareLink(line string, depth int) ([]map[string]any, error) {
+	if depth > maxShareLinkChainDepth {
+		return nil, errShareLinkChainInvalid
+	}
+	p, err := parseShareLink(line)
+	if err != nil {
+		return nil, err
+	}
+	dialer, _ := p["dialer-proxy"].(string)
+	relayLine, embedded := embeddedShareLink(dialer)
+	if !embedded {
+		return []map[string]any{p}, nil
+	}
+	relays, err := expandShareLink(relayLine, depth+1)
+	if err != nil {
+		return nil, errShareLinkChainInvalid
+	}
+	relayName, _ := relays[len(relays)-1]["name"].(string)
+	if strings.TrimSpace(relayName) == "" {
+		return nil, errShareLinkChainInvalid
+	}
+	p["dialer-proxy"] = relayName
+	return append(relays, p), nil
+}
+
+func looksLikeSingleShareLink(line string) bool {
+	if strings.ContainsAny(line, "\r\n") {
+		return false
+	}
+	scheme, rest, ok := strings.Cut(line, "://")
+	return ok && rest != "" && scheme != "" && !strings.ContainsAny(scheme, " \t:/")
+}
+
+func embeddedShareLink(value string) (string, bool) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return "", false
+	}
+	if looksLikeSingleShareLink(trimmed) {
+		return trimmed, true
+	}
+	if !strings.ContainsAny(trimmed, " \t:/?#") {
+		if decoded, ok := decodeBase64(trimmed); ok {
+			decoded = strings.TrimSpace(decoded)
+			if looksLikeSingleShareLink(decoded) {
+				return decoded, true
+			}
+		}
+	}
+	return "", false
 }
 
 // shareLinkText returns the decoded link list when every non-empty line looks
@@ -115,6 +193,10 @@ var errShareLinkMASQUE = errors.New("MASQUE 分享链接暂不支持：随附 Mi
 
 func parseShareLink(line string) (map[string]any, error) {
 	switch shareLinkScheme(line) {
+	case "http":
+		return parseShadowrocketHTTP(line, false)
+	case "https":
+		return parseShadowrocketHTTP(line, true)
 	case "socks":
 		return parseShadowrocketSOCKS(line)
 	case "trojan":
@@ -246,6 +328,9 @@ func parseTrojanLink(line string) (map[string]any, error) {
 	if err := applyTransport(p, q.Get("type"), q.Get("path"), q.Get("host"), q.Get("serviceName"), q.Get("headerType")); err != nil {
 		return nil, err
 	}
+	if err := applyShareLinkDialer(p, q); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -295,6 +380,9 @@ func parseVLESSLink(line string) (map[string]any, error) {
 		p["skip-cert-verify"] = true
 	}
 	if err := applyTransport(p, q.Get("type"), q.Get("path"), q.Get("host"), q.Get("serviceName"), q.Get("headerType")); err != nil {
+		return nil, err
+	}
+	if err := applyShareLinkDialer(p, q); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -395,6 +483,24 @@ var errShadowrocketParam = errors.New("Shadowrocket 分享链接含有暂不支�
 var shadowrocketParams = map[string]bool{
 	"remarks": true, "obfs": true, "obfsParam": true, "path": true, "tls": true, "peer": true,
 	"allowInsecure": true, "alpn": true, "fp": true, "fingerprint": true, "udp": true, "tfo": true, "mux": true, "xtls": true,
+	"chain": true, "dialer-proxy": true,
+}
+
+func applyShareLinkDialer(p map[string]any, q url.Values) error {
+	return applyShareLinkDialerValues(p, q.Get("chain"), q.Get("dialer-proxy"))
+}
+
+func applyShareLinkDialerValues(p map[string]any, rawChain, rawDialer string) error {
+	chain := strings.TrimSpace(rawChain)
+	dialer := strings.TrimSpace(rawDialer)
+	if chain != "" && dialer != "" && chain != dialer {
+		return errors.New("节点字段 chain/dialer-proxy 存在重复写法，请仅保留一种")
+	}
+	if dialer == "" {
+		dialer = chain
+	}
+	setString(p, "dialer-proxy", dialer)
+	return nil
 }
 
 // shadowrocketLink is the scheme://Base64(method:id@server:port)?params form
@@ -522,6 +628,9 @@ func (l *shadowrocketLink) apply(allowHTTP bool) error {
 	if flags["tfo"] {
 		p["tfo"] = true
 	}
+	if err := applyShareLinkDialer(p, q); err != nil {
+		return err
+	}
 	path, host := q.Get("path"), q.Get("obfsParam")
 	// Newer Shadowrocket versions may write obfsParam as a JSON header map;
 	// only a plain host name is mapped.
@@ -554,6 +663,127 @@ func (l *shadowrocketLink) apply(allowHTTP bool) error {
 	return errShareLinkTransport
 }
 
+// Only the full Base64([username:password@]host:port) form identifies the
+// supported Shadowrocket HTTP/HTTPS proxy format. Ordinary web URLs are never
+// treated as proxy nodes.
+func parseShadowrocketHTTP(line string, httpsScheme bool) (map[string]any, error) {
+	_, rest, _ := strings.Cut(line, "://")
+	rest, fragment, _ := strings.Cut(rest, "#")
+	encoded, rawQuery, _ := strings.Cut(rest, "?")
+	encoded = strings.TrimSuffix(encoded, "/")
+	if encoded == "" || strings.ContainsAny(encoded, ".:@/?# \t\r\n") {
+		return nil, errShareLinkUnsupported
+	}
+	decoded, ok := decodeBase64(encoded)
+	if !ok {
+		return nil, errShareLinkUnsupported
+	}
+	username, password, hostport := "", "", decoded
+	if at := strings.LastIndexByte(decoded, '@'); at >= 0 {
+		userinfo := decoded[:at]
+		hostport = decoded[at+1:]
+		if userinfo != "" && userinfo != ":" {
+			u, pw, hasColon := strings.Cut(userinfo, ":")
+			if !hasColon || u == "" || pw == "" {
+				return nil, errShareLinkInvalid
+			}
+			username, password = u, pw
+		}
+	}
+	host, portText, err := net.SplitHostPort(hostport)
+	port, portErr := strconv.Atoi(portText)
+	if err != nil || portErr != nil || port < 1 || port > 65535 || host == "" || strings.ContainsAny(host, "@/?# \t\r\n") {
+		return nil, errShareLinkInvalid
+	}
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, errShareLinkInvalid
+	}
+	for k, v := range q {
+		if len(v) != 1 {
+			return nil, errShadowrocketParam
+		}
+		switch k {
+		case "remarks", "tls", "peer", "sni", "allowInsecure", "alpn", "fp", "fingerprint", "tfo", "udp", "obfs", "chain", "dialer-proxy":
+		default:
+			return nil, errShadowrocketParam
+		}
+	}
+	if obfs := q.Get("obfs"); obfs != "" && obfs != "none" {
+		return nil, errShareLinkTransport
+	}
+	tlsFlag, valid := linkBool(q.Get("tls"))
+	if !valid {
+		return nil, errShadowrocketParam
+	}
+	if httpsScheme && q.Has("tls") && q.Get("tls") != "" && !tlsFlag {
+		return nil, errShadowrocketParam
+	}
+	useTLS := httpsScheme || tlsFlag
+	allowInsecure, valid := linkBool(q.Get("allowInsecure"))
+	if !valid {
+		return nil, errShadowrocketParam
+	}
+	udp, valid := linkBool(q.Get("udp"))
+	if !valid {
+		return nil, errShadowrocketParam
+	}
+	tfo, valid := linkBool(q.Get("tfo"))
+	if !valid {
+		return nil, errShadowrocketParam
+	}
+	sni := strings.TrimSpace(q.Get("sni"))
+	peer := strings.TrimSpace(q.Get("peer"))
+	if sni != "" && peer != "" && sni != peer {
+		return nil, errors.New("节点字段 sni/peer 存在重复写法，请仅保留一种")
+	}
+	if sni == "" {
+		sni = peer
+	}
+	fp := strings.TrimSpace(q.Get("fp"))
+	if alias := strings.TrimSpace(q.Get("fingerprint")); alias != "" {
+		if fp != "" && fp != alias {
+			return nil, errors.New("节点字段 fp/fingerprint 存在重复写法，请仅保留一种")
+		}
+		fp = alias
+	}
+	name := ""
+	if n, err := url.PathUnescape(fragment); err == nil {
+		name = strings.TrimSpace(n)
+	}
+	if name == "" {
+		name = strings.TrimSpace(q.Get("remarks"))
+	}
+	if name == "" {
+		name = "http " + net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	p := map[string]any{"name": name, "type": "http", "server": host, "port": port}
+	if username != "" {
+		p["username"], p["password"] = username, password
+	}
+	if useTLS {
+		p["tls"] = true
+		setString(p, "sni", sni)
+		if allowInsecure {
+			p["skip-cert-verify"] = true
+		}
+		if alpn := commaList(q.Get("alpn")); len(alpn) > 0 {
+			p["alpn"] = alpn
+		}
+		setString(p, "client-fingerprint", fp)
+	}
+	if udp {
+		p["udp"] = true
+	}
+	if tfo {
+		p["tfo"] = true
+	}
+	if err := applyShareLinkDialer(p, q); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
 // Only the full Base64(username:password@host:port) form identifies the
 // supported Shadowrocket format. Do not guess the meaning of other socks URLs.
 func parseShadowrocketSOCKS(line string) (map[string]any, error) {
@@ -565,7 +795,7 @@ func parseShadowrocketSOCKS(line string) (map[string]any, error) {
 		return nil, errShareLinkUnsupported
 	}
 	for key := range l.q {
-		if key != "remarks" && key != "udp" {
+		if key != "remarks" && key != "udp" && key != "chain" && key != "dialer-proxy" {
 			return nil, errShadowrocketParam
 		}
 	}
@@ -574,6 +804,9 @@ func parseShadowrocketSOCKS(line string) (map[string]any, error) {
 		return nil, errShadowrocketParam
 	}
 	l.p["username"], l.p["password"], l.p["udp"] = l.method, l.id, udp
+	if err := applyShareLinkDialer(l.p, l.q); err != nil {
+		return nil, err
+	}
 	return l.p, nil
 }
 
@@ -703,6 +936,14 @@ func parseShadowsocksLink(line string) (map[string]any, error) {
 			return nil, errors.New("Shadowsocks 分享链接的插件暂不支持；请改用 Clash/Mihomo YAML")
 		}
 	}
+	chain, chainErr := rawQueryValue(u.RawQuery, "chain")
+	dialer, dialerErr := rawQueryValue(u.RawQuery, "dialer-proxy")
+	if chainErr != nil || dialerErr != nil {
+		return nil, errShareLinkInvalid
+	}
+	if err := applyShareLinkDialerValues(p, chain, dialer); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -772,6 +1013,9 @@ func parseHysteria2Link(line string) (map[string]any, error) {
 	}
 	setString(p, "mport", q.Get("mport"))
 	setString(p, "pinSHA256", q.Get("pinSHA256"))
+	if err := applyShareLinkDialer(p, q); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -840,6 +1084,9 @@ func parseTUICLink(line string) (map[string]any, error) {
 	if truthy(q.Get("allow_insecure")) || truthy(q.Get("insecure")) {
 		p["skip-cert-verify"] = true
 	}
+	if err := applyShareLinkDialer(p, q); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -861,6 +1108,9 @@ func parseAnyTLSLink(line string) (map[string]any, error) {
 	}
 	if truthy(q.Get("insecure")) || truthy(q.Get("allowInsecure")) {
 		p["skip-cert-verify"] = true
+	}
+	if err := applyShareLinkDialer(p, q); err != nil {
+		return nil, err
 	}
 	return p, nil
 }
