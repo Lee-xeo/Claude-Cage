@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 	"github.com/Lee-xeo/Claude-Cage/internal/storagepath"
 )
@@ -24,7 +26,41 @@ type hostCLIUse struct {
 	workspace   string
 	folders     []string
 	extra       []string
+	scope       string
 	cancel      context.CancelFunc
+}
+
+type hostToolScope struct {
+	workspace string
+	folders   []string
+	extra     []string
+}
+
+func (s *Server) registerHostToolScope(workspace string, folders, extra []string) (string, error) {
+	token, err := hostbridge.NewToken()
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hostToolScopes == nil {
+		s.hostToolScopes = make(map[string]*hostToolScope)
+	}
+	s.hostToolScopes[token] = &hostToolScope{
+		workspace: workspace,
+		folders:   slices.Clone(folders),
+		extra:     slices.Clone(extra),
+	}
+	return token, nil
+}
+
+func (s *Server) unregisterHostToolScope(token string) {
+	if token == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.hostToolScopes, token)
+	s.mu.Unlock()
 }
 
 func nativeCLIProfile(account claudeSelection) string {
@@ -353,6 +389,121 @@ func (s *Server) checkCLIHostProject(dir string) error {
 		}
 	}
 	return nil
+}
+
+var (
+	errHostToolScopeDenied  = errors.New("当前终端会话无权访问此项目目录，请在对应项目中执行。")
+	errHostToolScopeInvalid = errors.New("当前终端会话作用域无效或已结束，请在对应项目中重试。")
+	errHostToolScopeRevoked = errors.New("当前终端所属项目的共享授权已取消，请在有效项目中重新打开终端。")
+)
+
+type resolvedHostToolScope struct {
+	workspace    string
+	profile      string
+	folders      []string
+	extra        []string
+	fromTerminal bool
+}
+
+func (s *Server) resolveHostToolScopeLocked(scope string) (resolvedHostToolScope, error) {
+	for use := range s.hostCLIUses {
+		if use.scope != "" && subtle.ConstantTimeCompare([]byte(use.scope), []byte(scope)) == 1 {
+			if use.workspace != "" {
+				if _, shared := s.projectShares[use.workspace]; !shared {
+					return resolvedHostToolScope{}, errHostToolScopeRevoked
+				}
+			}
+			return resolvedHostToolScope{
+				workspace: use.workspace,
+				profile:   use.profile,
+				folders:   use.folders,
+				extra:     use.extra,
+			}, nil
+		}
+	}
+	for token, entry := range s.hostToolScopes {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(scope)) == 1 {
+			if entry.workspace != "" {
+				if _, shared := s.projectShares[entry.workspace]; !shared {
+					return resolvedHostToolScope{}, errHostToolScopeRevoked
+				}
+			}
+			return resolvedHostToolScope{
+				workspace:    entry.workspace,
+				folders:      entry.folders,
+				extra:        entry.extra,
+				fromTerminal: true,
+			}, nil
+		}
+	}
+	return resolvedHostToolScope{}, errHostToolScopeInvalid
+}
+
+// checkHostToolScopeContext validates the calling terminal's session scope
+// when present, refusing expired/unknown scopes and terminals whose bound
+// project share has been revoked. Legacy unscoped callers pass through.
+func (s *Server) checkHostToolScopeContext(ctx context.Context) error {
+	scope := hostbridge.ClientScopeFromContext(ctx)
+	if scope == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.resolveHostToolScopeLocked(scope)
+	return err
+}
+
+// checkCLIHostProjectContext binds project checks to the calling terminal's
+// session scope token when supplied by the guest MCP relay, allowing multiple
+// projects' terminals to invoke host tools in parallel without weakening
+// isolation for unscoped or unknown callers.
+func (s *Server) checkCLIHostProjectContext(ctx context.Context, dir string) error {
+	scope := hostbridge.ClientScopeFromContext(ctx)
+	if scope == "" {
+		return s.checkCLIHostProject(dir)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	resolved, err := s.resolveHostToolScopeLocked(scope)
+	if err != nil {
+		return err
+	}
+	if resolved.workspace == "" && resolved.profile == "" {
+		return nil
+	}
+	target := dir
+	if target == "" && resolved.fromTerminal && s.clientWorkspace == "" && s.preferences.Workspace != "" {
+		target = s.preferences.Workspace
+	}
+	if target != "" && (slices.Contains(resolved.folders, target) || slices.Contains(resolved.extra, target)) {
+		if _, shared := s.projectShares[target]; !shared {
+			return errHostToolScopeRevoked
+		}
+		return nil
+	}
+	return errHostToolScopeDenied
+}
+
+// hostActiveProjectDirFor resolves the default working directory for an MCP
+// tool call, preferring the calling terminal session's bound project workspace
+// when a valid client scope token is present. Unlike legacy unscoped callers,
+// a scoped caller whose session has ended or whose project share was revoked
+// returns an explicit error instead of falling back to another project or home.
+func (s *Server) hostActiveProjectDirFor(ctx context.Context) (string, error) {
+	scope := hostbridge.ClientScopeFromContext(ctx)
+	if scope == "" {
+		return s.hostActiveProjectDir(), nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	resolved, err := s.resolveHostToolScopeLocked(scope)
+	if err != nil {
+		return "", err
+	}
+	if resolved.workspace != "" {
+		return resolved.workspace, nil
+	}
+	return "", nil
 }
 
 // PTYs are counted by terminalManager. A pipe has no visible tab, but still

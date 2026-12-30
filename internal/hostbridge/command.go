@@ -46,14 +46,15 @@ const (
 // Jobs, if set, lets a command run in the background: the call returns at
 // once and the caller reads the outcome later. Without it every call waits.
 type Command struct {
-	Dirs          func() []string
-	MapDir        func(string) string
-	Approve       func(context.Context, CommandRequest) error
-	ApproveFile   func(context.Context, FileRequest) error
-	Jobs          *Jobs
-	AllowAnyDir   bool
-	ProtectedDirs func() []string
-	DefaultDir    func() string
+	Dirs              func() []string
+	MapDir            func(string) string
+	Approve           func(context.Context, CommandRequest) error
+	ApproveFile       func(context.Context, FileRequest) error
+	Jobs              *Jobs
+	AllowAnyDir       bool
+	ProtectedDirs     func() []string
+	DefaultDir        func() string
+	DefaultDirContext func(context.Context) (string, error)
 }
 
 // CommandRequest is one command awaiting approval. Dir is the directory it
@@ -223,7 +224,7 @@ func (c Command) run(ctx context.Context, in commandInput) (commandOutput, error
 	if err != nil {
 		return commandOutput{}, err
 	}
-	dir, project, err := c.resolveDir(in.Dir)
+	dir, project, err := c.resolveDirContext(ctx, in.Dir)
 	if err != nil {
 		return commandOutput{}, err
 	}
@@ -360,8 +361,20 @@ func execute(ctx context.Context, command, shell, dir, stdin string, extraEnv ma
 // Dirs are refused; when AllowAnyDir is true, any existing directory outside
 // ProtectedDirs is accepted and an omitted directory uses fallbackBaseDir.
 func (c Command) resolveDir(requested string) (dir, project string, err error) {
+	return c.resolveDirContext(context.Background(), requested)
+}
+
+func (c Command) resolveDirContext(ctx context.Context, requested string) (dir, project string, err error) {
 	if c.AllowAnyDir {
-		return c.resolveFilePath(requested, true, true)
+		return c.resolveFilePathContext(ctx, requested, true, true)
+	}
+	var defaultDir string
+	if c.DefaultDirContext != nil {
+		defaultDir, err = c.DefaultDirContext(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		defaultDir = strings.TrimSpace(defaultDir)
 	}
 	var dirs []string
 	if c.Dirs != nil {
@@ -371,7 +384,11 @@ func (c Command) resolveDir(requested string) (dir, project string, err error) {
 		return "", "", errors.New("no project directory is available")
 	}
 	if requested == "" {
-		requested = dirs[0]
+		if defaultDir != "" {
+			requested = defaultDir
+		} else {
+			requested = dirs[0]
+		}
 	} else {
 		requested, err = expandHomePath(requested)
 		if err != nil {

@@ -491,3 +491,133 @@ func TestCommandReportsSurvivingHostProcess(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 }
+
+func TestBridgeClientScopeHeaderPropagation(t *testing.T) {
+	dirA, dirB := t.TempDir(), t.TempDir()
+	realA, _ := filepath.EvalSymlinks(dirA)
+	realB, _ := filepath.EvalSymlinks(dirB)
+	token, err := NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var approvedScope, approvedDir string
+	bridge, err := Start(token, Command{
+		AllowAnyDir: true,
+		Dirs:        func() []string { return []string{dirA, dirB} },
+		DefaultDir:  func() string { return dirA },
+		DefaultDirContext: func(ctx context.Context) (string, error) {
+			switch ClientScopeFromContext(ctx) {
+			case "scope-a":
+				return dirA, nil
+			case "scope-b":
+				return dirB, nil
+			default:
+				return dirA, nil
+			}
+		},
+		Approve: func(ctx context.Context, req CommandRequest) error {
+			approvedScope = ClientScopeFromContext(ctx)
+			approvedDir = req.Dir
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+
+	// Invalid scope header must be rejected with 400.
+	badReq, _ := http.NewRequest(http.MethodPost, "http://"+bridge.Addr(), strings.NewReader(`{}`))
+	badReq.Header.Set("Authorization", "Bearer "+token)
+	badReq.Header.Set(ClientScopeHeader, "bad scope with space")
+	resp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed client scope status = %d, want 400", resp.StatusCode)
+	}
+
+	ctx := context.Background()
+	sessionB, err := bridge.connectWithScope(ctx, token, "scope-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessionB.Close()
+	res, err := sessionB.CallTool(ctx, &mcp.CallToolParams{Name: "run_command", Arguments: commandInput{Command: "echo ok"}})
+	if err != nil || res.IsError {
+		t.Fatalf("scoped call failed: err=%v res=%+v", err, res)
+	}
+	if approvedScope != "scope-b" || approvedDir != realB {
+		t.Fatalf("scope/dir = %q/%q, want scope-b/%q (dirA=%q)", approvedScope, approvedDir, realB, realA)
+	}
+}
+
+func TestCommandAndFilesRejectRevokedScopeInsteadOfFallingBack(t *testing.T) {
+	dirA, dirB := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(dirA, "note.txt"), []byte("from-a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "note.txt"), []byte("from-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	revokedErr := errors.New("project share revoked")
+	cmd := Command{
+		AllowAnyDir: true,
+		Dirs:        func() []string { return []string{dirB} },
+		DefaultDir:  func() string { return dirB },
+		DefaultDirContext: func(ctx context.Context) (string, error) {
+			switch ClientScopeFromContext(ctx) {
+			case "":
+				return dirB, nil
+			case "scope-a":
+				return "", revokedErr
+			case "scope-b":
+				return dirB, nil
+			default:
+				return "", errors.New("invalid scope")
+			}
+		},
+	}
+
+	ctxA := WithClientScope(context.Background(), "scope-a")
+	ctxB := WithClientScope(context.Background(), "scope-b")
+	ctxLegacy := context.Background()
+
+	// Revoked scope A must be explicitly rejected for omitted, relative, and explicit paths.
+	if _, err := cmd.run(ctxA, commandInput{Command: "echo a"}); !errors.Is(err, revokedErr) {
+		t.Fatalf("omitted-dir run_command for revoked scope = %v, want %v", err, revokedErr)
+	}
+	if _, err := cmd.run(ctxA, commandInput{Command: "echo a", Dir: "."}); !errors.Is(err, revokedErr) {
+		t.Fatalf("relative-dir run_command for revoked scope = %v, want %v", err, revokedErr)
+	}
+	if _, err := cmd.run(ctxA, commandInput{Command: "echo a", Dir: dirB}); !errors.Is(err, revokedErr) {
+		t.Fatalf("explicit-dir run_command for revoked scope = %v, want %v", err, revokedErr)
+	}
+	if _, err := cmd.readLocalFile(ctxA, readLocalFileInput{Path: "note.txt"}); !errors.Is(err, revokedErr) {
+		t.Fatalf("relative read_local_file for revoked scope = %v, want %v", err, revokedErr)
+	}
+	if _, err := cmd.writeLocalFile(ctxA, writeLocalFileInput{Path: "out.txt", Content: "x"}); !errors.Is(err, revokedErr) {
+		t.Fatalf("relative write_local_file for revoked scope = %v, want %v", err, revokedErr)
+	}
+	if _, err := cmd.editLocalFile(ctxA, editLocalFileInput{Path: "note.txt", OldText: "from", NewText: "to"}); !errors.Is(err, revokedErr) {
+		t.Fatalf("relative edit_local_file for revoked scope = %v, want %v", err, revokedErr)
+	}
+	if _, err := cmd.listLocalDir(ctxA, listLocalDirInput{}); !errors.Is(err, revokedErr) {
+		t.Fatalf("default list_local_dir for revoked scope = %v, want %v", err, revokedErr)
+	}
+	if _, err := cmd.searchLocalFiles(ctxA, searchLocalFilesInput{Query: "from"}); !errors.Is(err, revokedErr) {
+		t.Fatalf("default search_local_files for revoked scope = %v, want %v", err, revokedErr)
+	}
+
+	// Scope B and legacy unscoped callers continue resolving to dirB normally.
+	outB, err := cmd.readLocalFile(ctxB, readLocalFileInput{Path: "note.txt"})
+	if err != nil || outB.Content != "from-b" {
+		t.Fatalf("scope B read = %+v, err=%v", outB, err)
+	}
+	outLegacy, err := cmd.readLocalFile(ctxLegacy, readLocalFileInput{Path: "note.txt"})
+	if err != nil || outLegacy.Content != "from-b" {
+		t.Fatalf("legacy unscoped read = %+v, err=%v", outLegacy, err)
+	}
+}

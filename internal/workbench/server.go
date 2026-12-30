@@ -113,6 +113,7 @@ type Server struct {
 	baseShare                                        *projectShare
 	projectShares                                    map[string]*projectShare
 	hostCLIUses                                      map[*hostCLIUse]bool
+	hostToolScopes                                   map[string]*hostToolScope
 	hostCLIBrowser                                   hostCLIFocus
 	localBrowser                                     *localBrowser // protected by hostPagesMu
 	hostPagesMu                                      sync.Mutex    // serialize page startup with plugin changes; lock after op (if needed), before mu

@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 )
 
 const hostCLIHeader = "X-Cage-Local-CLI"
@@ -398,6 +399,11 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 			return nil, err
 		}
 	}
+	if scopeToken, scopeErr := hostbridge.NewToken(); scopeErr != nil {
+		return nil, scopeErr
+	} else {
+		use.scope = scopeToken
+	}
 	prefix, err := claudeProfileArgs("native", account)
 	if err != nil {
 		return nil, err
@@ -405,6 +411,9 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 	script := "exec " + shellescape.QuoteCommand(append(prefix, args...))
 	if in.TrueColor {
 		script = "COLORTERM=truecolor " + script
+	}
+	if use.scope != "" {
+		script = "export MCP_CLIENT_SCOPE=" + shellescape.Quote(use.scope) + " && " + script
 	}
 	if cwd == "" {
 		script = "cd \"$HOME\" && " + script

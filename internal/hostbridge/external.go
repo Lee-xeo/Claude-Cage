@@ -246,10 +246,11 @@ type External struct {
 	Manifest Manifest
 	Dir      string
 	// ProjectDir is substituted for ${PROJECT_DIR} in host plugin arguments.
-	ProjectDir    string
-	CheckProject  func(string) error
-	ProtectedDirs func() []string
-	Approve       func(context.Context, ToolRequest) error
+	ProjectDir          string
+	CheckProject        func(string) error
+	CheckProjectContext func(context.Context, string) error
+	ProtectedDirs       func() []string
+	Approve             func(context.Context, ToolRequest) error
 	// Env, if set, gives the variables added for the plugin's program on
 	// this computer, read again each time it starts.
 	Env func(context.Context) ([]string, error)
@@ -713,7 +714,7 @@ func (e *External) run(ctx context.Context, name string, arguments json.RawMessa
 	if session == nil {
 		return nil, errors.New("the extension is not running")
 	}
-	if err := e.checkModelProject(project, fromView); err != nil {
+	if err := e.checkModelProject(ctx, project, fromView); err != nil {
 		return nil, err
 	}
 	result, err := session.CallTool(ctx, params)
@@ -763,7 +764,7 @@ func (e *External) run(ctx context.Context, name string, arguments json.RawMessa
 	if projectPage && session != recovered {
 		return nil, ErrProjectRestarting
 	}
-	if err := e.checkModelProject(project, fromView); err != nil {
+	if err := e.checkModelProject(ctx, project, fromView); err != nil {
 		return nil, err
 	}
 	return session.CallTool(ctx, params)
@@ -802,7 +803,7 @@ func (e *External) getPrompt(ctx context.Context, name string, arguments map[str
 	if session == nil {
 		return nil, errors.New("the extension is not running")
 	}
-	if err := e.checkModelProject(project, false); err != nil {
+	if err := e.checkModelProject(ctx, project, false); err != nil {
 		return nil, err
 	}
 	result, err := session.GetPrompt(ctx, params)
@@ -828,7 +829,7 @@ func (e *External) getPrompt(ctx context.Context, name string, arguments map[str
 		if session == nil {
 			return nil, err
 		}
-		if err := e.checkModelProject(project, false); err != nil {
+		if err := e.checkModelProject(ctx, project, false); err != nil {
 			return nil, err
 		}
 		result, err = session.GetPrompt(ctx, params)
@@ -844,14 +845,20 @@ func (e *External) getPrompt(ctx context.Context, name string, arguments map[str
 
 // A program with a project argument is bound to the directory it started in.
 // The check uses the same snapshot as the session being called, even on retry.
-func (e *External) checkModelProject(dir string, fromView bool) error {
-	if fromView || e.CheckProject == nil || !e.UsesProjectDir() {
+func (e *External) checkModelProject(ctx context.Context, dir string, fromView bool) error {
+	if fromView || (e.CheckProjectContext == nil && e.CheckProject == nil) || !e.UsesProjectDir() {
 		return nil
 	}
 	if e.Spawn != nil {
 		dir = ""
 	} // The guest spawner owns its actual working directory.
-	if err := e.CheckProject(dir); err != nil {
+	var err error
+	if e.CheckProjectContext != nil {
+		err = e.CheckProjectContext(ctx, dir)
+	} else {
+		err = e.CheckProject(dir)
+	}
+	if err != nil {
 		return &RefusedError{err}
 	}
 	return nil
@@ -904,10 +911,11 @@ type LoadOptions struct {
 	Version string
 	// ProjectDir is the active project folder on this computer, substituted for
 	// ${PROJECT_DIR} in host plugin arguments.
-	ProjectDir    string
-	CheckProject  func(string) error
-	ProtectedDirs func() []string
-	Approve       func(context.Context, ToolRequest) error
+	ProjectDir          string
+	CheckProject        func(string) error
+	CheckProjectContext func(context.Context, string) error
+	ProtectedDirs       func() []string
+	Approve             func(context.Context, ToolRequest) error
 	// Env gives the variables from the user's settings for a plugin that
 	// runs on this computer; see External.Env.
 	Env func(ctx context.Context, manifest Manifest) ([]string, error)
@@ -964,7 +972,7 @@ func LoadPlugins(ctx context.Context, dir string, options LoadOptions) ([]*Exter
 		if options.Include != nil && !options.Include(manifest) {
 			continue
 		}
-		plugin := &External{Manifest: manifest, Dir: path, ProjectDir: options.ProjectDir, CheckProject: options.CheckProject, ProtectedDirs: options.ProtectedDirs, Approve: approve}
+		plugin := &External{Manifest: manifest, Dir: path, ProjectDir: options.ProjectDir, CheckProject: options.CheckProject, CheckProjectContext: options.CheckProjectContext, ProtectedDirs: options.ProtectedDirs, Approve: approve}
 		if manifest.Kind == KindGuest {
 			plugin.Spawn = func(ctx context.Context) (*exec.Cmd, error) { return options.Guest(ctx, manifest, path) }
 		} else if options.Env != nil {

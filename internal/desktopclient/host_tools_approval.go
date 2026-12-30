@@ -26,10 +26,12 @@ var HostCommandsPermissions = []string{"commands", "files"}
 // grants, for the built-in commands plugin, a legacy project grant, or one
 // external plugin, until the user takes it back.
 type HostApprovals struct {
-	CheckProject func(string) error
-	Ask          func(ctx context.Context, title, msg string) (desktop.Scope, bool)
-	UIAsk        func(ctx context.Context, req UIApprovalRequest) (desktop.Scope, bool)
-	RemoteAsk    func(ctx context.Context, prompt RemoteApprovalPrompt) (desktop.Scope, bool)
+	CheckProject        func(string) error
+	CheckProjectContext func(context.Context, string) error
+	CheckScope          func(context.Context) error
+	Ask                 func(ctx context.Context, title, msg string) (desktop.Scope, bool)
+	UIAsk               func(ctx context.Context, req UIApprovalRequest) (desktop.Scope, bool)
+	RemoteAsk           func(ctx context.Context, prompt RemoteApprovalPrompt) (desktop.Scope, bool)
 	// allowAnyDir enables computer-wide commands/files grants under
 	// plugin:commands instead of scoping grants per project.
 	AllowAnyDir bool
@@ -52,11 +54,30 @@ func NewHostApprovals() *HostApprovals {
 	return &HostApprovals{Ask: desktop.AskScope, allowed: map[string]bool{}, Unasked: map[string]bool{}, NeverAlways: map[string]bool{}}
 }
 
+func (a *HostApprovals) checkProject(ctx context.Context, project string) error {
+	if a.CheckProjectContext != nil {
+		return a.CheckProjectContext(ctx, project)
+	}
+	if a.CheckProject != nil {
+		return a.CheckProject(project)
+	}
+	return nil
+}
+
+func (a *HostApprovals) checkScope(ctx context.Context) error {
+	if a.CheckScope != nil {
+		return a.CheckScope(ctx)
+	}
+	return nil
+}
+
 func (a *HostApprovals) Approve(ctx context.Context, request hostbridge.CommandRequest) error {
-	if !a.AllowAnyDir && a.CheckProject != nil {
-		if err := a.CheckProject(request.Project); err != nil {
+	if a.AllowAnyDir {
+		if err := a.checkScope(ctx); err != nil {
 			return err
 		}
+	} else if err := a.checkProject(ctx, request.Project); err != nil {
+		return err
 	}
 	// If already granted (whole commands plugin or legacy project grant), skip
 	// the dialog-displayability limit so long scripts or agent prompts run.
@@ -65,10 +86,10 @@ func (a *HostApprovals) Approve(ctx context.Context, request hostbridge.CommandR
 		if strings.ContainsRune(request.Command, '\x00') || strings.ContainsRune(request.Stdin, '\x00') {
 			return UnshowableRequest("the request contains NUL bytes and was not run")
 		}
-		if !a.AllowAnyDir && a.CheckProject != nil {
-			return a.CheckProject(request.Project)
+		if a.AllowAnyDir {
+			return a.checkScope(ctx)
 		}
-		return nil
+		return a.checkProject(ctx, request.Project)
 	}
 	grantKey := HostGrantPlugin + HostCommandsPlugin
 	grantPerms := HostCommandsPermissions
@@ -114,15 +135,21 @@ func (a *HostApprovals) Approve(ctx context.Context, request hostbridge.CommandR
 	length := len(prompt.Command)
 	err := a.decideWithRequest(ctx, grantKey, grantPerms, shown, length,
 		"允许 Claude 在这台电脑上运行命令？", hostApprovalMessage(request, prompt.Command, a.AllowAnyDir), prompt, uiReq, false)
-	if err == nil && !a.AllowAnyDir && a.CheckProject != nil {
-		return a.CheckProject(request.Project)
+	if err == nil {
+		if a.AllowAnyDir {
+			return a.checkScope(ctx)
+		}
+		return a.checkProject(ctx, request.Project)
 	}
 	return err
 }
 
 func (a *HostApprovals) ApproveFile(ctx context.Context, request hostbridge.FileRequest) error {
+	if err := a.checkScope(ctx); err != nil {
+		return err
+	}
 	if a.AlwaysAllowed(HostGrantPlugin+HostCommandsPlugin, HostCommandsPermissions) {
-		return nil
+		return a.checkScope(ctx)
 	}
 	prompt := RemoteApprovalPrompt{
 		Kind:      "tool",
@@ -143,14 +170,23 @@ func (a *HostApprovals) ApproveFile(ctx context.Context, request hostbridge.File
 		action = "允许 Claude 修改这台电脑上的文件？"
 	}
 	footer := "\n\n「始终允许」会记住对主机模式插件（命令与本地文件）的授权，以后不再询问；可以在插件页随时撤销。"
-	return a.decideWithRequest(ctx, HostGrantPlugin+HostCommandsPlugin, HostCommandsPermissions, request.Summary, len(request.Summary),
+	err := a.decideWithRequest(ctx, HostGrantPlugin+HostCommandsPlugin, HostCommandsPermissions, request.Summary, len(request.Summary),
 		action,
 		"工具　"+request.Tool+"\n路径　"+request.Path+"\n\n"+request.Summary+footer, prompt, uiReq, false)
+	if err == nil {
+		return a.checkScope(ctx)
+	}
+	return err
 }
 
 // approveTool asks about one call to a plugin's tool. "Always" covers that
 // plugin for as long as it declares no further permission.
 func (a *HostApprovals) ApproveTool(ctx context.Context, request hostbridge.ToolRequest) error {
+	if !request.FromView {
+		if err := a.checkScope(ctx); err != nil {
+			return err
+		}
+	}
 	if a.Unasked[request.Plugin] {
 		return nil
 	}
@@ -181,9 +217,13 @@ func (a *HostApprovals) ApproveTool(ctx context.Context, request hostbridge.Tool
 	if forceAsk {
 		footer = "\n\n此敏感控制操作不支持始终允许，每次执行均需由你确认。"
 	}
-	return a.decideWithRequest(ctx, HostGrantPlugin+request.Plugin, a.Permissions[request.Plugin], request.Arguments, len(request.Arguments),
+	err := a.decideWithRequest(ctx, HostGrantPlugin+request.Plugin, a.Permissions[request.Plugin], request.Arguments, len(request.Arguments),
 		title,
 		"插件「"+request.Plugin+"」\n工具　"+request.Tool+source+"\n\n"+request.Arguments+footer, prompt, uiReq, forceAsk)
+	if err == nil && !request.FromView {
+		return a.checkScope(ctx)
+	}
+	return err
 }
 
 func approvalProjectName(project string) string {

@@ -203,6 +203,8 @@ func (s *Server) loadHostPlugins(serving bool, pages *hostTools) (*hostTools, *d
 	approvals := desktopclient.NewHostApprovals()
 	approvals.AllowAnyDir = true
 	approvals.CheckProject = s.checkCLIHostProject
+	approvals.CheckProjectContext = s.checkCLIHostProjectContext
+	approvals.CheckScope = s.checkHostToolScopeContext
 	approvals.RemoteAsk = s.remoteApprovals.ask
 	approvals.UIAsk = s.clientState.UIApprovals.Ask
 	approvals.NeverAlways[workspaceControlPlugin+"/"+workspaceControlManageTool] = true
@@ -226,7 +228,7 @@ func (s *Server) loadHostPlugins(serving bool, pages *hostTools) (*hostTools, *d
 	}
 	opts := hostbridge.LoadOptions{
 		Taken: hostbridge.CommandTools(true, true), TakenPrompts: []string{desktopclient.HostCommandsPlugin}, Off: off, Version: version.Version,
-		ProjectDir: s.hostActiveProjectDir(), CheckProject: s.checkCLIHostProject,
+		ProjectDir: s.hostActiveProjectDir(), CheckProject: s.checkCLIHostProject, CheckProjectContext: s.checkCLIHostProjectContext,
 		ProtectedDirs: s.hostProtectedDirs,
 		Approve:       approvals.ApproveTool, Env: s.hostPluginEnv(control),
 		Include: localPageServer,
@@ -319,14 +321,15 @@ func (s *Server) startHostTools(serving bool, pages *hostTools) error {
 	var plugins []hostbridge.Plugin
 	if !slices.Contains(hostPluginsOff(prefs), desktopclient.HostCommandsPlugin) {
 		plugins = append(plugins, hostbridge.Command{
-			Dirs:          s.hostToolDirs,
-			DefaultDir:    s.hostActiveProjectDir,
-			MapDir:        paths.FromGitBash,
-			Approve:       approvals.Approve,
-			ApproveFile:   approvals.ApproveFile,
-			Jobs:          tools.jobs,
-			AllowAnyDir:   true,
-			ProtectedDirs: s.hostProtectedDirs,
+			Dirs:              s.hostToolDirs,
+			DefaultDir:        s.hostActiveProjectDir,
+			DefaultDirContext: s.hostActiveProjectDirFor,
+			MapDir:            paths.FromGitBash,
+			Approve:           approvals.Approve,
+			ApproveFile:       approvals.ApproveFile,
+			Jobs:              tools.jobs,
+			AllowAnyDir:       true,
+			ProtectedDirs:     s.hostProtectedDirs,
 		})
 	}
 	for _, plugin := range slices.Concat(pages.plugins, tools.plugins) {

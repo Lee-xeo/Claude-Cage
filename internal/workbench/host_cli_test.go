@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 )
 
 // The opt-in travels only when set, so default requests keep their exact
@@ -606,4 +607,127 @@ func TestHostCLIAdditionalDirectoriesAreExplicitAndReferenceCounted(t *testing.T
 	if _, err := s.cliArguments([]string{"--add-dir", s.profile}, dir, first); err == nil {
 		t.Fatal("private profile was shareable")
 	}
+}
+
+func TestHostCLISessionScopesAllowParallelProjects(t *testing.T) {
+	s := testServer(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projA, projB := filepath.Join(root, "proj-a"), filepath.Join(root, "proj-b")
+	for _, folder := range []string{projA, projB} {
+		if err := os.Mkdir(folder, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.projectShares = map[string]*projectShare{projA: {}, projB: {}}
+	s.preferences.Workspace = projA
+
+	scopeA, err := hostbridge.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopeB, err := hostbridge.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	useA := &hostCLIUse{workspace: projA, folders: []string{projA}, scope: scopeA}
+	useB := &hostCLIUse{workspace: projB, folders: []string{projB}, scope: scopeB}
+	s.registerCLIUse(useA)
+	s.registerCLIUse(useB)
+
+	// Legacy unscoped caller stays fail-closed when multiple projects are active.
+	if err := s.checkCLIHostProjectContext(context.Background(), projA); err == nil {
+		t.Fatal("unscoped call bypassed multi-project check")
+	}
+
+	// Each scoped CLI session may invoke host tools for its own project in parallel.
+	ctxA := hostbridge.WithClientScope(context.Background(), scopeA)
+	ctxB := hostbridge.WithClientScope(context.Background(), scopeB)
+	if err := s.checkCLIHostProjectContext(ctxA, projA); err != nil {
+		t.Fatalf("scopeA rejected for projA: %v", err)
+	}
+	if err := s.checkCLIHostProjectContext(ctxB, projB); err != nil {
+		t.Fatalf("scopeB rejected for projB: %v", err)
+	}
+	if err := s.checkCLIHostProjectContext(ctxA, projB); err == nil {
+		t.Fatal("scopeA was allowed to access projB")
+	}
+	if err := s.checkCLIHostProjectContext(ctxB, projA); err == nil {
+		t.Fatal("scopeB was allowed to access projA")
+	}
+
+	// Per-session default directory resolves to each session's own workspace.
+	if got, err := s.hostActiveProjectDirFor(ctxA); err != nil || got != projA {
+		t.Fatalf("hostActiveProjectDirFor(ctxA) = %q, err=%v; want %q", got, err, projA)
+	}
+	if got, err := s.hostActiveProjectDirFor(ctxB); err != nil || got != projB {
+		t.Fatalf("hostActiveProjectDirFor(ctxB) = %q, err=%v; want %q", got, err, projB)
+	}
+
+	// A workbench terminal scoped to projA can run even while another project's cage claude terminal is open (#1321).
+	termScope, err := s.registerHostToolScope(projA, []string{projA}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxTerm := hostbridge.WithClientScope(context.Background(), termScope)
+	if err := s.checkCLIHostProjectContext(ctxTerm, projA); err != nil {
+		t.Fatalf("workbench terminal scope rejected for projA: %v", err)
+	}
+	if err := s.checkCLIHostProjectContext(ctxTerm, projB); err == nil {
+		t.Fatal("workbench terminal scope allowed access to projB")
+	}
+
+	// Revoking projA's share and switching the workbench to projB must refuse
+	// both CLI and workbench scopes bound to projA without affecting projB.
+	delete(s.projectShares, projA)
+	s.preferences.Workspace = projB
+	if dir, err := s.hostActiveProjectDirFor(ctxA); !errors.Is(err, errHostToolScopeRevoked) || dir != "" {
+		t.Fatalf("hostActiveProjectDirFor(revoked ctxA) = %q, err=%v; want %v", dir, err, errHostToolScopeRevoked)
+	}
+	if dir, err := s.hostActiveProjectDirFor(ctxTerm); !errors.Is(err, errHostToolScopeRevoked) || dir != "" {
+		t.Fatalf("hostActiveProjectDirFor(revoked ctxTerm) = %q, err=%v; want %v", dir, err, errHostToolScopeRevoked)
+	}
+	if err := s.checkCLIHostProjectContext(ctxA, projA); !errors.Is(err, errHostToolScopeRevoked) {
+		t.Fatalf("checkCLIHostProjectContext(revoked ctxA, projA) = %v, want %v", err, errHostToolScopeRevoked)
+	}
+	if err := s.checkHostToolScopeContext(ctxA); !errors.Is(err, errHostToolScopeRevoked) {
+		t.Fatalf("checkHostToolScopeContext(revoked ctxA) = %v, want %v", err, errHostToolScopeRevoked)
+	}
+	if dir, err := s.hostActiveProjectDirFor(ctxB); err != nil || dir != projB {
+		t.Fatalf("hostActiveProjectDirFor(ctxB after projA revoked) = %q, err=%v; want %q", dir, err, projB)
+	}
+	if err := s.checkCLIHostProjectContext(ctxB, projB); err != nil {
+		t.Fatalf("checkCLIHostProjectContext(ctxB, projB) after projA revoked: %v", err)
+	}
+	if err := s.checkHostToolScopeContext(ctxB); err != nil {
+		t.Fatalf("checkHostToolScopeContext(ctxB) after projA revoked: %v", err)
+	}
+
+	// Expired or unknown scopes fail closed with errHostToolScopeInvalid.
+	s.unregisterHostToolScope(termScope)
+	if err := s.checkCLIHostProjectContext(ctxTerm, projA); !errors.Is(err, errHostToolScopeInvalid) {
+		t.Fatalf("expired terminal scope error = %v, want %v", err, errHostToolScopeInvalid)
+	}
+	unknownCtx := hostbridge.WithClientScope(context.Background(), "unknown-scope-token")
+	if err := s.checkCLIHostProjectContext(unknownCtx, projA); !errors.Is(err, errHostToolScopeInvalid) {
+		t.Fatalf("unknown scope error = %v, want %v", err, errHostToolScopeInvalid)
+	}
+	if got, err := s.hostActiveProjectDirFor(unknownCtx); !errors.Is(err, errHostToolScopeInvalid) || got != "" {
+		t.Fatalf("hostActiveProjectDirFor(unknown) = %q, err=%v; want %v", got, err, errHostToolScopeInvalid)
+	}
+
+	s.releaseCLIProcess(useA)
+	if err := s.checkCLIHostProjectContext(ctxA, projA); !errors.Is(err, errHostToolScopeInvalid) {
+		t.Fatalf("released CLI scope error = %v, want %v", err, errHostToolScopeInvalid)
+	}
+	// Legacy unscoped caller works again once only projB remains active.
+	if got, err := s.hostActiveProjectDirFor(context.Background()); err != nil || got != projB {
+		t.Fatalf("legacy hostActiveProjectDirFor = %q, err=%v; want %q", got, err, projB)
+	}
+	if err := s.checkCLIHostProjectContext(context.Background(), projB); err != nil {
+		t.Fatalf("legacy checkCLIHostProjectContext(projB) = %v, want nil", err)
+	}
+	s.releaseCLIProcess(useB)
 }

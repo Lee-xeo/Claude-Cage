@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -763,4 +764,142 @@ func TestProjectPageDoesNotReplayAnInterruptedCall(t *testing.T) {
 	if err != nil || result.IsError {
 		t.Fatalf("closed before dispatch: %v %+v", err, result)
 	}
+}
+
+func TestProjectPluginRetryEnforcesSessionScopeAcrossRevocationAndSwitch(t *testing.T) {
+	t.Run("revocation before retry blocks replay", func(t *testing.T) {
+		t.Setenv("TEST_PLUGIN", "write")
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		writeFile := filepath.Join(dir, "writes")
+		t.Setenv("TEST_WRITE_FILE", writeFile)
+
+		projA := filepath.Join(dir, "proj-a")
+		checks := 0
+		revokedErr := errors.New("project A revoked")
+		server := MCPServer{ID: "main", Command: []string{exe, ProjectDirPlaceholder}}
+		manifest := Manifest{Name: "writer", Contributes: &Contributes{MCPServers: []MCPServer{server}}}
+		plugin := &External{
+			Manifest:   manifest,
+			Dir:        dir,
+			ProjectDir: projA,
+			CheckProjectContext: func(ctx context.Context, project string) error {
+				if ClientScopeFromContext(ctx) != "scope-a" || project != projA {
+					return errors.New("wrong scope")
+				}
+				checks++
+				if checks == 1 {
+					return nil
+				}
+				return revokedErr
+			},
+		}
+		if err := plugin.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer plugin.Close()
+
+		ctxA := WithClientScope(t.Context(), "scope-a")
+		_, err = plugin.CallForModel(ctxA, "repeat_text", json.RawMessage(`{"text":"commit"}`))
+		var refused *RefusedError
+		if !errors.As(err, &refused) || !errors.Is(err, revokedErr) {
+			t.Fatalf("expected RefusedError(%v) on retry after revocation, got %v", revokedErr, err)
+		}
+		if checks != 2 {
+			t.Fatalf("CheckProjectContext calls = %d, want 2 (initial + retry)", checks)
+		}
+		data, readErr := os.ReadFile(writeFile)
+		if readErr != nil || string(data) != "once" {
+			t.Fatalf("write file = %q (err=%v), want once (retry must not replay)", string(data), readErr)
+		}
+	})
+
+	t.Run("project switch during model call rejects old scope and keeps new scope working", func(t *testing.T) {
+		root := t.TempDir()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		writeProjectPlugin(t, root, "scoped", "--root", "${PROJECT_DIR}")
+
+		projA, projB := filepath.Join(root, "proj-a"), filepath.Join(root, "proj-b")
+		var sharedA atomic.Bool
+		sharedA.Store(true)
+		check := func(callCtx context.Context, project string) error {
+			switch ClientScopeFromContext(callCtx) {
+			case "scope-a":
+				if !sharedA.Load() {
+					return errors.New("project A share revoked")
+				}
+				if project != projA {
+					return errors.New("scope A cannot access project B")
+				}
+				return nil
+			case "scope-b":
+				if project != projB {
+					return errors.New("scope B cannot access project A")
+				}
+				return nil
+			default:
+				return errors.New("unknown scope")
+			}
+		}
+
+		plugins, failures := LoadPlugins(ctx, root, LoadOptions{
+			ProjectDir:          projA,
+			CheckProjectContext: check,
+		})
+		if len(failures) != 0 || len(plugins) != 1 {
+			t.Fatalf("plugins=%d failures=%v", len(plugins), failures)
+		}
+		plugin := plugins[0]
+		defer plugin.Close()
+
+		ctxA := WithClientScope(ctx, "scope-a")
+		ctxB := WithClientScope(ctx, "scope-b")
+		if got, err := whereAmI(t, ctxA, plugin, ""); err != nil || !strings.HasPrefix(got, "--root "+projA+"|") {
+			t.Fatalf("initial scope A call: got=%q err=%v", got, err)
+		}
+
+		// Start a slow model call from scope A, then revoke A and switch the plugin to B.
+		inFlight := make(chan struct {
+			got string
+			err error
+		}, 1)
+		go func() {
+			got, err := whereAmI(t, ctxA, plugin, "slow")
+			inFlight <- struct {
+				got string
+				err error
+			}{got, err}
+		}()
+		time.Sleep(100 * time.Millisecond)
+		sharedA.Store(false)
+		if err := plugin.Restart(ctx, func() string { return projB }); err != nil {
+			t.Fatal(err)
+		}
+		outcome := <-inFlight
+		if strings.Contains(outcome.got, projB) {
+			t.Fatalf("scope A call crossed into project B after switch: got=%q err=%v", outcome.got, outcome.err)
+		}
+		if outcome.err == nil && !strings.HasPrefix(outcome.got, "--root "+projA+"|") {
+			t.Fatalf("unexpected in-flight result: got=%q", outcome.got)
+		}
+
+		// Revoked scope A stays refused after switch, while scope B succeeds (including after session close retry).
+		var refused *RefusedError
+		if _, err := whereAmI(t, ctxA, plugin, ""); !errors.As(err, &refused) {
+			t.Fatalf("expected RefusedError for scope A on project B, got %v", err)
+		}
+		if got, err := whereAmI(t, ctxB, plugin, ""); err != nil || !strings.HasPrefix(got, "--root "+projB+"|") {
+			t.Fatalf("scope B call on project B failed: got=%q err=%v", got, err)
+		}
+		if err := plugin.session.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := whereAmI(t, ctxB, plugin, ""); err != nil || !strings.HasPrefix(got, "--root "+projB+"|") {
+			t.Fatalf("scope B retry after session close failed: got=%q err=%v", got, err)
+		}
+	})
 }
