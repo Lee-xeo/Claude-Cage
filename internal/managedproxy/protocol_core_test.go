@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -409,6 +410,73 @@ func TestCoreCarriesAnyTLSChain(t *testing.T) {
 	}
 	for _, hop := range []struct{ log, destination string }{
 		{relayLog, fmt.Sprintf("127.0.0.1:%d", exit)},
+		{exitLog, target.Listener.Addr().String()},
+	} {
+		if out := protocolLogTail(hop.log); !strings.Contains(out, " --> "+hop.destination+" ") {
+			t.Errorf("missing hop to %s: %s", hop.destination, out)
+		}
+	}
+}
+
+// #1140: verify an imported Shadowrocket HTTP exit chained through an AnyTLS
+// relay traverses both hops in order (AnyTLS relay -> HTTP exit -> target).
+func TestCoreCarriesShadowrocketHTTPChain(t *testing.T) {
+	if os.Getenv("CAGE_PROXY_INTEGRATION") != "1" {
+		t.Skip("requires a test binary beside the bundled Mihomo")
+	}
+	core, err := CorePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+
+	relayPort, releaseRelay := reserveTestMixedPort(t)
+	relayLog := startProtocolServer(t, core, []map[string]any{
+		{"name": "relay", "type": "anytls", "users": map[string]string{"u": protocolPassword}, "certificate": "./cert.pem", "private-key": "./key.pem", "listen": "127.0.0.1", "port": relayPort},
+	}, releaseRelay)
+
+	exitPort, releaseExit := reserveTestMixedPort(t)
+	exitLog := startProtocolServer(t, core, []map[string]any{
+		{"name": "exit", "type": "http", "users": []map[string]string{{"username": "demo", "password": protocolPassword}}, "listen": "127.0.0.1", "port": exitPort},
+	}, releaseExit)
+
+	relayLink := fmt.Sprintf("anytls://%s@%s:%d?sni=%s&insecure=1#AnyTLS-Relay", protocolPassword, protocolHost, relayPort, protocolHost)
+	httpCreds := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("demo:%s@%s:%d", protocolPassword, protocolHost, exitPort)))
+	exitLink := "http://" + httpCreds + "?remarks=HTTP-Exit&chain=" + base64.RawURLEncoding.EncodeToString([]byte(relayLink))
+
+	profile := t.TempDir()
+	s, err := Load(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Import("shadowrocket-http-chain", "", []byte(exitLink+"\n"+relayLink+"\n"), "shadowrocket-http-chain", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Sources) != 1 || len(s.Sources[0].Nodes) != 2 {
+		t.Fatalf("unexpected imported nodes: %+v", s.Sources)
+	}
+	var exitID string
+	for _, n := range s.Sources[0].Nodes {
+		if n.Name == "HTTP-Exit" {
+			exitID = n.ID
+		}
+	}
+	if exitID == "" {
+		t.Fatalf("HTTP-Exit missing from %+v", s.Sources[0].Nodes)
+	}
+	s.Selected, s.Port = exitID, 0
+	prepareCoreSocket(t, profile)
+	raw := localProtocolRuntime(t, s, profile)
+	client := startProtocolCore(t, core, Dir(profile), raw)
+	waitForProtocol(t, "Shadowrocket HTTP chain", func() bool { return API(t.Context(), profile, "GET", "/proxies/"+Group, nil, nil) == nil })
+	if _, err := ProbeDelay(t.Context(), profile, Group, target.URL); err != nil {
+		t.Fatalf("%v\n%s", err, protocolLogTail(client))
+	}
+	for _, hop := range []struct{ log, destination string }{
+		{relayLog, fmt.Sprintf("127.0.0.1:%d", exitPort)},
 		{exitLog, target.Listener.Addr().String()},
 	} {
 		if out := protocolLogTail(hop.log); !strings.Contains(out, " --> "+hop.destination+" ") {

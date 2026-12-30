@@ -553,4 +553,63 @@ func TestShadowrocketHTTPAndChainImport(t *testing.T) {
 	if err != nil || len(skipped) != 0 || len(nodes) != 2 || nodes[1].Config["dialer-proxy"] != nodes[0].ID {
 		t.Fatalf("socks chain failed: nodes=%+v skipped=%+v err=%v", nodes, skipped, err)
 	}
+
+	// Order independence: [Exit(embedded Relay), Relay] and [Relay, Exit(embedded Relay)]
+	// must yield the same single relay referenced by the exit node through the full importer.
+	embeddedExit := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit-secret@exit.example:8080")) + "?remarks=HTTP-Exit&chain=" + b64Relay
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"exit-first-then-relay", embeddedExit + "\n" + anytlsRelay + "\n"},
+		{"relay-first-then-exit", anytlsRelay + "\n" + embeddedExit + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotNodes, gotSkipped, err := parseNodes([]byte(tc.body), "fixture")
+			if err != nil || len(gotSkipped) != 0 || len(gotNodes) != 2 {
+				t.Fatalf("%s: nodes=%+v skipped=%+v err=%v", tc.name, gotNodes, gotSkipped, err)
+			}
+			var relayNode, exitNode Node
+			for _, n := range gotNodes {
+				switch n.Name {
+				case "AnyTLS-Relay":
+					relayNode = n
+				case "HTTP-Exit":
+					exitNode = n
+				}
+			}
+			if relayNode.ID == "" || exitNode.ID == "" || exitNode.Config["dialer-proxy"] != relayNode.ID {
+				t.Fatalf("%s: unexpected chain wiring: %+v", tc.name, gotNodes)
+			}
+		})
+	}
+
+	// Same relay name with different content must still fail duplicate validation.
+	diffRelay := "anytls://other-secret@other-relay.example:443?sni=other-relay.example#AnyTLS-Relay"
+	if _, _, err := parseNodes([]byte(embeddedExit+"\n"+diffRelay+"\n"), "fixture"); err == nil {
+		t.Fatal("accepted conflicting relay definitions with the same name")
+	}
+
+	// Blank and duplicate chain / dialer-proxy parameters must fail explicitly,
+	// never silently import as a direct single node.
+	for _, tc := range []struct {
+		name, link string
+	}{
+		{"http-blank-chain", httpAuth + "&chain="},
+		{"http-whitespace-chain", httpAuth + "&chain=%20%20"},
+		{"http-blank-dialer", httpAuth + "&dialer-proxy="},
+		{"http-dup-chain", httpAuth + "&chain=A&chain=B"},
+		{"http-dup-same-chain", httpAuth + "&chain=A&chain=A"},
+		{"http-dup-dialer", httpAuth + "&dialer-proxy=A&dialer-proxy=B"},
+		{"anytls-blank-chain", "anytls://relay-secret@relay.example:443?sni=relay.example&chain=#AnyTLS-Blank"},
+		{"anytls-dup-chain", "anytls://relay-secret@relay.example:443?sni=relay.example&chain=A&chain=B#AnyTLS-Dup"},
+		{"ss-blank-chain", "ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-128-gcm:p")) + "@ss.example.com:8388/?chain=#SS-Blank"},
+		{"ss-dup-chain", "ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-128-gcm:p")) + "@ss.example.com:8388/?chain=A&chain=B#SS-Dup"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.link), "fixture"); err == nil {
+				t.Fatalf("%s: invalid chain parameter was silently accepted", tc.name)
+			}
+		})
+	}
 }

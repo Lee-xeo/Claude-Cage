@@ -30,7 +30,8 @@ func shareLinkNodes(data []byte) (nodes []map[string]any, reasons []string, ok b
 	if !ok {
 		return nil, nil, false
 	}
-	seen := map[string]map[string]any{}
+	embeddedRelays := map[string]map[string]any{}
+	explicitNodes := map[string]map[string]any{}
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -46,22 +47,34 @@ func shareLinkNodes(data []byte) (nodes []map[string]any, reasons []string, ok b
 			continue
 		}
 		// Embedded relay hops precede the exit node; identical embedded relays
-		// already present in the same import batch are emitted once.
+		// already present in the same import batch (either embedded earlier or
+		// listed explicitly) are emitted once regardless of line order.
 		for _, relay := range expanded[:len(expanded)-1] {
 			name, _ := relay["name"].(string)
-			if prev, exists := seen[name]; exists && reflect.DeepEqual(prev, relay) {
+			if prev, exists := explicitNodes[name]; exists && reflect.DeepEqual(prev, relay) {
 				continue
 			}
-			if _, exists := seen[name]; !exists {
-				seen[name] = relay
+			if prev, exists := embeddedRelays[name]; exists && reflect.DeepEqual(prev, relay) {
+				continue
+			}
+			if _, exists := embeddedRelays[name]; !exists {
+				embeddedRelays[name] = relay
 			}
 			nodes = append(nodes, relay)
 			reasons = append(reasons, "")
 		}
 		leaf := expanded[len(expanded)-1]
 		if name, _ := leaf["name"].(string); name != "" {
-			if _, exists := seen[name]; !exists {
-				seen[name] = leaf
+			if prev, exists := embeddedRelays[name]; exists && reflect.DeepEqual(prev, leaf) {
+				if _, alreadyExplicit := explicitNodes[name]; !alreadyExplicit {
+					// Promote the previously emitted embedded relay so [Exit(chain=Relay), Relay]
+					// matches [Relay, Exit(chain=Relay)] without hiding real explicit duplicates.
+					explicitNodes[name] = leaf
+					continue
+				}
+			}
+			if _, exists := explicitNodes[name]; !exists {
+				explicitNodes[name] = leaf
 			}
 		}
 		nodes = append(nodes, leaf)
@@ -487,12 +500,31 @@ var shadowrocketParams = map[string]bool{
 }
 
 func applyShareLinkDialer(p map[string]any, q url.Values) error {
-	return applyShareLinkDialerValues(p, q.Get("chain"), q.Get("dialer-proxy"))
+	chains, hasChain := q["chain"]
+	dialers, hasDialer := q["dialer-proxy"]
+	return applyShareLinkDialerLists(p, chains, hasChain, dialers, hasDialer)
 }
 
-func applyShareLinkDialerValues(p map[string]any, rawChain, rawDialer string) error {
-	chain := strings.TrimSpace(rawChain)
-	dialer := strings.TrimSpace(rawDialer)
+func applyShareLinkDialerLists(p map[string]any, chains []string, hasChain bool, dialers []string, hasDialer bool) error {
+	var chain, dialer string
+	if hasChain {
+		if len(chains) > 1 {
+			return errors.New("代理链参数 chain 不能重复指定")
+		}
+		chain = strings.TrimSpace(chains[0])
+		if chain == "" {
+			return errors.New("代理链参数 chain 不能为空")
+		}
+	}
+	if hasDialer {
+		if len(dialers) > 1 {
+			return errors.New("代理链参数 dialer-proxy 不能重复指定")
+		}
+		dialer = strings.TrimSpace(dialers[0])
+		if dialer == "" {
+			return errors.New("代理链参数 dialer-proxy 不能为空")
+		}
+	}
 	if chain != "" && dialer != "" && chain != dialer {
 		return errors.New("节点字段 chain/dialer-proxy 存在重复写法，请仅保留一种")
 	}
@@ -936,15 +968,43 @@ func parseShadowsocksLink(line string) (map[string]any, error) {
 			return nil, errors.New("Shadowsocks 分享链接的插件暂不支持；请改用 Clash/Mihomo YAML")
 		}
 	}
-	chain, chainErr := rawQueryValue(u.RawQuery, "chain")
-	dialer, dialerErr := rawQueryValue(u.RawQuery, "dialer-proxy")
+	chains, hasChain, chainErr := rawQueryValues(u.RawQuery, "chain")
+	dialers, hasDialer, dialerErr := rawQueryValues(u.RawQuery, "dialer-proxy")
 	if chainErr != nil || dialerErr != nil {
 		return nil, errShareLinkInvalid
 	}
-	if err := applyShareLinkDialerValues(p, chain, dialer); err != nil {
+	if err := applyShareLinkDialerLists(p, chains, hasChain, dialers, hasDialer); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+// rawQueryValues returns every decoded value of key in a raw query, preserving
+// presence for empty values and keeping pairs whose sibling values contain bare
+// semicolons (such as Shadowrocket SIP002 plugin options).
+func rawQueryValues(rawQuery, key string) ([]string, bool, error) {
+	if rawQuery == "" {
+		return nil, false, nil
+	}
+	var values []string
+	found := false
+	for _, pair := range strings.Split(rawQuery, "&") {
+		if pair == "" {
+			continue
+		}
+		k, v, _ := strings.Cut(pair, "=")
+		decodedKey, err := url.QueryUnescape(k)
+		if err != nil || decodedKey != key {
+			continue
+		}
+		decodedVal, err := url.QueryUnescape(v)
+		if err != nil {
+			return nil, true, err
+		}
+		found = true
+		values = append(values, decodedVal)
+	}
+	return values, found, nil
 }
 
 // rawQueryValue returns the first value of key in a raw query. Unlike
