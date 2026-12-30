@@ -9,6 +9,13 @@ import { savedLayoutTab, useWorkspaceLayout } from "./workspace-layout.js";
 import { isMac, shortcut } from "./platform.mjs";
 import { resolveWorkbenchShortcut } from "./workbench-shortcuts.mjs";
 import {
+  hasImmersiveCriticalAlert,
+  isMicrophoneCapturing,
+  requestImmersiveFullscreen,
+  shouldShowImmersiveFloatingBar,
+  syncImmersiveFullscreenState,
+} from "./immersive-mode.mjs";
+import {
   DEFAULT_SIDEBAR_WIDTH,
   MIN_SIDEBAR_WIDTH,
   SIDEBAR_WIDTH_STEP,
@@ -24,6 +31,8 @@ import {
   Globe2,
   LoaderCircle,
   MapPin,
+  Maximize2,
+  Minimize2,
   MoreHorizontal,
   Power,
   RefreshCw,
@@ -214,6 +223,10 @@ function App() {
     [sidebarCollapsed, setSidebarCollapsed] = useState(
       readLocal(clientStorageKey("cage-sidebar-collapsed"), false),
     ),
+    [immersive, setImmersive] = useState(false),
+    immersiveRef = useRef(false),
+    sidebarCollapsedRef = useRef(false),
+    immersiveRestoreSidebar = useRef(false),
     [sidebarWidth, setSidebarWidth] = useState(() =>
       clampSidebarWidth(
         readLocal(clientStorageKey("cage-sidebar-width"), DEFAULT_SIDEBAR_WIDTH),
@@ -1775,6 +1788,56 @@ function App() {
     document.addEventListener("cage-close-modal", close);
     return () => document.removeEventListener("cage-close-modal", close);
   }, [managementPage]);
+  immersiveRef.current = immersive;
+  sidebarCollapsedRef.current = sidebarCollapsed;
+  const applyImmersiveState = useCallback((nextFullscreen) => {
+    const next = syncImmersiveFullscreenState({
+      currentImmersive: immersiveRef.current,
+      nextFullscreen,
+      sidebarCollapsed: sidebarCollapsedRef.current,
+      savedSidebarOpen: immersiveRestoreSidebar.current,
+    });
+    if (!next.changed) return;
+    immersiveRef.current = next.immersive;
+    sidebarCollapsedRef.current = next.sidebarCollapsed;
+    immersiveRestoreSidebar.current = next.savedSidebarOpen;
+    setImmersive(next.immersive);
+    setSidebarCollapsed(next.sidebarCollapsed);
+  }, []);
+  const setImmersiveMode = useCallback((next) => {
+    const target = typeof next === "function" ? Boolean(next(immersiveRef.current)) : Boolean(next);
+    if (target === immersiveRef.current) return;
+    void requestImmersiveFullscreen({
+      target,
+      isNative: nativeAvailable(),
+      callNative: native,
+      getNativeFullscreen: () => Boolean(window.cageWindowFullscreen),
+      requestDomFullscreen: () => document.documentElement.requestFullscreen?.(),
+      exitDomFullscreen: () => document.exitFullscreen?.(),
+      isDomFullscreen: () => Boolean(document.fullscreenElement),
+      applyFullscreen: applyImmersiveState,
+    });
+  }, [applyImmersiveState]);
+  useEffect(() => {
+    if (nativeAvailable()) {
+      const onNativeFullscreen = (event) => {
+        const full = typeof event?.detail?.fullscreen === "boolean"
+          ? event.detail.fullscreen
+          : Boolean(window.cageWindowFullscreen);
+        applyImmersiveState(full);
+      };
+      window.addEventListener("cage-window-fullscreen", onNativeFullscreen);
+      if (typeof window.cageWindowFullscreen === "boolean") {
+        applyImmersiveState(window.cageWindowFullscreen);
+      }
+      return () => window.removeEventListener("cage-window-fullscreen", onNativeFullscreen);
+    }
+    const onFullscreenChange = () => {
+      applyImmersiveState(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
+  }, [applyImmersiveState]);
   useEffect(() => {
     // Home retains the previous tab for navigation, but Close Tab must not dismiss it.
     const hasCurrentTab = Boolean(current && !showHome);
@@ -1805,6 +1868,12 @@ function App() {
         switchTabCount: switchTabs.length,
       });
       if (!intent) return;
+      if (intent.type === "toggle-immersive") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setImmersiveMode((prev) => !prev);
+        return;
+      }
       if (intent.type === "close-modal") {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -2006,6 +2075,7 @@ function App() {
     activeDesktopID,
     accountDesktops.canHide,
     terminalChoice,
+    setImmersiveMode,
   ]);
   const project = projectName(contentWorkspace, groups, tr);
   const tabLayoutKey = status?.environment_identity_directory || status?.environment_directory || status?.workspace;
@@ -2388,7 +2458,43 @@ function App() {
   };
   return (
     <SafetyChecklistContext.Provider value={() => setSafetyOpen(true)}>
-    <div className={`app ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+    <div className={`app ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${immersive ? "immersive-mode" : ""}`}>
+      {immersive && (
+        <div className="immersive-edge">
+          <button
+            type="button"
+            className="immersive-reveal"
+            onClick={() => setImmersiveMode(false)}
+            title={tr("退出沉浸模式") + " (F11)"}
+          >
+            <Minimize2 size={13} aria-hidden="true" />
+            <span>{tr("退出沉浸模式")}</span>
+            <kbd>F11</kbd>
+          </button>
+        </div>
+      )}
+      {(() => {
+        const criticalAlert = hasImmersiveCriticalAlert({ connectionError, fatal, storageRecovery, status, running, network });
+        const micCapturing = isMicrophoneCapturing(mic);
+        if (!shouldShowImmersiveFloatingBar({ immersive, mic, criticalAlert })) return null;
+        return (
+          <div className="immersive-alert-bar" role={criticalAlert ? "alert" : "status"}>
+            {micCapturing && <MicrophoneIndicator mic={mic} />}
+            {criticalAlert && (
+              <button type="button" onClick={() => setSafetyOpen(true)}>
+                <EnvironmentShield size={14} healthy={false} />
+                <span>
+                  {connectionError || fatal || (status?.network_error ? tr("出口待确认") : networkLabel(network, tr))}
+                </span>
+              </button>
+            )}
+            <button type="button" onClick={() => setImmersiveMode(false)} title={tr("退出沉浸模式") + " (F11)"}>
+              <Minimize2 size={13} aria-hidden="true" />
+              <span>{tr("退出沉浸模式")}</span>
+            </button>
+          </div>
+        );
+      })()}
       <div
         className={`workbench-shell ${sidebarResizing ? "sidebar-resizing" : ""}`}
         style={sidebarWidth === DEFAULT_SIDEBAR_WIDTH ? undefined : { "--sidebar-width": `${shownSidebarWidth}px` }}
@@ -2966,6 +3072,15 @@ function App() {
             <MicrophoneIndicator mic={mic} />
             <AudioControls audio={audio} />
             <EnvironmentClock timezone={settings.timezone} clock12Hour={settings.clock_12_hour} />
+            <button
+              type="button"
+              onClick={() => setImmersiveMode(true)}
+              title={tr("进入沉浸模式") + " (F11)"}
+              aria-label={tr("进入沉浸模式")}
+            >
+              <Maximize2 size={12} aria-hidden="true" />
+              <span>{tr("沉浸模式")}</span>
+            </button>
             {(running || busy) && (
               <button
                 onClick={stop}

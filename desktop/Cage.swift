@@ -917,6 +917,14 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         case "focusWindow":
             focusWindow()
             replyHandler(true, nil)
+        case "setFullscreen":
+            let want = (body["enabled"] as? Bool) ?? false
+            let isFull = window.styleMask.contains(.fullScreen)
+            let pending = want != isFull
+            if pending {
+                window.toggleFullScreen(nil)
+            }
+            replyHandler(["fullscreen": isFull, "pending": pending], nil)
         case "openNotificationSettings":
             if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
                 replyHandler(NSWorkspace.shared.open(url), nil)
@@ -1082,6 +1090,16 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         webView.evaluateJavaScript("window.cageWindowVisible = \(visible ? "true" : "false"); window.dispatchEvent(new Event('cage-window-visibility'));", completionHandler: nil)
         publishWindowFocus(forceHidden ? false : nil)
     }
+    private func publishWindowFullscreen(_ forceFull: Bool? = nil) {
+        guard window != nil, webView != nil else { return }
+        let full = forceFull ?? window.styleMask.contains(.fullScreen)
+        let flag = full ? "true" : "false"
+        webView.evaluateJavaScript("window.cageWindowFullscreen = \(flag); window.dispatchEvent(new CustomEvent('cage-window-fullscreen',{detail:{fullscreen:\(flag)}}));", completionHandler: nil)
+    }
+    func windowDidEnterFullScreen(_ notification: Notification) { publishWindowFullscreen(true) }
+    func windowDidExitFullScreen(_ notification: Notification) { publishWindowFullscreen(false) }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { publishWindowFullscreen(false) }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { publishWindowFullscreen(window.styleMask.contains(.fullScreen)) }
     func windowDidBecomeKey(_ notification: Notification) { publishWindowFocus(true) }
     func windowDidResignKey(_ notification: Notification) { publishWindowFocus(false) }
     func applicationDidBecomeActive(_ notification: Notification) { publishWindowFocus() }

@@ -3653,3 +3653,79 @@ html[dir="rtl"] .browser-header-cell { direction: rtl; }
 .terminal-divider-y::after { height: 1px; width: 100%; }
 .terminal-divider:hover, .terminal-divider:focus-visible, .terminal-divider:active { background: var(--accent); }
 .terminal-divider:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+
+/* ── Immersive fullscreen mode (#2030) ─────────────────── */
+.app.immersive-mode .status-bar { display: none; }
+.app.immersive-mode .chrome:not(.management-header) { display: none; }
+.immersive-edge {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 10px;
+  z-index: 40;
+  display: flex;
+  justify-content: center;
+  pointer-events: auto;
+}
+.immersive-reveal {
+  position: fixed;
+  top: 8px;
+  left: 50%;
+  transform: translate(-50%, -150%);
+  opacity: 0;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--strong);
+  font-size: 0.7857rem;
+  box-shadow: var(--shadow-md);
+  transition: transform 140ms var(--ease-out), opacity 140ms var(--ease-out);
+  z-index: 41;
+}
+.immersive-edge:hover .immersive-reveal,
+.immersive-edge:focus-within .immersive-reveal {
+  transform: translate(-50%, 0);
+  opacity: 1;
+  pointer-events: auto;
+}
+.immersive-reveal kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--chrome);
+  font-size: 0.6875rem;
+  color: var(--muted);
+}
+.immersive-alert-bar {
+  position: fixed;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 42;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--strong);
+  font-size: 0.7857rem;
+  box-shadow: var(--shadow-md);
+}
+.immersive-alert-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 2px 4px;
+  font-size: inherit;
+}

@@ -21,7 +21,21 @@ export function resolveWorkbenchShortcut(
     switchTabCount = 0,
   } = {},
 ) {
-  if (inEnvironmentDialog || !primaryModifier(event, !isMac)) return null;
+  if (inEnvironmentDialog) return null;
+  if (
+    (event.key === "F11" || event.code === "F11") &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    !event.isComposing &&
+    !inBrowserDialog &&
+    !hasDialog &&
+    !hasModal
+  ) {
+    return { type: "toggle-immersive" };
+  }
+  if (!primaryModifier(event, !isMac)) return null;
   const key = shortcutKey(event);
 
   if (inBrowserDialog) {
