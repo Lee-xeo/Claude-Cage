@@ -99,8 +99,8 @@ func TestUseCageToolWordingIsNeutral(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(listed.Tools) != 5 {
-		t.Fatalf("got %d tools, want 5", len(listed.Tools))
+	if len(listed.Tools) != 6 {
+		t.Fatalf("got %d tools, want 6", len(listed.Tools))
 	}
 	for _, tool := range listed.Tools {
 		if word, found := CheckWording(tool); found {

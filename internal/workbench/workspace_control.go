@@ -54,6 +54,7 @@ func (s *Server) startWorkspaceControlBridge() (*workspaceControlBridge, error) 
 	mux.HandleFunc("POST /appearance", b.handleAppearance)
 	mux.HandleFunc("POST /preferences", b.handlePreferences)
 	mux.HandleFunc("POST /extensions", b.handleExtensions)
+	mux.HandleFunc("POST /projects/refresh", b.handleRefreshProjects)
 	b.server = &http.Server{
 		Handler:           b.authorize(mux),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -190,10 +191,6 @@ func (b *workspaceControlBridge) handleStatus(w http.ResponseWriter, r *http.Req
 	}
 	drafts, _, _ := s.listSubmittedDrafts(r.Context())
 
-	neutralFolders := make([]string, 0, len(toolsView.Folders))
-	for _, folder := range toolsView.Folders {
-		neutralFolders = append(neutralFolders, guestPath(folder))
-	}
 	// Return strictly neutral, non-sensitive workspace state only.
 	jsonReply(w, map[string]any{
 		"appearance": map[string]any{
@@ -219,7 +216,7 @@ func (b *workspaceControlBridge) handleStatus(w http.ResponseWriter, r *http.Req
 			"browser_home_url":        browserHomeURL(prefs),
 			"claude_terminal_command": claudeTerminalCommand(prefs),
 		},
-		"project_folders":     neutralFolders,
+		"project_folders":     toolsView.Folders,
 		"extensions":          extensions,
 		"pending_draft_count": len(drafts),
 	})
@@ -367,7 +364,7 @@ func (b *workspaceControlBridge) handlePreferences(w http.ResponseWriter, r *htt
 	}
 	s.mu.Unlock()
 
-	if err := s.savePreferences(next); err != nil {
+	if err := writePrivate(filepath.Join(s.profile, "workbench.json"), next); err != nil {
 		http.Error(w, "failed to save preferences", http.StatusInternalServerError)
 		return
 	}
@@ -387,6 +384,29 @@ func (b *workspaceControlBridge) handlePreferences(w http.ResponseWriter, r *htt
 			"claude_terminal_command": claudeTerminalCommand(next),
 		},
 	})
+}
+
+func (b *workspaceControlBridge) handleRefreshProjects(w http.ResponseWriter, r *http.Request) {
+	s := b.owner
+	s.mu.Lock()
+	ready, closing := s.ready, s.closing
+	s.mu.Unlock()
+	if closing || !ready {
+		http.Error(w, "environment is not ready", http.StatusConflict)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	result, err := s.refreshProjectFilesInGuest(ctx)
+	if errors.Is(err, errJobBusy) {
+		http.Error(w, "another operation is in progress", http.StatusConflict)
+		return
+	}
+	if err != nil {
+		http.Error(w, "failed to refresh shared project files", http.StatusBadGateway)
+		return
+	}
+	jsonReply(w, result)
 }
 
 func (b *workspaceControlBridge) handleExtensions(w http.ResponseWriter, r *http.Request) {

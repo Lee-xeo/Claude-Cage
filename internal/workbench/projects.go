@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -200,10 +201,24 @@ func startProjectTransport(cmd *exec.Cmd, path string, owner *reversesshfs.Owner
 // The mount must expose this transfer's challenge. A mountpoint alone
 // could be a leftover from a previous connection.
 func (s *Server) shareProbe(ctx context.Context, root, probe, challenge string) func() bool {
-	script := "mountpoint -q -- " + shellescape.Quote(guestPath(root)) + " && test \"$(cat -- " + shellescape.Quote(guestPath(probe)) + ")\" = " + shellescape.Quote(challenge)
+	// The guest first proves it can read the host's challenge, then writes
+	// its own token to a second file. Reading that token back on the host
+	// proves the reconnected mount is writable too, not just readable.
+	writeChallenge := randomToken()
+	writeProbe := probe + ".guest-write"
+	script := "mountpoint -q -- " + shellescape.Quote(guestPath(root)) +
+		" && test \"$(cat -- " + shellescape.Quote(guestPath(probe)) + ")\" = " + shellescape.Quote(challenge) +
+		" && printf %s " + shellescape.Quote(writeChallenge) + " > " + shellescape.Quote(guestPath(writeProbe))
 	return func() bool {
-		_, err := s.guestQuick(ctx, script)
-		return err == nil
+		if _, err := s.guestQuick(ctx, script); err != nil {
+			return false
+		}
+		data, err := os.ReadFile(writeProbe)
+		if err != nil || string(data) != writeChallenge {
+			return false
+		}
+		_ = os.Remove(writeProbe)
+		return true
 	}
 }
 
@@ -288,6 +303,7 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 		return fmt.Errorf("无法验证项目目录的读写权限：%w", err)
 	}
 	defer os.Remove(probe.Name())
+	defer os.Remove(probe.Name() + ".guest-write")
 	challenge := randomToken()
 	if _, err = probe.WriteString(challenge); err != nil {
 		_ = probe.Close()
@@ -366,6 +382,98 @@ func projectShareOptions(owner *reversesshfs.Owner, cache bool) string {
 	return options
 }
 
+type projectRefreshResult struct {
+	Refreshed   bool     `json:"refreshed"`
+	Checked     int      `json:"checked"`
+	Reconnected []string `json:"reconnected,omitempty"`
+	Failed      []string `json:"failed,omitempty"`
+}
+
+func (s *Server) refreshProjectFilesInGuest(ctx context.Context) (projectRefreshResult, error) {
+	if !s.lockProjectOperation(ctx) {
+		return projectRefreshResult{}, errJobBusy
+	}
+	defer s.op.Unlock()
+	s.mu.Lock()
+	ready := s.ready && !s.closing
+	s.mu.Unlock()
+	if !ready || s.busy() {
+		return projectRefreshResult{}, errJobBusy
+	}
+	return s.refreshProjectFilesLocked(ctx, s.link())
+}
+
+// The lifecycle lock protects the grant from removal until the mount
+// check and any reconnection have finished.
+func (s *Server) refreshProjectFilesLocked(ctx context.Context, guest Guest) (projectRefreshResult, error) {
+	return s.refreshProjectFilesWithReconnect(ctx, guest, s.ensureProjectShare)
+}
+
+func (s *Server) refreshProjectFilesWithReconnect(ctx context.Context, guest Guest, reconnect func(string) error) (projectRefreshResult, error) {
+	result := projectRefreshResult{}
+	dropCmd := "if [ -x /usr/local/libexec/drop-fs-cache ]; then sudo -n /usr/local/libexec/drop-fs-cache; else echo 2 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null; fi"
+	if _, err := guest.Run(ctx, dropCmd); err != nil {
+		return result, err
+	}
+	result.Refreshed = true
+
+	s.mu.Lock()
+	shares := maps.Clone(s.projectShares)
+	s.mu.Unlock()
+
+	for p, stale := range shares {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		result.Checked++
+		quoted := shellescape.Quote(guestPath(p))
+		checkCmd := "mountpoint -q " + quoted + " && stat " + quoted + " >/dev/null 2>&1"
+		if _, err := guest.Quick(ctx, checkCmd); err == nil {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		if authorized, err := s.projectWorkspace(p); err != nil || authorized != p {
+			continue
+		}
+		s.mu.Lock()
+		if stale == nil || s.projectShares[p] != stale || s.closing || !s.ready {
+			s.mu.Unlock()
+			continue
+		}
+		delete(s.projectShares, p)
+		s.mu.Unlock()
+		stale.close()
+		if err := reconnect(p); err != nil {
+			result.Failed = append(result.Failed, p)
+			s.setProjectError(p, err)
+		} else {
+			result.Reconnected = append(result.Reconnected, p)
+			s.setProjectError(p, nil)
+		}
+	}
+	return result, nil
+}
+
+// healProjectSharesAfterWake drops stale kernel caches and repairs dropped
+// project shares asynchronously after host wake/network recovery.
+func (s *Server) healProjectSharesAfterWake(expected networkRecovery) {
+	// The recovery job itself holds op. Wait for its completion off the
+	// caller's stack, then recheck the grant and current preferences.
+	s.op.Lock()
+	defer s.op.Unlock()
+	s.mu.Lock()
+	heal := s.shouldHealSharesLocked(expected)
+	s.mu.Unlock()
+	if !heal {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.lifetimeContext(), 15*time.Second)
+	defer cancel()
+	_, _ = s.refreshProjectFilesLocked(ctx, s.link())
+}
+
 // refreshProjectFiles makes the guest forget what it cached about shared
 // files, so that changes made on the host are visible at once. A file some
 // process holds open keeps its cached attributes until they expire.
@@ -377,14 +485,18 @@ func (s *Server) refreshProjectFiles(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "环境尚未就绪，请稍后重试", 409)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	// Unused directory entries and inodes of every filesystem; nothing is lost.
-	if _, err := s.guest(ctx, "echo 2 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null"); err != nil {
+	result, err := s.refreshProjectFilesInGuest(ctx)
+	if errors.Is(err, errJobBusy) {
+		http.Error(w, "另一个操作仍在进行，请稍候", http.StatusConflict)
+		return
+	}
+	if err != nil {
 		http.Error(w, "项目文件未能刷新，请稍后重试", 502)
 		return
 	}
-	jsonReply(w, map[string]bool{"refreshed": true})
+	jsonReply(w, result)
 }
 
 type sharedProjects struct {

@@ -152,6 +152,13 @@ func TestWorkspaceControlBridgeSecurityAndEndToEndMCP(t *testing.T) {
 		t.Fatalf("expected 200 enabling plugin-studio, got %d", res.StatusCode)
 	}
 
+	// Refreshing project files requires a running environment.
+	res = callBridge(http.MethodPost, "/projects/refresh", `{}`)
+	res.Body.Close()
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 refreshing stopped environment, got %d", res.StatusCode)
+	}
+
 	// End-to-end: launch the deployed workspace-control MCP server with scoped env.
 	ctrlDir := filepath.Join(s.hostPluginDir(), workspaceControlPlugin)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

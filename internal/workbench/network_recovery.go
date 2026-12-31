@@ -348,15 +348,27 @@ func (s *Server) runNetworkRecovery(expected networkRecovery, recheck func() err
 }
 
 func (s *Server) finishNetworkRecovery(expected networkRecovery, err error) error {
+	if err == nil {
+		// publishGate may already have cleared this retry. Keep a newer
+		// retry intact and only repair shares for the grant we observed.
+		s.mu.Lock()
+		if s.recovery == expected {
+			s.recovery = networkRecovery{}
+		}
+		heal := s.shouldHealSharesLocked(expected)
+		s.mu.Unlock()
+		if heal {
+			go s.healProjectSharesAfterWake(expected)
+		}
+		return nil
+	}
 	// A failed full check changes the gate epoch. Keep that exact epoch for the
 	// next attempt, while preserving user/configuration changes as cancellation.
 	var current cage.GateStatus
-	if err != nil {
-		if client, e := s.gateClient(); e == nil {
-			ctx, cancel := context.WithTimeout(s.lifetimeContext(), 3*time.Second)
-			current, _ = client.Status(ctx)
-			cancel()
-		}
+	if client, e := s.gateClient(); e == nil {
+		ctx, cancel := context.WithTimeout(s.lifetimeContext(), 3*time.Second)
+		current, _ = client.Status(ctx)
+		cancel()
 	}
 	guestPressure, hostPressure, hostOnly := false, false, false
 	if resources, readErr := cage.ReadResourceStatus(s.instanceDir()); readErr == nil {
@@ -369,7 +381,7 @@ func (s *Server) finishNetworkRecovery(expected networkRecovery, err error) erro
 	if s.recovery != expected {
 		return err
 	}
-	if err == nil || s.closing || s.networkPaused || s.safety.pauseVersion != expected.PauseVersion || errors.Is(err, context.Canceled) || errors.Is(err, cage.ErrObservationSuperseded) {
+	if s.closing || s.networkPaused || s.safety.pauseVersion != expected.PauseVersion || errors.Is(err, context.Canceled) || errors.Is(err, cage.ErrObservationSuperseded) {
 		s.recovery = networkRecovery{}
 		return err
 	}
@@ -406,4 +418,12 @@ func (s *Server) finishNetworkRecovery(expected networkRecovery, err error) erro
 	s.recordInterruptionCheckLocked(s.safety.interruption, s.safety.monitorError, s.recovery.Next)
 	diagnostics.Log("warn", "network", fmt.Sprintf("automatic recheck attempt %d failed; next attempt in %s", s.recovery.Attempts, delay))
 	return err
+}
+
+func (s *Server) shouldHealSharesLocked(expected networkRecovery) bool {
+	g := s.safety.Gate
+	return s.ready && !s.closing && !s.networkPaused && s.preferences.ProjectFileCache &&
+		s.safety.pauseVersion == expected.PauseVersion && s.recovery == (networkRecovery{}) &&
+		g != nil && g.Mode == cage.GateOpen && g.RunID == expected.RunID &&
+		g.Configuration == expected.Configuration && g.Epoch > expected.Epoch
 }

@@ -1260,6 +1260,7 @@ func (s *Server) checkNetwork(repair bool) (returned error) {
 		return usererror.Wrap("创建项目共享检查文件", err, "请确认环境目录仍存在且可写，再重新检测；不要删除个人配置目录。外网保持关闭。")
 	}
 	defer os.Remove(shared.Name())
+	defer os.Remove(shared.Name() + ".guest-write")
 	defer shared.Close()
 	challenge := randomToken()
 	if _, err = shared.WriteString(challenge); err != nil {
