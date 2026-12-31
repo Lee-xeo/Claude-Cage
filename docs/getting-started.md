@@ -22,7 +22,7 @@
 
 | 平台 | 安装方式 |
 |---|---|
-| macOS | 按芯片下载 `.dmg`：Apple Silicon 选 `macos-arm64`，Intel 选 `macos-amd64`。打开后将 Cage 拖入 Applications（应用程序），再从“应用程序”启动。 |
+| macOS | 按芯片下载 `.dmg`：Apple Silicon 选 `macos-arm64`，Intel 选 `macos-amd64`，将 Cage 拖入 Applications（应用程序）再启动；也可通过 Homebrew Cask 安装和升级稳定版（见[从 Homebrew Cask 安装](guide/installation.md#从-homebrew-cask-安装)）。 |
 | Windows | 下载 x64 `.exe` 安装器，运行后从开始菜单打开 Cage。可信签名包支持校验发布者身份；旧版或单独标明“未签名”的预览包仅用于手动安装测试，不能自动安装更新。详见 [Windows 指南](windows.md)。 |
 | Linux | 下载 x86_64 `.deb`，使用 `sudo apt install ./Cage-<版本>-linux-amd64.deb` 安装。缺少 QEMU、GTK、WebKitGTK、OpenSSH 等主机依赖时，APT 会从系统配置的软件源补齐，再从应用菜单打开 Cage。详见 [Linux 指南](linux.md)。 |
 
