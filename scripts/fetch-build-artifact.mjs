@@ -40,15 +40,26 @@ function permanentHTTPFailure(code, http) {
   return code === 22 && /^4\d\d$/.test(http) && !["408", "425", "429"].includes(http);
 }
 
-function curl(url, file, resume) {
+function isSchannelRevocationOffline(code, stderr) {
+  return code === 35 && /\b(?:CRYPT_E_REVOCATION_OFFLINE|0x80092013)\b/i.test(stderr ?? "");
+}
+
+export function curlArgs(url, file, resume, { revokeBestEffort = false, platform = process.platform } = {}) {
+  return [
+    "--disable", "--fail", "--location", "--max-redirs", "5",
+    "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20",
+    "--speed-limit", "1", "--speed-time", "45",
+    ...(platform === "win32" && revokeBestEffort ? ["--ssl-revoke-best-effort"] : []),
+    ...(resume ? ["--continue-at", "-"] : []), "--output", file,
+    "--write-out", "%{http_code}", url,
+  ];
+}
+
+function curl(url, file, resume, options) {
   return new Promise((done, reject) => {
-    const child = spawn(curlCommand(), [
-      "--disable", "--fail", "--location", "--max-redirs", "5",
-      "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20",
-      "--speed-limit", "1", "--speed-time", "45",
-      ...(resume ? ["--continue-at", "-"] : []), "--output", file,
-      "--write-out", "%{http_code}", url,
-    ], { stdio: ["ignore", "pipe", process.platform === "win32" ? "pipe" : "inherit"] });
+    const child = spawn(curlCommand(), curlArgs(url, file, resume, options), {
+      stdio: ["ignore", "pipe", process.platform === "win32" ? "pipe" : "inherit"],
+    });
     let http = "", stderr = "";
     child.stderr?.on("data", chunk => {
       process.stderr.write(chunk);
@@ -103,14 +114,28 @@ export async function fetchBuildArtifact(url, expected, destination, transfer = 
   const stage = await mkdtemp(join(dirname(destination), ".cage-download-"));
   const part = join(stage, name + ".part");
   try {
+    let revokeBestEffort = false;
     for (let attempt = 1, transfers = 1; attempt <= 4 && transfers <= maxTransfers; attempt++, transfers++) {
       const before = await size(part) ?? 0;
       const resume = before > 0;
-      const { code, http, stderr } = await transfer(downloadURL, part, resume);
+      const { code, http, stderr } = await transfer(downloadURL, part, resume, { revokeBestEffort });
       // Schannel could not acquire local credentials. Let the existing Windows
       // fallback try the same pinned download without weakening TLS checks.
       if (code === 35 && /\b(?:SEC_E_NO_CREDENTIALS|0x8009030e)\b/i.test(stderr ?? "")) {
         throw new Error(`Could not download ${name} (curl exit ${code}, Schannel credentials unavailable).`);
+      }
+      // In proxy environments that cannot reach CRL/OCSP endpoints directly,
+      // Windows Schannel rejects the handshake with CRYPT_E_REVOCATION_OFFLINE.
+      // Retry with --ssl-revoke-best-effort while keeping certificate chain and
+      // pinned SHA-256/SHA-512 verification intact; never relax CRYPT_E_REVOKED.
+      if (isSchannelRevocationOffline(code, stderr)) {
+        if (!revokeBestEffort) {
+          revokeBestEffort = true;
+          attempt = Math.max(attempt - 1, 0);
+          console.warn(`Schannel revocation check offline for ${name}; retrying with --ssl-revoke-best-effort while keeping TLS and checksum verification.`);
+          continue;
+        }
+        throw new Error(`Could not download ${name} (curl exit ${code}, Schannel revocation check offline).`);
       }
       if (permanentHTTPFailure(code, http) && !(resume && http === "416")) {
         // A missing or forbidden object does not appear on retry.

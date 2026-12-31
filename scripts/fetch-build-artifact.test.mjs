@@ -4,7 +4,7 @@ import { appendFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fetchBuildArtifact, resolveArtifactURL } from "./fetch-build-artifact.mjs";
+import { curlArgs, fetchBuildArtifact, resolveArtifactURL } from "./fetch-build-artifact.mjs";
 
 const content = Buffer.from("verified build input");
 const checksum = createHash("sha256").update(content).digest("hex");
@@ -180,4 +180,75 @@ test("Schannel credential failure yields immediately to the Windows fallback, tr
   });
   assert.equal(attempts, 2);
   assert.deepEqual(await readFile(destination), content);
+});
+
+test("curlArgs adds --ssl-revoke-best-effort only on Windows when opted in", () => {
+  const defaultWin = curlArgs(url, "out.part", false, { platform: "win32" });
+  assert.ok(!defaultWin.includes("--ssl-revoke-best-effort"));
+  assert.ok(defaultWin.includes("--disable"));
+
+  const bestEffortWin = curlArgs(url, "out.part", true, { platform: "win32", revokeBestEffort: true });
+  assert.ok(bestEffortWin.includes("--ssl-revoke-best-effort"));
+  assert.ok(bestEffortWin.includes("--continue-at"));
+
+  const nonWin = curlArgs(url, "out.part", false, { platform: "darwin", revokeBestEffort: true });
+  assert.ok(!nonWin.includes("--ssl-revoke-best-effort"));
+});
+
+test("Schannel offline revocation enables best-effort retry while keeping strict checks for revoked certificates", async t => {
+  const { destination } = await fixture(t);
+  const seen = [];
+  await fetchBuildArtifact(url, checksum, destination, async (_url, part, resume, options) => {
+    seen.push({ resume, revokeBestEffort: Boolean(options?.revokeBestEffort) });
+    if (seen.length === 1) {
+      return {
+        code: 35,
+        http: "000",
+        stderr: "curl: (35) schannel: next InitializeSecurityContext failed: CRYPT_E_REVOCATION_OFFLINE (0x80092013)",
+      };
+    }
+    if (seen.length === 2) {
+      await writeFile(part, content.subarray(0, 6));
+      return { code: 18, http: "200" };
+    }
+    await appendFile(part, content.subarray(6));
+    return { code: 0, http: "206" };
+  });
+  assert.deepEqual(seen, [
+    { resume: false, revokeBestEffort: false },
+    { resume: false, revokeBestEffort: true },
+    { resume: true, revokeBestEffort: true },
+  ]);
+  assert.deepEqual(await readFile(destination), content);
+
+  // If revocation still reports offline after best-effort is enabled, fail fast
+  // to the Windows fallback rather than looping four times.
+  const second = await fixture(t);
+  let offlineAttempts = 0;
+  await assert.rejects(fetchBuildArtifact(url, checksum, second.destination, async (_url, _part, _resume, options) => {
+    offlineAttempts++;
+    return {
+      code: 35,
+      http: "000",
+      stderr: options?.revokeBestEffort
+        ? "curl: (35) schannel: CRYPT_E_REVOCATION_OFFLINE (0x80092013)"
+        : "curl: (35) schannel: next InitializeSecurityContext failed: 0x80092013",
+    };
+  }), /Schannel revocation check offline/);
+  assert.equal(offlineAttempts, 2);
+  assert.deepEqual(await readdir(second.root), []);
+
+  // A certificate actually reported as revoked (CRYPT_E_REVOKED / 0x80092010)
+  // must never relax revocation checking.
+  const third = await fixture(t);
+  const revokedFlags = [];
+  await assert.rejects(fetchBuildArtifact(url, checksum, third.destination, async (_url, _part, _resume, options) => {
+    revokedFlags.push(Boolean(options?.revokeBestEffort));
+    return {
+      code: 35,
+      http: "000",
+      stderr: "curl: (35) schannel: next InitializeSecurityContext failed: CRYPT_E_REVOKED (0x80092010)",
+    };
+  }), /curl exit 35/);
+  assert.ok(revokedFlags.length > 0 && revokedFlags.every(flag => flag === false));
 });
