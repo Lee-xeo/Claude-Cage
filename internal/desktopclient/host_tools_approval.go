@@ -79,10 +79,16 @@ func (a *HostApprovals) Approve(ctx context.Context, request hostbridge.CommandR
 	} else if err := a.checkProject(ctx, request.Project); err != nil {
 		return err
 	}
-	// If already granted (whole commands plugin or legacy project grant), skip
-	// the dialog-displayability limit so long scripts or agent prompts run.
-	if a.AlwaysAllowed(HostGrantPlugin+HostCommandsPlugin, HostCommandsPermissions) ||
-		(request.Project != "" && a.AlwaysAllowed(HostGrantProject+request.Project, []string{"commands"})) {
+	allowed := a.AlwaysAllowed(HostGrantPlugin+HostCommandsPlugin, HostCommandsPermissions)
+	if !allowed && request.Project != "" && a.AlwaysAllowed(HostGrantProject+request.Project, []string{"commands"}) {
+		// A scoped terminal may reuse a legacy project grant only for its own
+		// project or explicitly attached folders (--add-dir). Host mode still
+		// prompts when a scoped caller targets another project.
+		allowed = !a.AllowAnyDir || hostbridge.ClientScopeFromContext(ctx) == "" || a.checkProject(ctx, request.Project) == nil
+	}
+	// If already granted (whole commands plugin or applicable legacy project
+	// grant), skip the dialog-displayability limit so long scripts run.
+	if allowed {
 		if strings.ContainsRune(request.Command, '\x00') || strings.ContainsRune(request.Stdin, '\x00') {
 			return UnshowableRequest("the request contains NUL bytes and was not run")
 		}

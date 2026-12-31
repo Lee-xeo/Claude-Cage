@@ -398,11 +398,10 @@ var (
 )
 
 type resolvedHostToolScope struct {
-	workspace    string
-	profile      string
-	folders      []string
-	extra        []string
-	fromTerminal bool
+	workspace string
+	profile   string
+	folders   []string
+	extra     []string
 }
 
 func (s *Server) resolveHostToolScopeLocked(scope string) (resolvedHostToolScope, error) {
@@ -429,10 +428,9 @@ func (s *Server) resolveHostToolScopeLocked(scope string) (resolvedHostToolScope
 				}
 			}
 			return resolvedHostToolScope{
-				workspace:    entry.workspace,
-				folders:      entry.folders,
-				extra:        entry.extra,
-				fromTerminal: true,
+				workspace: entry.workspace,
+				folders:   entry.folders,
+				extra:     entry.extra,
 			}, nil
 		}
 	}
@@ -468,15 +466,14 @@ func (s *Server) checkCLIHostProjectContext(ctx context.Context, dir string) err
 	if err != nil {
 		return err
 	}
+	if dir == "" {
+		return errHostToolScopeDenied
+	}
 	if resolved.workspace == "" && resolved.profile == "" {
 		return nil
 	}
-	target := dir
-	if target == "" && resolved.fromTerminal && s.clientWorkspace == "" && s.preferences.Workspace != "" {
-		target = s.preferences.Workspace
-	}
-	if target != "" && (slices.Contains(resolved.folders, target) || slices.Contains(resolved.extra, target)) {
-		if _, shared := s.projectShares[target]; !shared {
+	if slices.Contains(resolved.folders, dir) || slices.Contains(resolved.extra, dir) {
+		if _, shared := s.projectShares[dir]; !shared {
 			return errHostToolScopeRevoked
 		}
 		return nil

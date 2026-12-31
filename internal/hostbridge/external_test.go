@@ -903,3 +903,65 @@ func TestProjectPluginRetryEnforcesSessionScopeAcrossRevocationAndSwitch(t *test
 		}
 	})
 }
+
+// Changing the selection does not move a running guest process. A recovery
+// after a lost connection, however, can start it for the newly selected folder.
+func TestGuestProjectAtDispatchAndRetry(t *testing.T) {
+	t.Setenv("TEST_PLUGIN", "prompts")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"tools/call", "prompts/get"} {
+		t.Run(method, func(t *testing.T) {
+			selected := "A"
+			wrongProject := errors.New("wrong project")
+			plugin := &External{
+				Manifest: Manifest{Name: "guest", Kind: KindGuest, Contributes: &Contributes{
+					MCPServers: []MCPServer{{ID: "main", Command: []string{exe, ProjectDirPlaceholder}}},
+				}},
+				SpawnWithProject: func(context.Context) (*exec.Cmd, string, error) {
+					return exec.Command(exe, selected), selected, nil
+				},
+				CheckProjectContext: func(ctx context.Context, dir string) error {
+					if ClientScopeFromContext(ctx) != dir {
+						return wrongProject
+					}
+					return nil
+				},
+			}
+			if err := plugin.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			defer plugin.Close()
+			check := func(caller string, want error) {
+				t.Helper()
+				ctx := WithClientScope(t.Context(), caller)
+				var err error
+				if method == "tools/call" {
+					_, err = plugin.CallForModel(ctx, "echo_note", json.RawMessage(`{"text":"ok"}`))
+				} else {
+					_, err = plugin.getPrompt(ctx, "summarize_note", nil)
+				}
+				if !errors.Is(err, want) {
+					t.Fatalf("caller %q, selected %q: got %v, want %v", caller, selected, err, want)
+				}
+			}
+			selected = "B"
+			check("B", wrongProject)
+			check("A", nil)
+			if err := plugin.session.Close(); err != nil {
+				t.Fatal(err)
+			}
+			check("A", wrongProject) // Recovered in B, no replay of A's request.
+			check("B", nil)
+			check("", nil) // Legacy guest checks still receive an empty directory.
+			selected = "A"
+			if err := plugin.Restart(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			check("B", wrongProject)
+			check("A", nil)
+		})
+	}
+}

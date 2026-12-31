@@ -679,6 +679,11 @@ func TestHostCLISessionScopesAllowParallelProjects(t *testing.T) {
 		t.Fatal("workbench terminal scope allowed access to projB")
 	}
 
+	// The current selection cannot identify a guest process awaiting restart.
+	if err := s.checkCLIHostProjectContext(ctxTerm, ""); !errors.Is(err, errHostToolScopeDenied) {
+		t.Fatalf("guest plugin without a known project: %v", err)
+	}
+
 	// Revoking projA's share and switching the workbench to projB must refuse
 	// both CLI and workbench scopes bound to projA without affecting projB.
 	delete(s.projectShares, projA)

@@ -234,7 +234,7 @@ func (s *Server) loadHostPlugins(serving bool, pages *hostTools) (*hostTools, *d
 		Include: localPageServer,
 	}
 	if pages != nil {
-		opts.Guest = s.guestPluginCommand
+		opts.GuestWithProject = s.guestPluginCommand
 		opts.Include = func(m hostbridge.Manifest) bool {
 			return !localPageServer(m) && (serving || workbenchUsesServer(m))
 		}
@@ -599,15 +599,24 @@ const hostPluginNeedsProject = "请先打开一个项目文件夹以使用此插
 // open, the environment's own directory, or a remote client's folder). It
 // never stands in another shared folder for the current one.
 func (s *Server) hostActiveProjectDir() string {
+	host, _ := s.activeProjectDirs()
+	return host
+}
+
+// activeProjectDirs reads host and guest spellings together so guest command
+// expansion and host approval refer to the same project even if the selection
+// changes during startup.
+func (s *Server) activeProjectDirs() (host, guest string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.clientWorkspace != "" {
-		return ""
+		return "", s.clientWorkspace
 	}
-	if _, shared := s.projectShares[s.preferences.Workspace]; shared {
-		return s.preferences.Workspace
+	dir := s.preferences.Workspace
+	if _, shared := s.projectShares[dir]; shared {
+		return dir, guestPath(dir)
 	}
-	return ""
+	return "", ""
 }
 
 // hostPluginRestartTimeout bounds restarting the plugins that take the
@@ -734,17 +743,8 @@ func (s *Server) recordProjectPluginProblem(tools *hostTools, name string, err e
 // guestActiveProjectDir is the active project folder as seen inside the
 // environment, or empty when no project is open.
 func (s *Server) guestActiveProjectDir() string {
-	s.mu.Lock()
-	clientWorkspace := s.clientWorkspace
-	s.mu.Unlock()
-	if clientWorkspace != "" {
-		return clientWorkspace
-	}
-	hostDir := s.hostActiveProjectDir()
-	if hostDir == "" {
-		return ""
-	}
-	return guestPath(hostDir)
+	_, guest := s.activeProjectDirs()
+	return guest
 }
 
 // missingProgramMessage explains what runtime is missing on this computer and

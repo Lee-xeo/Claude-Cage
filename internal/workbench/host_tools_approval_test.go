@@ -227,6 +227,56 @@ func TestCommandsAreAllowedForAProjectOnThePluginPage(t *testing.T) {
 	}
 }
 
+func TestHostModeLegacyGrantChecksTheCallingProject(t *testing.T) {
+	s := testServer(t)
+	a, b := t.TempDir(), t.TempDir()
+	s.projectShares = map[string]*projectShare{a: {}, b: {}}
+	useA := &hostCLIUse{workspace: a, folders: []string{a}, scope: "caller-a"}
+	useAWithB := &hostCLIUse{workspace: a, folders: []string{a}, extra: []string{b}, scope: "caller-a-add-b"}
+	useB := &hostCLIUse{workspace: b, folders: []string{b}, scope: "caller-b"}
+	for _, use := range []*hostCLIUse{useA, useAWithB, useB} {
+		s.registerCLIUse(use)
+		defer s.releaseCLIProcess(use)
+	}
+	tools, approvals := s.loadHostPlugins(true, &hostTools{})
+	defer tools.cancel()
+	if err := approvals.Grants.Grant(desktopclient.HostGrantProject+b, []string{"commands"}); err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	replyScope := desktop.Once
+	approvals.UIAsk = func(_ context.Context, req desktopclient.UIApprovalRequest) (desktop.Scope, bool) {
+		if req.Project != b || req.Dir != b {
+			t.Fatal("approval did not show the requested project")
+		}
+		asked++
+		return replyScope, true
+	}
+	request := hostbridge.CommandRequest{Command: "pwd", Project: b, Dir: b}
+	check := func(ctx context.Context, want int) {
+		t.Helper()
+		if err := approvals.Approve(ctx, request); err != nil || asked != want {
+			t.Fatalf("approval error=%v, prompts=%d, want %d", err, asked, want)
+		}
+	}
+	ctxA := hostbridge.WithClientScope(t.Context(), useA.scope)
+	ctxAWithB := hostbridge.WithClientScope(t.Context(), useAWithB.scope)
+	check(hostbridge.WithClientScope(t.Context(), useB.scope), 0)
+	check(ctxAWithB, 0) // Explicitly attached --add-dir B may reuse B's legacy grant.
+	replyScope = desktop.Deny
+	if err := approvals.Approve(ctxA, request); err == nil || asked != 1 {
+		t.Fatalf("denied cross-project prompt: err=%v prompts=%d, want refusal and 1 prompt", err, asked)
+	}
+	replyScope = desktop.Once
+	check(ctxA, 2)
+	check(ctxA, 3)        // Once does not extend B's saved grant to A.
+	check(t.Context(), 3) // The unscoped Desktop client keeps its previous behavior.
+	if err := approvals.Grants.Grant(desktopclient.HostGrantPlugin+desktopclient.HostCommandsPlugin, desktopclient.HostCommandsPermissions); err != nil {
+		t.Fatal(err)
+	}
+	check(ctxA, 3) // A computer-wide grant still covers both projects.
+}
+
 func TestHostModeAlwaysGrantCoversArbitraryDirsFilesAndLongCommands(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "host-grants.json")
 	var asked atomic.Int32
