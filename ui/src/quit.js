@@ -1,3 +1,17 @@
+import { localizeBackendMessage } from "./backend-message.mjs";
+
+// Translate on render so the job and the rejected promise retain the backend text.
+export function quitStatusMessage({ error, desktopOnly }, connectionError, tr) {
+  if (error) {
+    if (desktopOnly || typeof error !== "string") return error;
+    const message = localizeBackendMessage(error, tr);
+    return message === error.trim() ? error : message;
+  }
+  return connectionError
+    ? tr("正在恢复工作台连接，恢复后会继续确认停止结果。")
+    : tr("停止完成后 Cage 会自动退出。取消自动退出只保留窗口，环境仍会停止。");
+}
+
 // Only the stop requested by this window can authorize its automatic exit.
 export function stopExitState(status, jobId) {
   const job = status.job;

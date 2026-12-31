@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { httpErrorMessage } from "./error-message.mjs";
+import { formatMessage } from "./message-catalog.mjs";
 import {
   buildNotificationContent,
   createNotificationDeduplicator,
@@ -66,4 +69,23 @@ test("dispatchDesktopNotification sends once per event id and passes sound and t
   assert.equal(calls[0].payload.terminal_id, "0123456789abcdef");
   assert.equal(calls[0].payload.connection_id, "local");
   assert.equal(calls[0].payload.sound, false);
+});
+
+test("notification preference errors from the desktop endpoint use the active catalog", () => {
+  const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
+  const handler = read("../../internal/desktopclient/notifications.go");
+  const errors = [...handler.matchAll(/http\.Error\(w, "([^"]+)", http\.(StatusBadRequest|StatusInternalServerError)\)/g)];
+  assert.ok(errors.some(([, , code]) => code === "StatusBadRequest"));
+  const languages = JSON.parse(read("../../internal/uilocale/languages.json"));
+  for (const { id } of languages) {
+    if (id === "zh-CN") continue;
+    const catalog = JSON.parse(read(`./locales/${id}.json`));
+    const translate = (key, ...args) => formatMessage(catalog[key] ?? key, ...args);
+    for (const [, message, code] of errors) {
+      const status = code === "StatusBadRequest" ? 400 : 500;
+      assert.ok(catalog[message]?.trim(), `${id}: missing notification error "${message}"`);
+      const text = httpErrorMessage("/client/notifications", status, message + "\n", "text/plain", "POST", translate);
+      assert.equal(text, catalog[message], id);
+    }
+  }
 });

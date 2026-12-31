@@ -10,6 +10,50 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 )
 
+func TestDesktopImportKeepsDamagedDestinationAndImportsOtherDownloads(t *testing.T) {
+	full := t.TempDir()
+	entry := filepath.Dir(desktopclient.DesktopConfigPath(filepath.Join(full, "config.json")))
+	instance := randomToken()
+	from := filepath.Join(full, "client", "remote-downloads", instance)
+	to := filepath.Join(entry, "remote-downloads", instance)
+	other := "722f6417-7290-42d6-95f9-8de08970f23d"
+	for _, id := range []string{testBrowserFileID, other} {
+		saved := desktopclient.SavedDownload{ID: id, InstanceID: instance, Name: "file.txt", Path: filepath.Join(full, "file.txt"), SavedAt: time.Now().UTC()}
+		if err := writePrivate(desktopclient.SavedDownloadPath(from, id), saved); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := desktopclient.SavedDownloadPath(to, testBrowserFileID)
+	// A temporarily inaccessible destination must leave the import retryable.
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := importDesktopConnections(full, entry); err == nil {
+		t.Fatal("destination access error was ignored")
+	}
+	if _, err := os.Stat(filepath.Join(entry, "downloads-imported.json")); !os.IsNotExist(err) {
+		t.Fatal("failed import cannot be retried", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivate(path, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := importDesktopConnections(full, entry); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "{" {
+		t.Fatal("migration replaced a damaged destination", err)
+	}
+	if saved, err := desktopclient.ReadSavedDownload(to, other); err != nil || saved.InstanceID != instance {
+		t.Fatal("other download not imported", err)
+	}
+}
+
 func TestDesktopImportPreservesBothLegacyProfilesAndRemovedHost(t *testing.T) {
 	full := t.TempDir()
 	entry := filepath.Dir(desktopclient.DesktopConfigPath(filepath.Join(full, "config.json")))

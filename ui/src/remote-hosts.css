@@ -37,8 +37,20 @@
 .ssh-local-action, .ssh-help { border-top:1px solid var(--line); padding-top:13px; margin:18px 0 10px; }
 .ssh-sidebar-body button, .environment-picker button, .ssh-fallback { display:inline-flex; align-items:center; justify-content:center; gap:7px; }
 .ssh-sidebar-body .ssh-host-row { justify-content:flex-start; }
-.environment-picker { flex:1; min-width:0; overflow:auto; display:flex; flex-direction:column; padding:20px 24px 32px; background:var(--paper); }
-.environment-picker-header { display:flex; align-items:center; justify-content:flex-end; width:100%; flex:none; }
+.ssh-sidebar-body > button { max-width:100%; height:auto; white-space:normal; }
+/* Keep the language control independent of the picker body. When the host
+   list takes over a narrow window, the same control stays first in Tab order. */
+.client-stage:has(> .environment-picker-header) {
+  display:grid;
+  grid-template-columns:auto minmax(0, 1fr);
+  grid-template-rows:auto minmax(0, 1fr);
+}
+.environment-picker-header {
+  grid-column:2; display:flex; align-items:center; justify-content:flex-end;
+  padding:20px 24px 0; min-width:0; background:var(--paper);
+}
+.environment-picker-header + .ssh-sidebar { grid-column:1; grid-row:1 / -1; }
+.environment-picker { grid-column:2; min-width:0; overflow:auto; display:flex; flex-direction:column; padding:0 24px 32px; background:var(--paper); }
 .environment-picker-body { width:min(100%,492px); margin:clamp(24px,10vh,116px) auto 0; }
 .environment-logo { width:40px; height:40px; object-fit:contain; margin-bottom:12px; }
 .environment-picker h1 { font-size:1.7rem; margin:0 0 8px; color:var(--strong); }
@@ -80,6 +92,26 @@
 @media(max-width:640px) {
   .client-stage:has(.ssh-sidebar) > .client-workbench, .client-stage:has(.ssh-sidebar) > .environment-picker { display:none; }
   .ssh-sidebar { flex:1; width:100%; max-width:none; }
+  .client-stage:has(> .environment-picker-header + .ssh-sidebar) { display:flex; flex-direction:column; }
+  .environment-picker-header:has(+ .ssh-sidebar) { padding:8px 12px; border-bottom:1px solid var(--line); }
+  .environment-picker-header + .ssh-sidebar {
+    position:static; flex:1; width:100%; min-height:0; max-width:none;
+    border:0; box-shadow:none;
+  }
   .client-toolbar, .local-background { padding:6px 10px; }
   .local-background span { display:block; margin:0; }
 }
+
+.migration-choice { display:flex; gap:10px; padding:10px 12px; border-radius:8px; align-items:center; cursor:pointer; overflow-wrap:anywhere; }
+.migration-choice:hover { background:var(--hover); }
+.migration-choice:has(input:checked) { background:var(--selected); }
+.migration-choice input { accent-color:var(--accent); }
+.migration-choice small { display:block; color:var(--muted); margin-top:3px; }
+.migration-choice + p { margin-top:16px; }
+.ssh-migration { width:min(100%,520px); margin:clamp(8px,8vh,80px) auto; line-height:1.65; overflow-wrap:anywhere; }
+.ssh-migration p { color:var(--muted); }
+.ssh-migration strong, .ssh-migration bdi { color:var(--strong); }
+.ssh-migration dl > div, .ssh-migration footer { display:flex; align-items:center; justify-content:space-between; padding:12px 0; border-top:1px solid var(--line); }
+.ssh-migration footer { justify-content:flex-end; gap:10px; flex-wrap:wrap; }
+.ssh-migration .error-message { color:var(--danger); }
+.management-header .migration-start { margin-inline-start:auto; }

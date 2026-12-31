@@ -108,7 +108,7 @@ func (s *Server) openProject(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	} else if activateLocal {
 		preferences.Workspace = workspace
-		if err = writePrivate(filepath.Join(s.profile, "workbench.json"), preferences); err != nil {
+		if err = s.savePreferences(preferences); err != nil {
 			requestError(w, err)
 			return
 		}
@@ -183,6 +183,7 @@ func startProjectTransport(cmd *exec.Cmd, path string, owner *reversesshfs.Owner
 		_ = share.transport.Close()
 		return nil, err
 	}
+	reversesshfs.KeepFullSpeed(cmd.Process)
 	go func() {
 		defer close(share.done)
 		if owner != nil {
@@ -194,6 +195,43 @@ func startProjectTransport(cmd *exec.Cmd, path string, owner *reversesshfs.Owner
 		_ = cmd.Wait()
 	}()
 	return share, nil
+}
+
+// The mount must expose this transfer's challenge. A mountpoint alone
+// could be a leftover from a previous connection.
+func (s *Server) shareProbe(ctx context.Context, root, probe, challenge string) func() bool {
+	script := "mountpoint -q -- " + shellescape.Quote(guestPath(root)) + " && test \"$(cat -- " + shellescape.Quote(guestPath(probe)) + ")\" = " + shellescape.Quote(challenge)
+	return func() bool {
+		_, err := s.guestQuick(ctx, script)
+		return err == nil
+	}
+}
+
+// The transport or the operation can end while a readiness probe is in flight.
+func (p *projectShare) waitReady(ctx context.Context, probe func() bool) bool {
+	for ctx.Err() == nil {
+		select {
+		case <-p.done:
+			return false
+		default:
+		}
+		if probe() {
+			select {
+			case <-p.done:
+				return false
+			default:
+				return ctx.Err() == nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-p.done:
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return false
 }
 
 // Called under the lifecycle lock. Each SFTP server is rooted in exactly the
@@ -237,7 +275,9 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	mount := containerenv.NewShareMount(s.profile, guestPath(path))
 	// Stale FUSE mounts can remain after a control-service restart. Only reconnect
 	// this explicitly authorized path, without changing other projects' mounts.
-	prepared, err := s.guest(ctx, mount.Prepare())
+	// Reuse the control session for setup and readiness checks. Only the
+	// confined file stream needs a separate connection per project.
+	prepared, err := s.guestQuick(ctx, mount.Prepare())
 	if err != nil {
 		return errors.New("无法在 Cage 中准备项目目录")
 	}
@@ -267,19 +307,12 @@ func (s *Server) ensureProjectShare(path string) (returned error) {
 	if err != nil {
 		return err
 	}
-	for {
-		if _, err = s.guest(ctx, "mountpoint -q "+shellescape.Quote(guestPath(path))+" && test \"$(cat "+shellescape.Quote(guestPath(probe.Name()))+")\" = "+shellescape.Quote(challenge)); err == nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			share.close()
+	if !share.waitReady(ctx, s.shareProbe(ctx, path, probe.Name(), challenge)) {
+		share.close()
+		if ctx.Err() != nil {
 			return errors.New("项目文件夹连接超时，原有环境与会话保持运行")
-		case <-share.done:
-			share.close()
-			return errors.New("项目文件夹未能连接，原有环境与会话保持运行")
-		case <-time.After(100 * time.Millisecond):
 		}
+		return errors.New("项目文件夹未能连接，原有环境与会话保持运行")
 	}
 	s.mu.Lock()
 	if s.projectShares == nil {
@@ -397,28 +430,26 @@ func (s *Server) setProjectError(path string, err error) {
 // The saved directory grants are the project list. Retain a legacy current
 // selection as an ordinary project, without granting the transfer directory.
 func (s *Server) projectPaths() ([]string, error) {
-	var saved sharedProjects
-	if b, err := os.ReadFile(filepath.Join(s.profile, "projects.json")); err == nil {
-		if err = json.Unmarshal(b, &saved); err != nil {
-			return nil, err
-		}
-	} else if !os.IsNotExist(err) {
+	saved, err := s.readSharedProjects()
+	if err != nil {
 		return nil, err
 	}
-	paths := []string{}
+	return s.projectPathsFrom(saved), nil
+}
+
+func (s *Server) projectPathsFrom(saved sharedProjects) []string {
+	paths := make([]string, 0, len(saved.Paths)+1)
+	seen := make(map[string]bool, len(saved.Paths)+1)
 	s.mu.Lock()
 	current := s.preferences.Workspace
 	s.mu.Unlock()
 	for _, path := range append(saved.Paths, current) {
-		found := path == ""
-		for _, existing := range paths {
-			found = found || path == existing
-		}
-		if !found {
+		if path != "" && !seen[path] {
+			seen[path] = true
 			paths = append(paths, path)
 		}
 	}
-	return s.appendClientMounts(paths), nil
+	return s.appendClientMounts(paths)
 }
 
 func (s *Server) projectWorkspace(path string) (string, error) {
@@ -494,7 +525,7 @@ func (s *Server) restoreProjectShares() {
 		s.mu.Unlock()
 		if next.Workspace == "" {
 			next.Workspace = firstRestored
-			if err := writePrivate(filepath.Join(s.profile, "workbench.json"), next); err == nil {
+			if err := s.savePreferences(next); err == nil {
 				s.mu.Lock()
 				if s.preferences.Workspace == "" {
 					s.preferences.Workspace = firstRestored
@@ -512,7 +543,12 @@ func (s *Server) closeProjectShares() {
 	s.mu.Lock()
 	shares := s.projectShares
 	s.projectShares = nil
+	base := s.baseShare
+	s.baseShare = nil
 	s.mu.Unlock()
+	if base != nil {
+		base.close()
+	}
 	for _, share := range shares {
 		share.stop()
 	}

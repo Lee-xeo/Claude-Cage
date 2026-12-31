@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,15 +28,43 @@ const (
 var ErrGateClosed = errors.New("Cage 外网未放行，请在工作台完成关键检查")
 
 type GateCounters struct {
-	TCPDenied     uint64 `json:"tcp_denied"`
-	UDPDenied     uint64 `json:"udp_denied"`
-	IPv6Denied    uint64 `json:"ipv6_denied"`
-	PrivateDenied uint64 `json:"private_denied"`
-	DNSDenied     uint64 `json:"dns_denied"`
-	ProbeTCP      uint64 `json:"probe_tcp"`
-	ProbeDNS      uint64 `json:"probe_dns"`
-	FaultTCP      uint64 `json:"fault_tcp"`
-	FaultDNS      uint64 `json:"fault_dns"`
+	TCPDenied        uint64 `json:"tcp_denied"`
+	UDPDenied        uint64 `json:"udp_denied"`
+	IPv6Denied       uint64 `json:"ipv6_denied"`
+	PrivateDenied    uint64 `json:"private_denied"`
+	DNSDenied        uint64 `json:"dns_denied"`
+	ProbeTCP         uint64 `json:"probe_tcp"`
+	ProbeDNS         uint64 `json:"probe_dns"`
+	FaultTCP         uint64 `json:"fault_tcp"`
+	FaultDNS         uint64 `json:"fault_dns"`
+	TelemetryBlocked uint64 `json:"telemetry_blocked,omitempty"`
+}
+
+// DNSObservation records a bounded summary of a guest DNS query domain.
+// It never stores query payloads, resolved IP addresses, or credentials.
+type DNSObservation struct {
+	Domain   string    `json:"domain"`
+	Count    uint64    `json:"count"`
+	Blocked  bool      `json:"blocked,omitempty"`
+	LastSeen time.Time `json:"last_seen"`
+}
+
+const (
+	maxMaintenanceLeaseTTL = 30 * time.Minute
+	maxMaintenanceIPs      = 512
+	maxDNSObservations     = 128
+)
+
+type maintenanceLease struct {
+	resolver    *Egress
+	permit      context.Context
+	cancel      context.CancelFunc
+	id          string
+	hosts       map[string]bool
+	resolvedIPs map[netip.Addr]time.Time
+	until       time.Time
+	timer       *time.Timer
+	connections map[*gateConn]struct{}
 }
 
 type GateStatus struct {
@@ -74,6 +103,8 @@ type EgressGate struct {
 	timer                             *time.Timer
 	connections                       map[*gateConn]struct{}
 	probeRequests                     int
+	maintenance                       *maintenanceLease
+	dnsObservations                   map[string]*DNSObservation
 }
 
 func NewEgressGate(cfg Config) (*EgressGate, error) {
@@ -347,6 +378,9 @@ func (g *EgressGate) Allows(network string, dst netip.AddrPort) bool {
 	if active && g.state.Mode == GateOpen && public {
 		return true
 	}
+	if public && network == "tcp" && (dst.Port() == 80 || dst.Port() == 443) && g.maintenanceAllowsLocked(dst.Addr().Unmap()) {
+		return true
+	}
 	switch network {
 	case "tcp":
 		g.state.Counters.TCPDenied++
@@ -368,9 +402,14 @@ func (g *EgressGate) operation(ctx context.Context, diagnostic bool) (context.Co
 	if !g.validLocked(g.epoch) || (!diagnostic && g.state.Mode != GateOpen) || (diagnostic && g.state.Mode != GateChecking) {
 		return nil, nil, 0, ErrGateClosed
 	}
-	child, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(g.epochContext, cancel)
-	return child, func() { stop(); cancel() }, g.epoch, nil
+	child, done := withPermit(ctx, g.epochContext)
+	return child, done, g.epoch, nil
+}
+
+func withPermit(parent, permit context.Context) (context.Context, func()) {
+	child, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(permit, cancel)
+	return child, func() { stop(); cancel() }
 }
 
 func (g *EgressGate) track(c net.Conn, epoch uint64) (net.Conn, error) {
@@ -410,7 +449,207 @@ func (g *EgressGate) DialContext(ctx context.Context, network, addr string) (net
 	if !g.raw.Allows("tcp", dst) {
 		return nil, ErrGateClosed
 	}
+	if m := g.maintenanceForAddr(dst); m != nil {
+		return g.dialMaintenance(ctx, m, network, addr)
+	}
 	return g.dialDNS(ctx, network, addr)
+}
+
+func (g *EgressGate) maintenanceValidLocked(m *maintenanceLease) bool {
+	return m != nil && g.maintenance == m && time.Now().Before(m.until)
+}
+
+func (g *EgressGate) maintenanceAllowsLocked(addr netip.Addr) bool {
+	m := g.maintenance
+	if !g.maintenanceValidLocked(m) {
+		return false
+	}
+	exp, ok := m.resolvedIPs[addr]
+	return ok && time.Now().Before(exp)
+}
+
+func (g *EgressGate) maintenanceForAddr(dst netip.AddrPort) *maintenanceLease {
+	if dst.Port() != 80 && dst.Port() != 443 {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.validLocked(g.epoch) && g.state.Mode == GateOpen {
+		return nil
+	}
+	if g.maintenanceAllowsLocked(dst.Addr().Unmap()) {
+		return g.maintenance
+	}
+	return nil
+}
+
+// HTTP can outlive the request that started a dial. Bind both the resolver
+// and the resulting software downloads to the lease that authorized them.
+func (g *EgressGate) dialMaintenance(ctx context.Context, m *maintenanceLease, network, addr string) (net.Conn, error) {
+	if m.permit.Err() != nil {
+		return nil, ErrGateClosed
+	}
+	ctx, done := withPermit(ctx, m.permit)
+	defer done()
+	c, err := g.raw.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	g.mu.Lock()
+	if !g.maintenanceValidLocked(m) {
+		g.mu.Unlock()
+		_ = c.Close()
+		return nil, ErrGateClosed
+	}
+	wrapped := &gateConn{Conn: c, gate: g, epoch: g.epoch, maintenance: m}
+	m.connections[wrapped] = struct{}{}
+	g.mu.Unlock()
+	return wrapped, nil
+}
+
+// isForbiddenMaintenanceHost prevents business/API hosts from ever being
+// granted a temporary maintenance lease. downloads.claude.ai is explicitly
+// permitted so official Debian packages can install over the virtual NIC.
+func isForbiddenMaintenanceHost(host string) bool {
+	if host == "downloads.claude.ai" {
+		return false
+	}
+	for _, blocked := range []string{"anthropic.com", "claude.ai", "claude.com"} {
+		if host == blocked || strings.HasSuffix(host, "."+blocked) {
+			return true
+		}
+	}
+	return false
+}
+
+// BeginMaintenance opens a bounded host-side allowlist lease so guest APT and
+// package installers can run transparently over the virtual NIC with zero
+// in-guest proxy listeners or proxy environment variables.
+func (g *EgressGate) BeginMaintenance(hosts []string, ttl time.Duration) (string, error) {
+	if ttl <= 0 || ttl > maxMaintenanceLeaseTTL {
+		ttl = maxMaintenanceLeaseTTL
+	}
+	allowed := make(map[string]bool, len(hosts))
+	for _, raw := range hosts {
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if h == "" || strings.ContainsAny(h, "/:*? \t\r\n") {
+			continue
+		}
+		if _, err := netip.ParseAddr(h); err == nil {
+			return "", errors.New("maintenance allowlist must contain hostnames, not IP literals")
+		}
+		if isForbiddenMaintenanceHost(h) {
+			return "", errors.New("business or API host is not permitted in maintenance lease")
+		}
+		allowed[h] = true
+	}
+	if len(allowed) == 0 {
+		return "", errors.New("maintenance allowlist is empty")
+	}
+	var idBytes [16]byte
+	if _, err := rand.Read(idBytes[:]); err != nil {
+		return "", err
+	}
+	id := hex.EncodeToString(idBytes[:])
+	g.mu.Lock()
+	// Use the configured proxy and DoH endpoints in a lease-private pool.
+	// The ordinary pool requires GateOpen and must never reuse these tunnels.
+	resolver, err := NewEgress(g.config)
+	if err != nil {
+		g.mu.Unlock()
+		return "", err
+	}
+	old := g.revokeMaintenanceLocked()
+	m := &maintenanceLease{
+		resolver:    resolver,
+		id:          id,
+		hosts:       allowed,
+		resolvedIPs: make(map[netip.Addr]time.Time),
+		until:       time.Now().Add(ttl),
+		connections: make(map[*gateConn]struct{}),
+	}
+	m.permit, m.cancel = context.WithCancel(context.Background())
+	resolver.client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return g.dialMaintenance(ctx, m, network, addr)
+	}
+	m.timer = time.AfterFunc(ttl, func() { g.EndMaintenance(id) })
+	g.maintenance = m
+	g.mu.Unlock()
+	closeGateConnections(old)
+	return id, nil
+}
+
+// EndMaintenance revokes a maintenance lease and closes all its connections
+// without altering the normal GateStatus mode.
+func (g *EgressGate) EndMaintenance(leaseID string) {
+	g.mu.Lock()
+	m := g.maintenance
+	if m == nil || (leaseID != "" && m.id != leaseID) {
+		g.mu.Unlock()
+		return
+	}
+	conns := g.revokeMaintenanceLocked()
+	g.mu.Unlock()
+	closeGateConnections(conns)
+}
+
+// Snapshot under mu: a closing tunnel also removes itself from this map.
+func (g *EgressGate) revokeMaintenanceLocked() []*gateConn {
+	m := g.maintenance
+	if m == nil {
+		return nil
+	}
+	g.maintenance = nil
+	m.timer.Stop()
+	m.cancel()
+	conns := make([]*gateConn, 0, len(m.connections))
+	for c := range m.connections {
+		conns = append(conns, c)
+	}
+	return conns
+}
+
+func (g *EgressGate) recordDNSObservationLocked(domain string, blocked bool) {
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if domain == "" {
+		return
+	}
+	if g.dnsObservations == nil {
+		g.dnsObservations = make(map[string]*DNSObservation)
+	}
+	if obs, ok := g.dnsObservations[domain]; ok {
+		obs.Count++
+		obs.Blocked = obs.Blocked || blocked
+		obs.LastSeen = time.Now().UTC()
+		return
+	}
+	if len(g.dnsObservations) >= maxDNSObservations {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range g.dnsObservations {
+			if oldestKey == "" || v.LastSeen.Before(oldestTime) {
+				oldestKey, oldestTime = k, v.LastSeen
+			}
+		}
+		delete(g.dnsObservations, oldestKey)
+	}
+	g.dnsObservations[domain] = &DNSObservation{
+		Domain:   domain,
+		Count:    1,
+		Blocked:  blocked,
+		LastSeen: time.Now().UTC(),
+	}
+}
+
+// DNSObservations returns a snapshot of bounded domain-level DNS observations.
+func (g *EgressGate) DNSObservations() []DNSObservation {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]DNSObservation, 0, len(g.dnsObservations))
+	for _, obs := range g.dnsObservations {
+		out = append(out, *obs)
+	}
+	return out
 }
 
 // Shared guarded dial; the resolver is the only caller allowed to supply names.
@@ -420,6 +659,9 @@ func (g *EgressGate) dialDNS(ctx context.Context, network, addr string) (net.Con
 		return nil, err
 	}
 	defer done()
+	if auth, ok := ctx.Value(nodeDNSKey{}).(nodeDNSAuthorization); ok && auth.epoch != epoch {
+		return nil, ErrGateClosed
+	}
 	c, err := g.raw.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
@@ -427,22 +669,66 @@ func (g *EgressGate) dialDNS(ctx context.Context, network, addr string) (net.Con
 	return g.track(c, epoch)
 }
 
-func (g *EgressGate) ExchangeDNS(ctx context.Context, query *dns.Msg) (*dns.Msg, error) {
-	ctx, done, epoch, err := g.operation(ctx, false)
-	if err != nil {
-		g.mu.Lock()
+func (g *EgressGate) maintenanceDNS(parent context.Context, query *dns.Msg, host string) (*dns.Msg, error) {
+	g.mu.Lock()
+	m := g.maintenance
+	if !g.maintenanceValidLocked(m) || len(query.Question) != 1 || !m.hosts[host] {
 		g.state.Counters.DNSDenied++
+		g.recordDNSObservationLocked(host, true)
 		g.mu.Unlock()
+		return nil, ErrGateClosed
+	}
+	g.mu.Unlock()
+
+	ctx, done := withPermit(parent, m.permit)
+	defer done()
+	reply, err := m.resolver.ExchangeDNS(ctx, query)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.maintenanceValidLocked(m) {
+		return nil, ErrGateClosed
+	}
+	if err != nil {
 		return nil, err
 	}
+	for _, ans := range reply.Answer {
+		if len(m.resolvedIPs) >= maxMaintenanceIPs {
+			break
+		}
+		if a, ok := ans.(*dns.A); ok {
+			if addr, ok := netip.AddrFromSlice(a.A.To4()); ok {
+				m.resolvedIPs[addr] = m.until
+			}
+		}
+	}
+	g.recordDNSObservationLocked(host, false)
+	return reply, nil
+}
+
+func (g *EgressGate) ExchangeDNS(parent context.Context, query *dns.Msg) (*dns.Msg, error) {
+	var queryHost string
+	if len(query.Question) > 0 {
+		queryHost = strings.ToLower(strings.TrimSuffix(query.Question[0].Name, "."))
+	}
+	ctx, done, epoch, err := g.operation(parent, false)
+	if err != nil {
+		return g.maintenanceDNS(parent, query, queryHost)
+	}
 	defer done()
-	started := time.Now()
-	r, upstream, err := g.raw.resolveDNS(ctx, query)
+	ctx = context.WithValue(ctx, nodeDNSKey{}, nodeDNSAuthorization{epoch: epoch})
+	r, started, err := g.raw.resolveDNS(ctx, query)
 	g.mu.Lock()
 	valid := g.validLocked(epoch)
+	if queryHost != "" {
+		blocked := started.IsZero() && r != nil && r.Rcode == dns.RcodeNameError && isThirdPartyTelemetryDomain(queryHost)
+		if blocked {
+			g.state.Counters.TelemetryBlocked++
+		}
+		g.recordDNSObservationLocked(queryHost, blocked)
+	}
 	// A late timeout must not undo recovery already observed on a newer
 	// query. The fixed diagnostic probe uses a separate pool and no vote.
-	if valid && upstream && ctx.Err() == nil && started.After(g.lastDNSStart) {
+	if valid && !started.IsZero() && ctx.Err() == nil && started.After(g.lastDNSStart) {
 		g.lastDNSStart = started
 		g.state.DNSUnavailable = err != nil
 	}
@@ -455,10 +741,11 @@ func (g *EgressGate) ExchangeDNS(ctx context.Context, query *dns.Msg) (*dns.Msg,
 
 type gateConn struct {
 	net.Conn
-	gate    *EgressGate
-	epoch   uint64
-	once    sync.Once
-	account *accountLease // optional, protected by gate.mu
+	gate        *EgressGate
+	epoch       uint64
+	once        sync.Once
+	account     *accountLease     // optional, protected by gate.mu
+	maintenance *maintenanceLease // optional, protected by gate.mu
 }
 
 type accountLease struct {
@@ -523,6 +810,12 @@ func (c *gateConn) SetDeadline(t time.Time) error {
 }
 
 func (c *gateConn) valid() bool {
+	if c.maintenance != nil {
+		c.gate.mu.Lock()
+		ok := c.gate.maintenanceValidLocked(c.maintenance)
+		c.gate.mu.Unlock()
+		return ok
+	}
 	// Check the authoritative node clock before taking the gate lock.
 	// A delayed expiry callback must not keep sibling connections alive.
 	if c.account != nil && !c.account.node.current(c.account.permit) {
@@ -571,6 +864,9 @@ func (c *gateConn) Close() error {
 		c.gate.mu.Lock()
 		if c.account != nil {
 			c.account.stop()
+		}
+		if c.maintenance != nil {
+			delete(c.maintenance.connections, c)
 		}
 		delete(c.gate.connections, c)
 		c.gate.mu.Unlock()

@@ -13,6 +13,19 @@ socket_path = directory / 'input.sock'
 limit = 32768
 
 
+def socket_call(operation, path):
+    # Linux limits the address passed to bind/connect to 107 bytes. Keep
+    # the socket in its private profile directory so existing probes work.
+    if len(os.fsencode(path)) <= 107:
+        return operation(str(path))
+    parent, name = os.path.split(path)
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        return operation(f'/proc/self/fd/{fd}/{name}')
+    finally:
+        os.close(fd)
+
+
 def request():
     data = sys.stdin.buffer.readline(limit + 1)
     if not data:
@@ -21,7 +34,7 @@ def request():
         raise ValueError('Invalid input request')
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(3)
-        client.connect(str(socket_path))
+        socket_call(client.connect, socket_path)
         client.sendall(data)
         result = client.makefile('rb').readline(limit + 1)
     if len(result) > limit or not result.endswith(b'\n'):
@@ -65,7 +78,7 @@ from gi.repository import IBus, GLib
 IBus.init()
 active = None
 engines = []
-probe_key = 0xffd5  # F24: consumed by this engine to refresh Chromium's caret.
+probe_key = 0xffd5  # F24 refreshes the application's caret without typing text.
 probe_wait = 0.3  # Longest wait for the probe key before a field counts as unavailable.
 
 
@@ -94,7 +107,36 @@ def prepare_probe():
         return False
 
 
-probe_ready = prepare_probe()
+def probe_sender():
+    if not prepare_probe():
+        return None
+    try:
+        from Xlib import X, display
+        from Xlib.ext import xtest
+    except ImportError:
+        # Older installations can have IBus and xdotool without python-xlib.
+        # Finish the key pair before servicing the next request.
+        def send_pair():
+            subprocess.run(['xdotool', 'key', '--delay', '0', 'F24'], check=True,
+                           timeout=probe_wait, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return send_pair
+
+    connection = display.Display()
+    code = connection.keysym_to_keycode(probe_key)
+    if not code:
+        return None
+
+    def send():
+        # Under load, separate processes can press F24 before the preceding
+        # release. Queue both events on one connection to keep them in order.
+        xtest.fake_input(connection, X.KeyPress, code)
+        xtest.fake_input(connection, X.KeyRelease, code)
+        connection.flush()
+
+    return send
+
+
+send_probe = probe_sender()
 
 
 class Engine(IBus.Engine):
@@ -107,8 +149,8 @@ class Engine(IBus.Engine):
         self.sequence = -1
         self.rect = None
         self.purpose = 0
-        self.probing = False
-        self.probe_seen = False
+        self.probe_waiters = []
+        self.probe_pressed = False
         self.reachable = False
         self.updated = 0
 
@@ -129,6 +171,7 @@ class Engine(IBus.Engine):
         # A single engine can be reused for different application fields.
         global active
         if self.context_path != str(path):
+            self.finish_probe()
             self.clear()
             self.context = secrets.token_hex(16)
             self.rect = None
@@ -141,8 +184,7 @@ class Engine(IBus.Engine):
         global active
         self.clear()
         self.rect = None
-        self.probing = False
-        self.reachable = False
+        self.finish_probe()
         if active is self:
             active = None
 
@@ -150,9 +192,9 @@ class Engine(IBus.Engine):
         self.do_focus_out()
 
     def do_reset(self):
+        self.finish_probe()
         self.clear()
         self.context = secrets.token_hex(16)
-        self.reachable = False
 
     def do_set_cursor_location(self, x, y, width, height):
         self.rect = [x, y, width, height]
@@ -160,12 +202,39 @@ class Engine(IBus.Engine):
     def do_set_content_type(self, purpose, hints):
         self.purpose = int(purpose)
 
-    def do_process_key_event(self, keyval, keycode, state):
-        if self.probing and keyval == probe_key:
-            self.probe_seen = True
-            self.reachable = True
-            return True
+    def probe(self, reply):
+        # All readers waiting for this field share one key and one deadline.
+        if not self.probe_waiters:
+            try:
+                send_probe()
+            except (OSError, subprocess.SubprocessError):
+                self.reachable = False
+                reply(False)
+                return
+            self.probe_timer = GLib.timeout_add(round(probe_wait * 1000), self.finish_probe)
+        self.probe_waiters.append(reply)
+
+    def finish_probe(self, seen=False):
+        self.reachable = seen and self is active
+        if self.probe_waiters:
+            GLib.source_remove(self.probe_timer)
+            pending, self.probe_waiters = self.probe_waiters, []
+            for reply in pending:
+                reply(self.reachable)
         return False
+
+    def do_process_key_event(self, keyval, keycode, state):
+        if keyval != probe_key:
+            return False
+        # A previous release can arrive after the next request was queued.
+        if state & IBus.ModifierType.RELEASE_MASK:
+            consumed, self.probe_pressed = self.probe_pressed, False
+            return consumed
+        if not self.probe_waiters:
+            return False
+        self.probe_pressed = True
+        self.finish_probe(True)
+        return True
 
 
 bus = IBus.Bus()
@@ -296,9 +365,9 @@ class Handler(socketserver.StreamRequestHandler):
             done = threading.Event()
             result = {}
 
-            def dispatch():
+            def dispatch(available=True):
                 try:
-                    result.update(apply(value))
+                    result.update(apply(value) if available else {'available': False})
                 except UnicodeError:
                     result.update(error='Invalid input range')
                 except ValueError as error:
@@ -314,28 +383,8 @@ class Handler(socketserver.StreamRequestHandler):
                 desktop_probe = (os.environ.get('PHONE_INPUT') == '1' and
                                  value.get('mode') in ('phone-status', 'phone-text', 'phone-char'))
                 ordinary_probe = value.get('mode') in ('status', 'begin') and engine is not None and engine.purpose not in (8, 9)
-                if probe_ready and engine is not None and (desktop_probe or ordinary_probe):
-                    # Overlapping requests share one probe: a second F24 must
-                    # not reset the answer the first one is waiting for.
-                    if not engine.probing:
-                        engine.probing = True
-                        engine.probe_seen = False
-                        engine.probe_deadline = time.monotonic() + probe_wait
-                        subprocess.Popen(['xdotool', 'key', '--delay', '0', 'F24'],
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-                    def finish():
-                        # Answer as soon as the key arrives. A busy guest can
-                        # take longer than a fixed delay to deliver it, which
-                        # reported a focused field as unavailable.
-                        if engine.probing:
-                            if not engine.probe_seen and engine is active and time.monotonic() < engine.probe_deadline:
-                                return True
-                            engine.probing = False
-                            engine.reachable = engine.probe_seen and engine is active
-                        dispatch()
-                        return False
-                    GLib.timeout_add(15, finish)
+                if send_probe and engine is not None and (desktop_probe or ordinary_probe):
+                    engine.probe(dispatch)
                 else:
                     dispatch()
                 return False
@@ -352,6 +401,9 @@ class Handler(socketserver.StreamRequestHandler):
 
 class Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
+
+    def server_bind(self):
+        socket_call(self.socket.bind, self.server_address)
 
 
 directory.mkdir(mode=0o700, parents=True, exist_ok=True)

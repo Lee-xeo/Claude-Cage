@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -311,7 +311,7 @@ test('Android APK is optional and requires a unique same-version asset and verif
   }
 });
 
-test('archive-directory downloads the verified Android APK through the shipped CLI', () => {
+test('archive-directory downloads verified APKs without removing a pre-existing partial file', () => {
   const directory = mkdtempSync(join(tmpdir(), 'cage-android-download-'));
   const release = androidFixture();
   const payloads = {};
@@ -338,10 +338,15 @@ test('archive-directory downloads the verified Android APK through the shipped C
   `);
   try {
     const output = join(directory, 'release.json'), downloads = join(directory, 'downloads');
+    mkdirSync(downloads);
+    const partial = join(downloads, release.assets[0].name + '.part');
+    writeFileSync(partial, 'another download is in progress');
     const result = spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, fileURLToPath(new URL('./sync-release.mjs', import.meta.url)), '--tag', release.tag_name, '--output', output, '--archive-directory', downloads], { encoding: 'utf8' });
+    assert.ok(existsSync(partial), 'must not remove a partial file owned by another download');
     assert.equal(result.status, 0, result.stderr);
     const apk = release.assets.at(-1);
     assert.deepEqual(readFileSync(join(downloads, apk.name)), Buffer.from(payloads[apk.browser_download_url], 'base64'));
+    assert.equal(readFileSync(partial, 'utf8'), 'another download is in progress');
     assert.equal(JSON.parse(readFileSync(output, 'utf8')).androidDownloadURL, apk.browser_download_url);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

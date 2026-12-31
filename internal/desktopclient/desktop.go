@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/storagepath"
 )
 
 // Launcher shares the authenticated startup and update protocol. Only the full
@@ -50,6 +51,7 @@ func (l Launcher) stop(c *Controller) error {
 type DesktopOptions struct{ CompleteUpdate, UseExisting bool }
 
 type DesktopResult struct {
+	CloneName  string             `json:"clone_name,omitempty"`
 	Status     string             `json:"status"`
 	URL        string             `json:"url,omitempty"`
 	Message    string             `json:"message,omitempty"`
@@ -295,6 +297,16 @@ func (l Launcher) launch(profile string, gateway bool, options DesktopOptions, s
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
+	// The full gateway starts directly instead of using StartControllerExecutable.
+	// Serialize its discovery and publication under the same per-profile lock.
+	if gateway {
+		lock, err := acquireControllerLaunch(ctx, profile)
+		if err != nil {
+			return DesktopResult{}, err
+		}
+		defer lock.Close()
+		defer UnlockController(lock)
+	}
 	current, err := WaitControllerReady(ctx, profile)
 	if err == nil {
 		defer current.Close()
@@ -307,7 +319,7 @@ func (l Launcher) launch(profile string, gateway bool, options DesktopOptions, s
 				return DesktopResult{}, err
 			}
 		} else if want.Matches(current.Launch.Controller) && !options.UseExisting && SessionChanged(current.Launch.SessionID) && current.Launch.Controller.Protocol == ControlProtocol {
-			status, handoffErr := current.Call("POST", "/api/handoff", map[string]string{"token": current.Record.Token}, nil)
+			status, handoffErr := current.automaticHandoff()
 			if handoffErr == nil && status == http.StatusOK {
 				if err = current.WaitForExit(); err != nil {
 					return DesktopResult{}, err
@@ -325,9 +337,19 @@ func (l Launcher) launch(profile string, gateway bool, options DesktopOptions, s
 			if current.Launch.Controller.Protocol != ControlProtocol {
 				return pendingUpdate(current), nil
 			}
-			status, handoffErr := current.Call("POST", "/api/handoff", map[string]string{"token": current.Record.Token}, nil)
+			status, handoffErr := current.automaticHandoff()
 			if handoffErr != nil {
 				return DesktopResult{}, handoffErr
+			}
+			if status == http.StatusConflict && (gateway || l.clientOnly) {
+				if current.Launch.GuardedHandoff {
+					return DesktopResult{}, errors.New(windowInUse)
+				}
+				// An older client-only listener can stay up after its window
+				// closes. Keep the explicit update controls available.
+				result := pendingUpdate(current)
+				result.Message = windowInUse
+				return result, nil
 			}
 			if status != http.StatusOK {
 				return pendingUpdate(current), nil
@@ -410,7 +432,7 @@ func (l Launcher) prepareUpdate(configPath string, stop, gateway bool) (DesktopR
 		retryUntil := time.Now().Add(3 * time.Second)
 		for {
 			var status int
-			status, reason, err = c.CallReason(context.Background(), "POST", "/api/handoff", map[string]string{"token": c.Record.Token}, nil)
+			status, reason, err = c.CallReason(context.Background(), "POST", "/api/handoff", c.handoffRequest(true), nil)
 			if err != nil {
 				return DesktopResult{}, err
 			}
@@ -491,6 +513,15 @@ func (l Launcher) StartControllerExecutable(ctx context.Context, configPath, exe
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
+	}
+	// A detached controller cannot report a settings error to its caller.
+	// Check only a new local workload, after looking for a live controller.
+	if !l.clientOnly {
+		if err := CheckWorkbenchPreferences(profile); err != nil {
+			if required, _ := storagepath.NeedsRecovery(profile); !required {
+				return nil, false, err
+			}
+		}
 	}
 	if err := StartDetached(WindowHidden, func() *exec.Cmd {
 		cmd := exec.Command(exe, "log-relay", "controller")

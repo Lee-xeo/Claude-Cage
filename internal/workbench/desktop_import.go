@@ -63,6 +63,11 @@ func importDesktopConnections(full, entry string) error {
 					continue
 				}
 				current, err := desktopclient.ReadSavedDownload(to, id)
+				// A damaged destination may be newer. Leave it for repair
+				// without blocking the rest of the desktop migration.
+				if errors.Is(err, desktopclient.ErrInvalidSavedDownload) {
+					continue
+				}
 				if err == nil && !record.SavedAt.After(current.SavedAt) {
 					continue
 				}

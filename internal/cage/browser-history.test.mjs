@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BrowserHistory, PhoneHistoryStore, isHistoryURL, navigationEntry, normalizeHistoryInput } from "./browser-history.mjs";
+import { accountHistory, BrowserHistory, PhoneHistoryStore, isHistoryURL, navigationEntry, normalizeHistoryInput } from "./browser-history.mjs";
 import { webAddress } from "./browser-phone-network.mjs";
 
 test("back stops on the first site but leaves page history and explicit blank pages intact", () => {
@@ -38,6 +38,15 @@ test("normalizeHistoryInput validates mode, query, limit, url and range", () => 
   assert.throws(() => normalizeHistoryInput({ mode: "list", limit: 999 }));
   assert.throws(() => normalizeHistoryInput({ mode: "delete", url: "javascript:alert(1)" }));
   assert.throws(() => normalizeHistoryInput({ mode: "clear", range: "year" }));
+});
+
+test("account history excludes sign-in and callback pages, even when the page title contains the URL", async () => {
+  const urls = ["https://claude.ai/magic-link?ticket=private", "https://claude.ai/api/challenge_redirect?state=private",
+    "http://localhost:6543/done?state=private", "https://example.org/done#access_token=private",
+    "https://example.org/article?q=book"];
+  const result = await accountHistory({ mode: "list" }, async () => ({ items: urls.map(url => ({ url, title: url })) }));
+  assert.deepEqual(result.items.map(item => item.url), [urls.at(-1)]);
+  await assert.rejects(accountHistory({ mode: "clear" }, () => assert.fail("missing range must not clear history")), /清除范围/);
 });
 
 test("BrowserHistory repairs missing controller session and filters returned URLs", async () => {
@@ -135,4 +144,61 @@ test("first Firefox startup keeps recent public Chromium visits without restorin
   const old = new DatabaseSync(source, { readOnly: true });
   try { assert.equal(old.prepare("SELECT count(*) AS n FROM urls").get().n, 6); }
   finally { old.close(); }
+});
+
+test("failed phone history reads never turn into an empty list or a replacement file", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cage-phone-history-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new PhoneHistoryStore({ directory: dir });
+  const profile = "a".repeat(64), other = "b".repeat(64);
+  const url = "https://example.org/next";
+  const path = store.file(profile);
+  assert.deepEqual(await store.request(profile, {}), { items: [] });
+  await store.record(profile, "https://example.org/first", "First");
+  const original = await readFile(path, "utf8");
+
+  const unavailable = { status: 503, message: "浏览历史暂时不可用，请重试" };
+  // Corrupt one byte of a title without breaking the surrounding JSON.
+  const invalidUTF8 = Buffer.from(original);
+  invalidUTF8[invalidUTF8.indexOf("First")] = 0xff;
+  for (const data of [original.slice(0, -1), "", "null", "[]", "{}", '{"items":{}}', invalidUTF8]) {
+    await writeFile(path, data);
+    // A background visit can be queued before the manual request returns.
+    const attempts = [
+      store.request(profile, { mode: "list" }),
+      store.record(profile, url, "Next"),
+      store.request(profile, { mode: "delete", url }),
+      store.request(profile, { mode: "clear", range: "hour" }),
+      store.request(profile, { mode: "clear", range: "all" }),
+    ];
+    await Promise.all(attempts.map(call => assert.rejects(call, unavailable)));
+    assert.deepEqual(await readFile(path), Buffer.from(data));
+  }
+
+  await store.record(other, "https://example.org/other");
+  assert.equal((await store.request(other, {})).items.length, 1);
+  // A repaired file can be used without restarting the phone browser.
+  await writeFile(path, original);
+  await store.record(profile, url, "Next");
+  const { items } = await store.request(profile, {});
+  assert.deepEqual(items.map(item => item.title).sort(), ["First", "Next"]);
+});
+
+test("phone history reports storage errors without exposing filesystem paths", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "cage-phone-history-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new PhoneHistoryStore({ directory: dir });
+  const profile = "c".repeat(64);
+  const path = store.file(profile);
+  const unavailable = { status: 503, message: "浏览历史暂时不可用，请重试" };
+  // A directory in place of a file fails even on systems that ignore chmod.
+  await mkdir(path, { recursive: true });
+  await assert.rejects(store.request(profile, {}), unavailable);
+  await rm(path, { recursive: true });
+  await store.record(profile, "https://example.org/");
+  const original = await readFile(path, "utf8");
+  await mkdir(path + ".phone-next");
+  await assert.rejects(store.request(profile, { mode: "clear", range: "day" }), unavailable);
+  assert.equal(await readFile(path, "utf8"), original);
+  assert.equal((await store.request(profile, {})).items.length, 1);
 });

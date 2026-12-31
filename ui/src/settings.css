@@ -28,10 +28,21 @@
 
 /* ── Sidebar ─────────────────────────────────────────────── */
 .settings-page .settings-sidebar {
+  container: settings-sidebar / inline-size;
   width: max(var(--sidebar-width), 248px);
   padding: 20px 14px;
 }
+.settings-page .settings-sidebar button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.settings-page .settings-sidebar button svg {
+  flex: none;
+}
 .settings-page .back-to-workspace {
+  flex: none;
   align-self: flex-start;
   min-height: 34px;
   padding: 6px 10px;
@@ -44,6 +55,7 @@
   color: var(--strong);
 }
 .settings-page .settings-sidebar h2 {
+  overflow-wrap: anywhere;
   margin: 22px 12px 14px;
   font-size: 1.5rem;
   font-weight: 650;
@@ -51,11 +63,13 @@
   color: var(--strong);
 }
 .settings-page .settings-sidebar nav {
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 .settings-page .settings-nav-group {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -74,6 +88,10 @@
   font-size: var(--s-sm);
   color: var(--ink);
   transition: background-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+.settings-page .settings-sidebar nav button:focus-visible {
+  /* Keep the ring inside the scrollable list at both ends. */
+  outline-offset: -2px;
 }
 .settings-page .settings-sidebar nav button svg {
   color: var(--muted);
@@ -265,6 +283,10 @@
   height: 34px;
   font-size: var(--s-sm);
 }
+.settings-page .settings-row #browser-home {
+  flex: 1 1 0;
+  min-width: 0;
+}
 .settings-page .settings-row-inline {
   flex: none;
   display: inline-flex;
@@ -357,6 +379,79 @@
   font-weight: 560;
   box-shadow: var(--shadow-xs);
 }
+/* General settings share a column with the other pages. Account for the
+   space left beside the sidebar and the chosen UI font size. */
+.settings-general {
+  container: general-settings / inline-size;
+  overflow-wrap: anywhere;
+}
+.settings-page .settings-general .settings-row,
+.settings-page .settings-general label.settings-switch-row {
+  flex-wrap: wrap;
+  row-gap: 10px;
+}
+.settings-page .settings-general .settings-row-copy {
+  flex-basis: 12em;
+}
+.settings-page .settings-general .settings-row-control .inline-select {
+  min-width: min(100%, 152px);
+}
+.settings-page .settings-general .settings-row .inline-select-trigger {
+  height: auto;
+  padding-block: 4px;
+  min-height: 34px;
+  white-space: normal;
+}
+.settings-page .settings-general .settings-segmented {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.settings-page .settings-general .settings-segmented button {
+  flex: 1 1 auto;
+}
+.settings-page .settings-general .settings-row > label {
+  margin: 0;
+}
+.settings-page .settings-general #browser-home {
+  flex-basis: 10em;
+  max-width: 100%;
+}
+.settings-page .settings-general .settings-row button,
+.settings-page .settings-general .shortcut-list kbd {
+  max-width: 100%;
+  white-space: normal;
+}
+.settings-page .settings-general .shortcut-list > div {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+@container general-settings (max-width: 22em) {
+  .settings-page .settings-general .settings-row,
+  .settings-page .settings-general label.settings-switch-row {
+    flex-direction: column;
+    align-items: stretch;
+    padding-inline: clamp(6px, 4cqi, 14px);
+  }
+  .settings-page .settings-general .settings-row-copy,
+  .settings-page .settings-general #browser-home {
+    flex: none;
+  }
+  .settings-page .settings-general .settings-row-control,
+  .settings-page .settings-general .inline-select,
+  .settings-page .settings-general #browser-home {
+    width: 100%;
+    max-width: none;
+  }
+  .settings-page .settings-general .settings-row button {
+    padding-inline: 5px;
+    gap: 4px;
+  }
+  .settings-page .settings-general .choice,
+  .settings-page .settings-general .shortcut-list > div {
+    padding-inline: 8px;
+  }
+}
+
 /* Network exit verification card */
 .settings-page .settings-exit-card {
   margin-top: 20px;
@@ -432,6 +527,9 @@
   align-items: center;
   gap: 5px;
   white-space: nowrap;
+}
+.settings-page .timezone-notice {
+  overflow-wrap: anywhere;
 }
 .settings-page .settings-inline-value {
   font-family: var(--code-font-family);
@@ -1133,7 +1231,7 @@
   }
   .settings-page .settings-sidebar {
     width: 148px;
-    padding: 14px 8px;
+    padding: 14px 4px;
   }
   .settings-page .settings-sidebar nav button {
     min-height: 36px;
@@ -1146,5 +1244,40 @@
   }
   .settings-page .settings-footer button {
     padding: 6px 10px;
+  }
+}
+
+/* The same window can need more space for labels at a larger UI font size. */
+@container settings-sidebar (max-width: 13em) {
+  .settings-page .settings-sidebar h2 {
+    margin: 12px 8px 10px;
+    font-size: var(--s-lg);
+  }
+  .settings-page .back-to-workspace,
+  .settings-page .settings-sidebar nav button {
+    padding-inline: 8px 4px;
+    gap: 6px;
+  }
+}
+@container settings-sidebar (max-width: 11em) {
+  .settings-page .settings-sidebar nav button svg {
+    display: none;
+  }
+}
+@container settings-sidebar (max-width: 9em) {
+  .settings-page .settings-sidebar h2,
+  .settings-page .settings-sidebar button {
+    line-height: 1.4;
+    hyphens: auto;
+    hyphenate-limit-chars: 7 3 3;
+  }
+  .settings-page .settings-sidebar h2 {
+    margin: 4px 0;
+    font-size: var(--s-sm);
+    text-align: center;
+  }
+  .settings-page .back-to-workspace {
+    padding-inline: 4px;
+    gap: 4px;
   }
 }

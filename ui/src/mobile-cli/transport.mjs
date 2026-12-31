@@ -7,11 +7,12 @@ const desktopConnection = location.pathname === "/mobile.html"
   ? sessionStorage.getItem("cage-cli-local-connection") : null;
 
 async function requestAPI(path, { body, signal, keepalive } = {}) {
+  const method = body === undefined ? "GET" : "POST";
   let response;
   try {
     response = await fetch(path, {
       keepalive,
-      method: body === undefined ? "GET" : "POST",
+      method,
       credentials: "same-origin",
       cache: "no-store",
       headers: { ...(desktopConnection ? { "X-Cage-Connection": desktopConnection } : {}),
@@ -21,7 +22,7 @@ async function requestAPI(path, { body, signal, keepalive } = {}) {
     });
   } catch (error) {
     if (signal?.aborted) throw error;
-    throw new Error(connectionErrorMessage(path, "GET", mobileText), { cause: error });
+    throw new Error(connectionErrorMessage(path, method, mobileText), { cause: error });
   }
   if (!response.ok) {
     let message;
@@ -35,10 +36,16 @@ async function requestAPI(path, { body, signal, keepalive } = {}) {
     } else if (isPlainText) {
       message = (await response.text()).trim().slice(0, 1200);
       if (path.endsWith("/continue") && response.status === 409)
-        message = httpErrorMessage(path, response.status, message, "text/plain", "POST", mobileText);
+        message = httpErrorMessage(path, response.status, message, "text/plain", method, mobileText);
+    }
+    // Both an old host and an old guest produce a 404. The paired link
+    // carries the host's plain-text guidance but no recovery header.
+    if (path === "/api/mobile/browser/history" && (response.status === 405 ||
+        (response.status === 404 && message !== "当前客机暂不支持浏览历史，请在电脑上更新环境。"))) {
+      message = mobileText("这台电脑尚不支持浏览历史，请更新电脑端 Cage。");
     }
     const error = new Error(mobileBackendText(message) ||
-      httpErrorMessage(path, response.status, "", "", "GET", mobileText));
+      httpErrorMessage(path, response.status, "", "", method, mobileText));
     error.status = response.status;
     error.recovery = response.headers.get("X-Cage-Recovery") || "";
     throw error;

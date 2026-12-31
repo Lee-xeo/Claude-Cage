@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { TriangleAlert } from "lucide-react";
 import { api } from "./api";
 import { SafetyMessage } from "./safety-message";
 import { useTranslation } from "./interface-language.mjs";
@@ -12,7 +13,7 @@ const allocationFrom = (data) => ({
   disk_gib: data.disk_gib,
 });
 
-export function ResourceSettings({ status, onConfirm, onDirtyChange }) {
+export function ResourceSettings({ status, onConfirm, onDirtyChange, saving, onSavingChange }) {
   const tr = useTranslation();
   const windowVisible = useWindowVisibility();
   const [data, setData] = useState(null);
@@ -21,6 +22,7 @@ export function ResourceSettings({ status, onConfirm, onDirtyChange }) {
   const [starting, setStarting] = useState(false);
   const [draft, setDraft] = useState(null);
   const [saved, setSaved] = useState(false);
+  const savedRevision = React.useRef(0);
   useEffect(() => {
     if (data && data.runtime !== "container") {
       setDraft((current) => !current || (current.automatic && data.automatic) ? allocationFrom(data) : current);
@@ -28,27 +30,34 @@ export function ResourceSettings({ status, onConfirm, onDirtyChange }) {
   }, [data]);
   const save = async (event) => {
     event.preventDefault();
-    setStarting(true);
+    onSavingChange(true);
     setSaved(false);
     try {
       await api("/environment/resources", { allocation: draft });
-      const next = await api("/environment/resources");
+      // A poll already in flight may still return the pre-save allocation.
+      savedRevision.current++;
+      setError("");
+      let next;
+      try { next = await api("/environment/resources"); }
+      catch (e) { setReadError(e.message); return; }
+      setReadError("");
       setData(next);
       setDraft(allocationFrom(next));
       setSaved(true);
-      setError("");
     } catch (e) { setError(e.message); }
-    finally { setStarting(false); }
+    finally { onSavingChange(false); }
   };
   useEffect(() => {
     if (!windowVisible) return;
     let live = true;
     let timer;
     const refresh = async () => {
+      const revision = savedRevision.current;
+      const current = () => live && savedRevision.current === revision;
       try {
         const next = await api("/environment/resources");
-        if (live) { setData(next); setReadError(""); }
-      } catch (e) { if (live) setReadError(e.message); }
+        if (current()) { setData(next); setReadError(""); }
+      } catch (e) { if (current()) setReadError(e.message); }
       if (live) timer = setTimeout(refresh, 4000);
     };
     refresh();
@@ -79,7 +88,7 @@ export function ResourceSettings({ status, onConfirm, onDirtyChange }) {
   const fresh = observation && Date.now() - Date.parse(observation.observed_at) < 10000;
   const resourceError = error || readError || data?.resource_error;
   const resourcesVerified = data?.resources_verified === true && !resourceError;
-  const busy = starting || status.job?.running;
+  const busy = saving || starting || status.job?.running;
   const dirty = draft && data && (draft.automatic !== data.automatic || (!draft.automatic && (draft.memory_gib !== data.memory_gib || draft.cpus !== data.cpus || draft.disk_gib !== data.disk_gib)));
   useEffect(() => {
     onDirtyChange?.(Boolean(dirty));
@@ -112,6 +121,10 @@ export function ResourceSettings({ status, onConfirm, onDirtyChange }) {
     <p className="field-help">{data.running ? resourcesVerified ? tr("已从服务器核验容器所属资源组的实际限制。实时内存与 CPU 用量尚未提供。") : tr("无法确认运行中容器的实际资源限制，请查看下方错误或等待重新核验。") : tr("环境尚未运行，当前显示部署配置中的资源上限。")}</p>
     {resourceError && <p role="alert" className="error-message"><SafetyMessage message={resourceError} /></p>}
   </section>;
+  const highAllocation = draft && !draft.automatic && (
+    (data.half_memory_gib > 0 && draft.memory_gib > data.half_memory_gib) ||
+    (data.half_cpus > 0 && draft.cpus > data.half_cpus)
+  );
   return <section className="environment-versions resource-settings" aria-label={tr("计算资源")}>
     <h4>{tr("计算资源")}</h4>
     <p className="field-help resource-intro">{tr("环境启动时确定自动内存上限，Windows 会为主机预留可用内存。CPU 按实际任务使用。")}</p>
@@ -134,11 +147,15 @@ export function ResourceSettings({ status, onConfirm, onDirtyChange }) {
       <div className="resource-actions">
         <span className="resource-mode">{draft.automatic ? tr("默认配置") : tr("自定义配置")}{dirty ? " " + tr("· 未保存") : ""}</span>
         <button className="text-button" type="button" disabled={busy || draft.automatic} onClick={reset}>{tr("恢复默认")}</button>
-        <button type="submit" disabled={busy || !dirty}>{starting ? tr("正在保存…") : tr("保存资源配置")}</button>
+        <button type="submit" disabled={busy || !dirty}>{saving ? tr("正在保存…") : tr("保存资源配置")}</button>
       </div>
       <p role={saved ? "status" : undefined} className="field-help resource-save-note">
         {saved ? tr("已保存，") : tr("保存后，")}{data.running ? tr("重启环境后生效。") : shrinkingDisk ? tr("点击下方按钮后生效。") : tr("下次启动环境时生效。")}
       </p>
+      {highAllocation && <p className="field-help resource-warning" role="status">
+        <TriangleAlert size={16} aria-hidden="true" />
+        {tr("CPU 或内存上限超过主机总量的一半，可能导致主机卡顿或环境启动失败。")}
+      </p>}
       {!data.running && data.disk_change_pending && !dirty && (
         <div className="resource-actions">
           <button className="text-button" type="button" disabled={busy} onClick={apply}>

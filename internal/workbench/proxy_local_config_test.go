@@ -9,12 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 	"github.com/Lee-xeo/Claude-Cage/internal/proxyimport"
+	"github.com/ncruces/go-sqlite3"
 )
 
 func configImportRequest(s *Server, method, path, body string, trusted bool) *httptest.ResponseRecorder {
@@ -46,7 +48,7 @@ func TestImportLocalConfigTrustStalenessValidationAndIdempotency(t *testing.T) {
 	oldDiscover, oldValidate := discoverProxyConfigs, validateProxyCore
 	t.Cleanup(func() { discoverProxyConfigs, validateProxyCore = oldDiscover, oldValidate })
 	discoveryCalls, validationCalls := 0, 0
-	discoverProxyConfigs = func(key []byte) ([]proxyimport.Config, error) {
+	discoverProxyConfigs = func(key []byte, _ bool) ([]proxyimport.Config, error) {
 		discoveryCalls++
 		return proxyimport.Scan([]proxyimport.Location{{Client: "Clash", Directory: root}}, key), nil
 	}
@@ -144,7 +146,7 @@ func TestImportLocalConfigSurfacesAndRejectsEncryptedClient(t *testing.T) {
 	}
 	oldDiscover := discoverProxyConfigs
 	t.Cleanup(func() { discoverProxyConfigs = oldDiscover })
-	discoverProxyConfigs = func(key []byte) ([]proxyimport.Config, error) {
+	discoverProxyConfigs = func(key []byte, _ bool) ([]proxyimport.Config, error) {
 		return proxyimport.Scan([]proxyimport.Location{{Client: "FlClash for oixCloud", Directory: oixRoot, Layout: proxyimport.OixCloud}}, key), nil
 	}
 	w := configImportRequest(s, "GET", "/api/proxy/local-configs", "", true)
@@ -189,7 +191,7 @@ func TestImportLocalRenamedExitIsVisibleAndConfirmable(t *testing.T) {
 	write("HK-Old", "203.0.113.10")
 	oldDiscover, oldValidate, oldStart := discoverProxyConfigs, validateProxyCore, startProxyCore
 	t.Cleanup(func() { discoverProxyConfigs, validateProxyCore, startProxyCore = oldDiscover, oldValidate, oldStart })
-	discoverProxyConfigs = func(key []byte) ([]proxyimport.Config, error) {
+	discoverProxyConfigs = func(key []byte, _ bool) ([]proxyimport.Config, error) {
 		return proxyimport.Scan([]proxyimport.Location{{Client: "Clash", Directory: root}}, key), nil
 	}
 	validateProxyCore = func(_ context.Context, profile string, p managedproxy.Store) error {
@@ -270,5 +272,158 @@ func TestImportLocalRenamedExitIsVisibleAndConfirmable(t *testing.T) {
 	last = status.Sources[len(status.Sources)-1]
 	if status.Selected != "" || last.ID != source.ID || last.Error != "" || len(last.Nodes) != 1 || last.Nodes[0].Name != "HK-New" {
 		t.Fatalf("confirmed update did not replace the source: %+v", status)
+	}
+}
+
+func TestSharedConfigRequiresExplicitLocalCheck(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("only macOS clients share the Vortex configuration directory")
+	}
+	s := testServer(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	dir := filepath.Join(home, ".config", "com.vortex.helper")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := "proxies: [{name: plain, type: socks5, server: proxy.example, port: 1080, password: private-node-secret}]"
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const endpoint = "/api/proxy/local-configs"
+	if w := configImportRequest(s, "GET", endpoint+"?shared=1", "", false); w.Code != http.StatusForbidden {
+		t.Fatal("untrusted client requested a shared preview", w.Code)
+	}
+	preview := func(query string) proxyimport.Config {
+		t.Helper()
+		w := configImportRequest(s, "GET", endpoint+query, "", true)
+		var result struct{ Configs []proxyimport.Config }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Configs) != 1 || strings.Contains(w.Body.String(), "private-node-secret") {
+			t.Fatalf("invalid local preview: status %d, %d entries", w.Code, len(result.Configs))
+		}
+		return result.Configs[0]
+	}
+	if initial := preview(""); !initial.CheckRequired || initial.Nodes != 0 {
+		t.Fatal("shared nodes exposed on page load")
+	}
+	checked := preview("?shared=1")
+	if checked.Nodes != 1 || checked.Error != "" {
+		t.Fatal("explicit check failed")
+	}
+	in, err := s.localProxyConfig(checked.ID)
+	if err != nil || !strings.Contains(in.Content, "private-node-secret") || in.URL != "" {
+		t.Fatal("selected preview did not resolve to the local node")
+	}
+}
+
+// #943: the explicit choice must survive a #1574 route-removal confirmation.
+func TestFlClashSubscriptionRequiresCurrentOptIn(t *testing.T) {
+	s := testServer(t)
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "profiles"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(node string) {
+		t.Helper()
+		data := "proxies:\n  - {name: " + node + ", type: socks5, server: node.example, port: 1080}\n"
+		if err := os.WriteFile(filepath.Join(root, "profiles", "42.yaml"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("Initial")
+	db, err := sqlite3.Open(filepath.Join(root, "database.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Exec(`CREATE TABLE profiles(id INTEGER PRIMARY KEY, type TEXT, label TEXT, url TEXT);
+        INSERT INTO profiles VALUES(42,'url','Work','https://private.invalid/?token=old')`); err != nil {
+		t.Fatal(err)
+	}
+	oldDiscover, oldValidate, oldStart := discoverProxyConfigs, validateProxyCore, startProxyCore
+	t.Cleanup(func() { discoverProxyConfigs, validateProxyCore, startProxyCore = oldDiscover, oldValidate, oldStart })
+	discoverProxyConfigs = func(key []byte, _ bool) ([]proxyimport.Config, error) {
+		return proxyimport.Scan([]proxyimport.Location{{Client: "FlClash", Layout: proxyimport.FlClash, Directory: root}}, key), nil
+	}
+	validateProxyCore = func(_ context.Context, profile string, p managedproxy.Store) error {
+		_, err := p.Runtime(profile)
+		return err
+	}
+	startProxyCore = func(context.Context, string, managedproxy.Store) error { return nil }
+	preview := func() proxyimport.Config {
+		t.Helper()
+		w := configImportRequest(s, "GET", "/api/proxy/local-configs", "", true)
+		var view struct{ Configs []proxyimport.Config }
+		if strings.Contains(w.Body.String(), "private.invalid") || json.Unmarshal(w.Body.Bytes(), &view) != nil || len(view.Configs) != 1 {
+			t.Fatal("unexpected preview")
+		}
+		c := view.Configs[0]
+		if c.Name != "Work" || c.Refreshable || c.ID == "" || c.OptionalRefreshID == "" || c.ID == c.OptionalRefreshID {
+			t.Fatal("missing independent choices")
+		}
+		return c
+	}
+	submit := func(id, confirm string) Job {
+		t.Helper()
+		body := `{"id":"` + id + `","confirm_refresh":"` + confirm + `"}`
+		if w := configImportRequest(s, "POST", "/api/proxy/import-local", body, true); w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return awaitJobIdle(t, &s.jobs)
+	}
+	original, _ := managedproxy.Load(s.profile)
+	check := func(url, node string) managedproxy.Source {
+		t.Helper()
+		p, err := managedproxy.Load(s.profile)
+		if err != nil || len(p.Sources) != len(original.Sources)+1 {
+			t.Fatal("import duplicated or lost source")
+		}
+		src := p.Sources[len(p.Sources)-1]
+		if src.Name != "FlClash · Work" || src.URL != url || src.Interval != 0 || len(src.Nodes) != 1 || src.Nodes[0].Name != node {
+			t.Fatalf("wrong saved source for %s, expected URL saved=%t", node, url != "")
+		}
+		return src
+	}
+	stale := preview()
+	const remote = "https://private.invalid/?token=new"
+	if err := db.Exec("UPDATE profiles SET url='" + remote + "'"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{stale.ID, stale.OptionalRefreshID} {
+		if job := submit(id, ""); !strings.Contains(job.Error, "重新检测") {
+			t.Fatal("accepted changed subscription metadata")
+		}
+	}
+	current := preview()
+	if job := submit(current.ID, ""); job.Error != "" {
+		t.Fatal(job.Error)
+	}
+	check("", "Initial")
+	if job := submit(current.OptionalRefreshID, ""); job.Error != "" {
+		t.Fatal(job.Error)
+	}
+	src := check(remote, "Initial")
+	for _, tc := range []struct{ node, wantURL string }{{"Offline", ""}, {"Online", remote}} {
+		if err := s.changeProxy("select", proxyInput{NodeID: src.Nodes[0].ID}, nil); err != nil {
+			t.Fatal(err)
+		}
+		write(tc.node)
+		c := preview()
+		id, other := c.ID, c.OptionalRefreshID
+		if tc.wantURL != "" {
+			id, other = other, id
+		}
+		rejected := submit(id, "")
+		if rejected.Recovery != "proxy-route-removed" {
+			t.Fatal("missing confirmation", rejected.Error)
+		}
+		if job := submit(other, rejected.ID); job.Error == "" {
+			t.Fatal("confirmation accepted the other choice")
+		}
+		if job := submit(id, rejected.ID); job.Error != "" {
+			t.Fatal(job.Error)
+		}
+		src = check(tc.wantURL, tc.node)
 	}
 }

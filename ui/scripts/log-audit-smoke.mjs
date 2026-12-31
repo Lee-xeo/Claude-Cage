@@ -42,6 +42,8 @@ try {
     return broken ? route.fulfill({ status: 503, contentType: "text/plain", body: failure })
       : route.fulfill({ json: { available: true, uploads: [], downloads: [], opens: [] } });
   });
+  // The fixture has no audio stream. Keep its warning out of the shared status bar.
+  await page.evaluate(() => localStorage.setItem("cage.audio", JSON.stringify({ muted: true })));
   state.status.ready = state.status.vm_running = true;
   await page.reload();
   await page.getByText(failure, { exact: false }).waitFor();
@@ -60,11 +62,12 @@ try {
   assert.ok(polls > recovered, "normal polling cadence returns after recovery");
 
   await page.getByRole("button", { name: "打开浏览器", exact: true }).click();
-  const trigger = page.getByRole("button", { name: "浏览器下载", exact: true });
+  const trigger = page.getByRole("button", { name: "下载列表", exact: true });
   for (let round = 0; round < 4; round++) {
     await trigger.click();
-    await page.getByRole("dialog", { name: "下载文件", exact: true }).waitFor();
+    await page.getByRole("dialog", { name: "下载列表", exact: true }).waitFor();
     await page.getByRole("button", { name: "工作台", exact: true }).click();
+    await page.getByRole("dialog", { name: "下载列表", exact: true }).waitFor({ state: "hidden" });
     await page.setViewportSize({ width: 950 + round * 25, height: 720 });
     await page.getByRole("button", { name: "打开浏览器", exact: true }).click();
   }

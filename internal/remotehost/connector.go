@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/controlapi"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -50,11 +51,24 @@ func ServerEntryCommand(p HostProfile) (string, error) {
 		}
 		return "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand " + base64.StdEncoding.EncodeToString(encoded), nil
 	}
-	command := shellQuote(p.Executable) + " server-entry --json"
+	executable := shellQuote(p.Executable)
+	var setup string
+	if p.Platform == "darwin" && p.Executable == "cage" {
+		// SSH does not normally include the app's Resources directory in PATH.
+		// Prefer the SSH user's installation over the system-wide copy.
+		setup = macDefaultExecutable + `[ "$location" != missing ] || exit 1; `
+		executable = `"$bin"`
+	}
+	command := executable + " server-entry --json"
 	if p.ConfigPath != "" {
 		command = "env CLAUDE_CAGE_CONFIG=" + shellQuote(p.ConfigPath) + " " + command
+		if p.Platform == "darwin" {
+			// Older server-entry builds select by directory only. The read-only
+			// agent also verifies the filename against the running controller.
+			setup += "env CLAUDE_CAGE_CONFIG=" + shellQuote(p.ConfigPath) + " " + executable + " agent call account.status >/dev/null || exit 1; "
+		}
 	}
-	return "exec " + command, nil
+	return setup + "exec " + command, nil
 }
 
 // ValidateManifest limits every forwarded connection to a declared loopback
@@ -64,7 +78,8 @@ func ValidateManifest(m ServerManifest) error {
 		return failure("protocol_incompatible", "云端 Cage 协议与客户端不兼容，请更新到兼容版本")
 	}
 	supported := m.Platform == "linux" && (m.Runtime == "container" || m.Runtime == "lima") ||
-		m.Platform == "windows" && m.Runtime == "windows-remote"
+		m.Platform == "darwin" && m.Runtime == "lima" ||
+		m.Platform == "windows" && (m.Runtime == "lima" || m.Runtime == "windows-remote")
 	if !instancePattern.MatchString(m.InstanceID) || !supported || len(m.Version) > 128 || hasControl(m.Version) {
 		return failure("manifest_invalid", "云端 Cage 身份响应无效")
 	}
@@ -90,6 +105,13 @@ func ValidateManifest(m ServerManifest) error {
 	return nil
 }
 
+func agentSigners(conn net.Conn) ([]ssh.Signer, error) {
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	// The same socket signs later, after the TCP dial and any user approval.
+	defer conn.SetDeadline(time.Time{})
+	return agent.NewClient(conn).Signers()
+}
+
 func authentication(ctx context.Context, p HostProfile, secrets ConnectSecrets) (ssh.AuthMethod, func(), error) {
 	if p.Auth.Kind == "agent" {
 		conn, err := dialAgent(ctx, p.Auth.AgentSocket)
@@ -103,9 +125,8 @@ func authentication(ctx context.Context, p HostProfile, secrets ConnectSecrets) 
 			}
 			return nil, nil, failure("agent_unavailable", "无法连接本机 SSH agent，请启动 agent 或选择密钥文件")
 		}
-		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-		signers, err := agent.NewClient(conn).Signers()
+		signers, err := agentSigners(conn)
 		if err != nil {
 			stop()
 			conn.Close()
@@ -232,14 +253,14 @@ func connect(lifetime context.Context, p HostProfile, secrets ConnectSecrets, ph
 		return nil, failure("ssh_timeout", "SSH 认证超时")
 	}
 	timeout := 2 * time.Minute
-	if secrets.Deploy {
+	if secrets.Deploy || secrets.MacConfirmation != "" {
 		timeout = 90 * time.Minute
 	}
 	ready, cancelReady := context.WithTimeout(lifetime, timeout)
 	defer cancelReady()
 	stopReady := context.AfterFunc(ready, func() { client.Close() })
 	defer stopReady()
-	output, err := cloudEntry(ready, client, p, secrets.Deploy, phase)
+	output, err := cloudEntry(ready, client, p, secrets, phase)
 	if err != nil {
 		return nil, err
 	}
@@ -273,11 +294,11 @@ func connect(lifetime context.Context, p HostProfile, secrets ConnectSecrets, ph
 		return client.DialContext(ctx, "tcp", target)
 	}}
 	jar, _ := cookiejar.New(nil)
-	bound := &sessionTransport{base: transport, jar: jar, origin: manifest.Origin, ctx: life}
+	bound := newSessionTransport(life, transport, jar, manifest.Origin)
 	var once sync.Once
 	s := &Session{Manifest: manifest.Public(), Transport: bound, Context: life, Origin: manifest.Origin}
 	s.close = func() error {
-		once.Do(func() { cancelLife(); transport.CloseIdleConnections(); client.Close() })
+		once.Do(func() { cancelLife(); bound.closeIdleConnections(); client.Close() })
 		return nil
 	}
 	bound.invalidate = s.Close
@@ -316,11 +337,23 @@ func connect(lifetime context.Context, p HostProfile, secrets ConnectSecrets, ph
 }
 
 type sessionTransport struct {
+	pageCalls  *http.Transport
 	base       *http.Transport
 	jar        http.CookieJar
 	origin     string
 	ctx        context.Context
 	invalidate func() error
+}
+
+func newSessionTransport(ctx context.Context, base *http.Transport, jar http.CookieJar, origin string) *sessionTransport {
+	pageCalls := base.Clone()
+	pageCalls.ResponseHeaderTimeout += controlapi.HostViewCallWait
+	return &sessionTransport{base: base, pageCalls: pageCalls, jar: jar, origin: origin, ctx: ctx}
+}
+
+func (t *sessionTransport) closeIdleConnections() {
+	t.base.CloseIdleConnections()
+	t.pageCalls.CloseIdleConnections()
 }
 
 func (t *sessionTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -346,7 +379,11 @@ func (t *sessionTransport) RoundTrip(request *http.Request) (*http.Response, err
 	for _, cookie := range t.jar.Cookies(req.URL) {
 		req.AddCookie(cookie)
 	}
-	response, err := t.base.RoundTrip(req)
+	transport := t.base
+	if req.Method == http.MethodPost && (req.URL.Path == controlapi.HostViewCallPath || req.URL.Path == controlapi.SSHImportPath) {
+		transport = t.pageCalls
+	}
+	response, err := transport.RoundTrip(req)
 	if err != nil {
 		finish()
 		return nil, failure("remote_request_failed", "远程请求中断，请检查连接；已提交的操作不会自动重发")

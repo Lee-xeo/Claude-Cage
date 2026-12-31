@@ -294,3 +294,204 @@ func TestSubscriptionNodeDNSAdoptsDirectSuffix(t *testing.T) {
 		t.Fatalf("stripped duplicate was kept twice: %v", got)
 	}
 }
+
+func TestNodeHostsRefreshAndIsolation(t *testing.T) {
+	profile := t.TempDir()
+	s, _ := Load(profile)
+	const node = "relay.example.test"
+	input := sourceDNSInput(node)
+	if err := s.Import("unmapped", "", []byte(input), "unmapped", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	for i, addr := range []string{"fast.example.test", "203.0.113.80", ""} {
+		data := input
+		if addr != "" {
+			data += "hosts: {relay.example.test: " + addr + ", business.example: wrong.example}\n"
+		}
+		if err := s.Import("mapped", "", []byte(data), "mapped", 0, ""); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			s.Selected = s.Sources[1].Nodes[0].ID
+		}
+		if err := s.Save(profile); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		s, err = Load(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := s.Runtime(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg struct {
+			Proxies []map[string]any `yaml:"proxies"`
+			Hosts   map[string]any   `yaml:"hosts"`
+		}
+		if err = yaml.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if addr == "" {
+			addr = node
+		}
+		if len(cfg.Hosts) != 0 || len(cfg.Proxies) != 2 {
+			t.Fatal("source mapping escaped node scope")
+		}
+		if cfg.Proxies[0]["server"] != node || cfg.Proxies[1]["server"] != addr || cfg.Proxies[1]["name"] != s.Selected {
+			t.Errorf("unexpected dial targets after refresh %d: %v, %v", i, cfg.Proxies[0]["server"], cfg.Proxies[1]["server"])
+		}
+	}
+}
+
+func TestNodeHostsPreserveTransportAndRejectUnsafeTargets(t *testing.T) {
+	s, _ := Load(t.TempDir())
+	err := s.Import("source", "", []byte(`hosts:
+  '+.test': fallback.example
+  '*.relay.test': edge.example
+  exact.relay.test: [2001:db8::1, 192.0.2.8]
+  bad.test: intermediate.example
+  intermediate.example: 127.1
+  private.test: 10.0.0.1
+  loop.test: other.test
+  other.test: loop.test
+proxies:
+  - {name: exact, type: http, server: EXACT.relay.test., tls: true, port: 443}
+  - {name: wildcard, type: trojan, server: a.relay.test, sni: cert.example, port: 443}
+  - {name: suffix, type: http, server: a.b.relay.test, port: 80}
+  - {name: unsafe, type: http, server: bad.test, port: 80}
+  - {name: private, type: http, server: private.test, port: 80}
+  - {name: cycle, type: http, server: loop.test, port: 80}
+  - {name: dependent, type: http, server: exit.example, port: 80, dialer-proxy: cycle}
+`), "source", 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := s.Sources[0].Nodes
+	if len(nodes) != 5 || len(s.Sources[0].Skipped) != 2 {
+		t.Fatalf("cycle must exclude only the loop and its dependent: %+v", s.Sources[0].Skipped)
+	}
+	for i, want := range []string{"192.0.2.8", "edge.example", "fallback.example", "bad.test", "private.test"} {
+		if got := nodes[i].Config["server"]; got != want {
+			t.Errorf("node %s dials %v, want %s", nodes[i].Name, got, want)
+		}
+	}
+	if nodes[0].Config["sni"] != "EXACT.relay.test." || nodes[1].Config["sni"] != "cert.example" {
+		t.Fatal("mapping changed TLS certificate names")
+	}
+}
+
+func TestManualNodeDNSPersistsAcrossRefreshes(t *testing.T) {
+	profile := t.TempDir()
+	s, _ := Load(profile)
+	initial := `proxies:
+  - {name: n1, type: http, server: one.example.test, port: 8080}
+dns:
+  proxy-server-nameserver: [https://source.example.test/dns-query]
+  proxy-server-nameserver-policy:
+    "one.example.test": https://policy.example.test/dns-query
+`
+	if err := s.Import("src", "", []byte(initial), "src", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	manual := []string{"https://manual.example.test/secret-path?token=private-token#DIRECT"}
+	cleaned, err := ValidateManualNodeDNS(manual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Sources[0].ManualNodeDNS = cleaned
+	s.Selected = s.Sources[0].Nodes[0].ID
+	if err := s.Save(profile); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Load(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Refresh with a brand new node domain and different source DNS.
+	refreshed := `proxies:
+  - {name: n1, type: http, server: one.example.test, port: 8080}
+  - {name: n2, type: http, server: two.example.test, port: 8080}
+dns:
+  proxy-server-nameserver: [https://updated-source.example.test/dns-query]
+`
+	if err := s.Import("src", "", []byte(refreshed), "src", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	policies, err := s.SourceDNSPolicies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantManual := []string{"https://manual.example.test/secret-path?token=private-token"}
+	if !reflect.DeepEqual(policies["one.example.test"], wantManual) || !reflect.DeepEqual(policies["two.example.test"], wantManual) {
+		t.Fatalf("manual DNS did not override all nodes after refresh: %#v", policies)
+	}
+	mode, effectiveHosts, sourceHosts, canKeep := s.Sources[0].NodeDNSSummary()
+	if mode != "custom" || canKeep || !reflect.DeepEqual(effectiveHosts, []string{"manual.example.test"}) || !reflect.DeepEqual(sourceHosts, []string{"updated-source.example.test"}) {
+		t.Fatalf("unexpected NodeDNSSummary: mode=%s eff=%v src=%v keep=%v", mode, effectiveHosts, sourceHosts, canKeep)
+	}
+	// Clearing ManualNodeDNS restores the latest imported source DNS.
+	s.Sources[0].ManualNodeDNS = nil
+	policies, err = s.SourceDNSPolicies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(policies["one.example.test"], []string{"https://updated-source.example.test/dns-query"}) {
+		t.Fatalf("clearing manual DNS did not restore source DNS: %#v", policies)
+	}
+	mode, effectiveHosts, _, canKeep = s.Sources[0].NodeDNSSummary()
+	if mode != "source" || !canKeep || !reflect.DeepEqual(effectiveHosts, []string{"updated-source.example.test"}) {
+		t.Fatalf("unexpected summary after clearing manual DNS: mode=%s eff=%v keep=%v", mode, effectiveHosts, canKeep)
+	}
+	// Removing DNS from source falls back to global bootstrap DNS.
+	if err := s.Import("src", "", []byte(`proxies: [{name: n1, type: http, server: one.example.test, port: 8080}]`), "src", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	policies, err = s.SourceDNSPolicies()
+	if err != nil || len(policies) != 0 {
+		t.Fatalf("expected fallback to bootstrap DNS, got %#v %v", policies, err)
+	}
+}
+
+func TestValidateManualNodeDNSAndPreserveCurrent(t *testing.T) {
+	got, err := ValidateManualNodeDNS([]string{"", "  https://doh.example.test/custom/path?id=123#DIRECT  ", "https://doh.example.test/custom/path?id=123"})
+	if err != nil || !reflect.DeepEqual(got, []string{"https://doh.example.test/custom/path?id=123"}) {
+		t.Fatalf("unexpected valid manual result: %v %v", got, err)
+	}
+	bad := []struct {
+		lines []string
+		want  string
+	}{
+		{[]string{"https://ok.example.test/dns-query", "http://bad.example.test/dns-query?token=secret-val"}, "第 2 行"},
+		{[]string{"https://user:pass@bad.example.test/dns-query"}, "第 1 行"},
+		{[]string{"https://bad.example.test/dns-query#h3=true"}, "第 1 行"},
+		{[]string{"https://127.0.0.1/dns-query"}, "第 1 行"},
+		{[]string{"https://192.168.1.1/dns-query"}, "第 1 行"},
+		{[]string{"https://localhost/dns-query"}, "第 1 行"},
+		{[]string{"https://bad.example.test:70000/dns-query"}, "第 1 行"},
+		{[]string{"https://1.example.test/q", "https://2.example.test/q", "https://3.example.test/q", "https://4.example.test/q", "https://5.example.test/q"}, "最多支持 4 个"},
+	}
+	for _, tc := range bad {
+		_, err := ValidateManualNodeDNS(tc.lines)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("lines=%v got err=%v want containing %q", tc.lines, err, tc.want)
+		}
+		if strings.Contains(err.Error(), "secret-val") || strings.Contains(err.Error(), "user:pass") || strings.Contains(err.Error(), "bad.example.test") {
+			t.Fatalf("manual validation error leaked input: %v", err)
+		}
+	}
+	if _, err := PreserveCurrentNodeDNS(nil); err == nil {
+		t.Fatal("expected empty PreserveCurrentNodeDNS to fail")
+	}
+	preserved, err := PreserveCurrentNodeDNS([]string{"https://legacy.example.test/token-path"})
+	if err != nil || !reflect.DeepEqual(preserved, []string{"https://legacy.example.test/token-path"}) {
+		t.Fatalf("unexpected PreserveCurrentNodeDNS result: %v %v", preserved, err)
+	}
+	if !EqualSourceDNSPolicies(
+		map[string][]string{"a.example.test": {"https://1.example.test/q", "https://2.example.test/q"}},
+		map[string][]string{"a.example.test": {"https://2.example.test/q", "https://1.example.test/q"}},
+	) {
+		t.Fatal("EqualSourceDNSPolicies should ignore resolver order")
+	}
+}

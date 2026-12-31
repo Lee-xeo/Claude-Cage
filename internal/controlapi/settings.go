@@ -16,6 +16,7 @@ type Preferences struct {
 	HostPluginsOff        string `json:"host_plugins_off,omitempty"`
 	MobileRelay           string `json:"mobile_relay,omitempty"`
 	Workspace             string `json:"workspace"`
+	BrowserEngine         string `json:"browser_engine,omitempty"`
 	BrowserHomeURL        string `json:"browser_home_url"`
 	ClaudeTerminalCommand string `json:"claude_terminal_command"`
 	Keyboard              string `json:"keyboard"`
@@ -40,15 +41,22 @@ type Preferences struct {
 	// after the five default location providers all fail. Off by default; its
 	// answer counts at country level only.
 	LocationIPInfoFallback bool `json:"location_ipinfo_fallback,omitempty"`
+	// The IP2Location service requires separate opt-in, even if ipinfo.io
+	// was already enabled. It does not supply a usable time zone.
+	LocationIP2LocationFallback bool `json:"location_ip2location_fallback,omitempty"`
 	// AutoDismissHostTerminals closes the workbench tab of a Claude terminal
 	// started from a host terminal once its process exits normally. Off by
 	// default; a stop, disconnect or lock keeps the ended tab listed.
 	AutoDismissHostTerminals bool `json:"auto_dismiss_host_terminals,omitempty"`
 	// EgressInterface is the host NIC the proxy core binds to. Empty means
-	// automatic selection, which remains the default. A name is used exactly:
-	// if that NIC is missing, down, or has no routable IPv4, egress stays
-	// closed instead of switching to another NIC.
+	// automatic selection. Save the picker's selection, which is the
+	// interface name plus a local identity check for tunnels only.
 	EgressInterface string `json:"egress_interface"`
+	// DisableCLITelemetry turns off Claude Code telemetry/error-reporting env vars.
+	DisableCLITelemetry bool `json:"disable_cli_telemetry,omitempty"`
+	// BlockThirdPartyTelemetry returns NXDOMAIN for pure third-party crash/log
+	// collectors (Datadog, Sentry, Segment) at DNS layer without TLS MITM.
+	BlockThirdPartyTelemetry bool `json:"block_third_party_telemetry,omitempty"`
 }
 
 type Settings struct {

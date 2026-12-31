@@ -38,7 +38,7 @@ func nativeUpdateLauncher(executable, platform string) (string, error) {
 	return "", errors.New("此命令来自独立二进制或源码构建。请通过原安装包或源码构建流程升级 Cage。")
 }
 
-func installHostUpdate(ctx context.Context, config string, release appupdate.State, stdin, stdout, stderr *os.File, assumeYes bool) error {
+func installHostUpdate(ctx context.Context, config string, release appupdate.State, stdin, stdout, stderr *os.File, assumeYes bool, text func(string) string) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -57,7 +57,7 @@ func installHostUpdate(ctx context.Context, config string, release appupdate.Sta
 		cmd.Env = append(cmd.Env, "CAGE_UPDATE_CALLER_PID="+strconv.Itoa(os.Getpid()))
 	}
 	cmd.Dir = os.TempDir()
-	return runNativeUpdate(ctx, cmd, release.LatestVersion, stdin, stdout, stderr, assumeYes)
+	return runNativeUpdate(ctx, cmd, release.LatestVersion, stdin, stdout, stderr, assumeYes, text)
 }
 
 type nativeUpdateState struct {
@@ -65,7 +65,7 @@ type nativeUpdateState struct {
 	OfficialUpgrade bool `json:"officialUpgrade"`
 }
 
-func runNativeUpdate(ctx context.Context, cmd *exec.Cmd, expected string, stdin *os.File, stdout, stderr io.Writer, assumeYes bool) error {
+func runNativeUpdate(ctx context.Context, cmd *exec.Cmd, expected string, stdin *os.File, stdout, stderr io.Writer, assumeYes bool, text func(string) string) error {
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -77,7 +77,7 @@ func runNativeUpdate(ctx context.Context, cmd *exec.Cmd, expected string, stdin 
 	}
 	defer output.Close()
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("无法启动此安装的 Cage 更新器：%w", err)
+		return fmt.Errorf(text("无法启动此安装的 Cage 更新器：%w"), err)
 	}
 	// Closing stdout unblocks the scanner when Ctrl+C arrives. After approval
 	// the native installer owns the transaction and must be allowed to roll back.
@@ -93,7 +93,7 @@ func runNativeUpdate(ctx context.Context, cmd *exec.Cmd, expected string, stdin 
 		// Windows replacement waits for this CLI to release its own executable.
 		go cmd.Wait()
 	}()
-	report := hostUpdateProgress(stderr)
+	report := hostUpdateProgress(stderr, text)
 	scanner := bufio.NewScanner(output)
 	for scanner.Scan() {
 		var state nativeUpdateState
@@ -102,17 +102,17 @@ func runNativeUpdate(ctx context.Context, cmd *exec.Cmd, expected string, stdin 
 		}
 		switch state.Phase {
 		case "current":
-			fmt.Fprintln(stdout, "Cage 已是当前更新通道的最新版本。")
+			fmt.Fprintln(stdout, text("Cage 已是当前更新通道的最新版本。"))
 			return nil
 		case "ready":
 			if approved || expected == "" || state.LatestVersion != expected {
 				return errors.New("待安装的版本与此次检查不一致，请重新运行 cage update。")
 			}
-			prompt := fmt.Sprintf("已验证 Cage %s。是否安装并重新打开 Cage？", expected)
+			prompt := fmt.Sprintf(text("已验证 Cage %s。是否安装并重新打开 Cage？"), expected)
 			if state.OfficialUpgrade {
-				prompt = fmt.Sprintf("已验证官方签名版本 Cage %s。安装将替换当前构建并重新打开 Cage，自定义的程序改动将被覆盖。是否继续？", expected)
+				prompt = fmt.Sprintf(text("已验证官方签名版本 Cage %s。安装将替换当前构建并重新打开 Cage，自定义的程序改动将被覆盖。是否继续？"), expected)
 			}
-			if err := confirmHostUpdate(ctx, stdin, stderr, prompt, assumeYes); err != nil {
+			if err := confirmHostUpdate(ctx, stdin, stderr, prompt, assumeYes, text); err != nil {
 				return err
 			}
 			if _, err := io.WriteString(input, "INSTALL\n"); err != nil {
@@ -123,7 +123,7 @@ func runNativeUpdate(ctx context.Context, cmd *exec.Cmd, expected string, stdin 
 			if !approved {
 				return errors.New("更新器未收到本次终端确认。请检查安装状态。")
 			}
-			fmt.Fprintf(stdout, "Cage %s 已交给安装程序。新版启动完成后，可用 cage version 核对。\n", expected)
+			fmt.Fprintf(stdout, text("Cage %s 已交给安装程序。新版启动完成后，可用 cage version 核对。")+"\n", expected)
 			return nil
 		case "manual", "waiting", "failed", "canceled":
 			if strings.TrimSpace(state.Message) == "" {

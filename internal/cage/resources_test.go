@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -26,6 +27,76 @@ func TestResourceLimitsUseExistingHostShare(t *testing.T) {
 		memory, cpus := ResourceLimits()
 		if memory != tc.wantMemory || cpus != tc.wantCPU {
 			t.Fatal(tc, memory, cpus)
+		}
+	}
+}
+
+func TestManualHeadroomDoesNotChangeAutomaticSizing(t *testing.T) {
+	oldMem, oldCPU := host.MemGiB, host.CPUs
+	t.Cleanup(func() { host.MemGiB, host.CPUs = oldMem, oldCPU })
+	t.Setenv("AGENT_VM_HOST_SHARE", "")
+	if err := os.Unsetenv("AGENT_VM_HOST_SHARE"); err != nil {
+		t.Fatal(err)
+	}
+	setHostMemory(t)
+	for _, tc := range []struct{ ram, cores, manualRAM, manualCPU, autoRAM, autoCPU int }{
+		{36, 14, 27, 10, 8, 6},
+		{24, 12, 18, 9, 8, 6},
+		{15, 7, 11, 5, 7, 2},
+		{12, 6, 8, 4, 6, 2},
+		{8, 4, 4, 2, 4, 2},
+		{4, 2, 2, 1, 2, 1},
+		{2, 1, 2, 1, 2, 1},
+		{0, 0, 4, 2, 4, 2},
+		{64, 64, 48, 48, 8, 32},
+	} {
+		host.MemGiB = func() int { return tc.ram }
+		host.CPUs = func() int { return tc.cores }
+		manual := ResourceAllocation{MemoryGiB: tc.manualRAM, CPUs: tc.manualCPU}
+		if m, c, err := manual.StartLimits(io.Discard); err != nil || m != tc.manualRAM || c != vmCPULimit(runtime.GOOS, tc.manualCPU) {
+			t.Errorf("%+v manual start: %d GiB / %d CPUs, %v", tc, m, c, err)
+		}
+		manual.MemoryGiB++
+		if _, _, err := manual.StartLimits(io.Discard); err == nil {
+			t.Errorf("%+v accepted memory over the limit", tc)
+		}
+		if m, c, err := (ResourceAllocation{Automatic: true}).StartLimits(io.Discard); err != nil || m != tc.autoRAM || c != vmCPULimit(runtime.GOOS, tc.autoCPU) {
+			t.Errorf("%+v automatic start: %d GiB / %d CPUs, %v", tc, m, c, err)
+		}
+	}
+}
+
+func TestManualLimitsRespectExplicitHostShare(t *testing.T) {
+	oldMem, oldCPU := host.MemGiB, host.CPUs
+	t.Cleanup(func() { host.MemGiB, host.CPUs = oldMem, oldCPU })
+	host.MemGiB = func() int { return 36 }
+	host.CPUs = func() int { return 14 }
+	for _, tc := range []struct {
+		share      string
+		ram, cores int
+	}{{"1", 36, 14}, {"2", 18, 7}, {"3", 12, 4}, {"invalid", 18, 7}} {
+		t.Setenv("AGENT_VM_HOST_SHARE", tc.share)
+		a := ResourceAllocation{MemoryGiB: tc.ram, CPUs: 14}
+		if m, c, err := a.Limits(HostMemory{}); err != nil || m != tc.ram || c != tc.cores {
+			t.Fatalf("share %q: %d GiB / %d CPUs, %v", tc.share, m, c, err)
+		}
+		a.MemoryGiB++
+		if _, _, err := a.Limits(HostMemory{}); err == nil {
+			t.Fatalf("share %q: allowed %d GiB", tc.share, a.MemoryGiB)
+		}
+	}
+}
+
+func TestAutomaticCPUSnapsToPhysicalTiers(t *testing.T) {
+	cases := []struct {
+		in, want int
+	}{
+		{1, 1}, {2, 2}, {3, 2}, {5, 4}, {7, 6}, {10, 8},
+		{14, 12}, {20, 16}, {28, 24}, {32, 32}, {48, 48}, {96, 96},
+	}
+	for _, tc := range cases {
+		if got := snapPhysicalCPUs(tc.in); got != tc.want {
+			t.Errorf("snapPhysicalCPUs(%d) = %d, want %d", tc.in, got, tc.want)
 		}
 	}
 }
@@ -156,8 +227,8 @@ func TestMemoryPolicyKeepsMaximumWhenHostIsCalmAndReclaimsUnderHostPressure(t *t
 	}
 	p.target = further
 
-	// While the host remains under pressure, a busy guest must neither grow nor
-	// shrink further, and guest pressure resets the host-pressure shrink timer.
+	// A single busy sample must not resize the guest. It also resets the
+	// host-pressure shrink timer.
 	busy := ResourceSample{Total: p.target - 128<<20, Available: 128 << 20, Balloon: p.maximum - p.target}
 	if got := p.next(pressureStart.Add(hostPressureReclaimDelay+6*time.Second), busy, true); got != p.target {
 		t.Fatalf("busy guest changed target under host pressure: got %d want %d", got, p.target)
@@ -405,6 +476,64 @@ func TestWindowsStartMemoryFollowsCommitHeadroom(t *testing.T) {
 	}
 }
 
+func TestMemoryPolicyRelievesSustainedLowHeadroomWhileHostStaysBusy(t *testing.T) {
+	// #1951: the host stayed under pressure while guest availability fell
+	// to 608 MiB. Replay that burst at the reported 5 GiB setting.
+	const maximum = 5 << 30
+	const reduced = 2816 << 20
+	p := newMemoryPolicy(maximum, "qemu", "amd64")
+	p.acceptTarget(reduced)
+	s := ResourceSample{Total: 2676320 << 10, Available: 623092 << 10, Balloon: maximum - reduced}
+	now := time.Now()
+	if got := p.next(now, s, true); got != reduced {
+		t.Fatalf("one busy sample changed target to %d MiB", got>>20)
+	}
+	if got := p.next(now.Add(2*time.Second), s, true); got != 3<<30 {
+		t.Fatalf("guest still has only %d MiB available, target = %d MiB, want a single 256 MiB step back", s.Available>>20, got>>20)
+	}
+	p.acceptTarget(3 << 30)
+	s.Total += 256 << 20
+	s.Balloon -= 256 << 20
+	s.Available = 128 << 20
+	for _, elapsed := range []time.Duration{4 * time.Second, 6 * time.Second, time.Minute, time.Hour} {
+		if got := p.next(now.Add(elapsed), s, true); got != p.target {
+			t.Fatalf("repeated growth under host pressure after %v: %d MiB", elapsed, got>>20)
+		}
+	}
+	if got := p.next(now.Add(2*time.Hour), s, false); got != maximum {
+		t.Fatalf("after host recovered, target = %d MiB, want 5 GiB", got>>20)
+	}
+	// A later idle period can still return the step to the host.
+	calm := ResourceSample{Total: s.Total, Available: 2 << 30, Balloon: s.Balloon}
+	later := now.Add(3 * time.Hour)
+	p.next(later, calm, true)
+	if got := p.next(later.Add(hostPressureReclaimDelay), calm, true); got >= p.target {
+		t.Fatalf("idle guest no longer releases headroom, target = %d MiB", got>>20)
+	}
+}
+
+func TestMemoryPolicyReliefRequiresConsecutiveConfirmedReadings(t *testing.T) {
+	const maximum = 5 << 30
+	p := newMemoryPolicy(maximum, "qemu", "amd64")
+	p.acceptTarget(3 << 30)
+	now := time.Now()
+	low := ResourceSample{Total: 2800 << 20, Available: 320 << 20, Balloon: 2 << 30}
+	stillReclaiming, incomplete, recovered := low, low, low
+	stillReclaiming.Balloon -= 256 << 20
+	incomplete.reclaimIncomplete = true
+	recovered.Available = 1600 << 20
+	for _, sample := range []ResourceSample{low, stillReclaiming, low, incomplete, low, recovered, low} {
+		if got := p.next(now, sample, true); got != p.target {
+			t.Fatalf("target changed to %d MiB without confirmed pressure", got>>20)
+		}
+		now = now.Add(2 * time.Second)
+	}
+	p.resetTimers() // failed sample or reboot between readings
+	if got := p.next(now, low, true); got != p.target {
+		t.Fatalf("stale sample caused immediate growth to %d MiB", got>>20)
+	}
+}
+
 func TestMemoryPolicyRestoresMaximumInOneStepAfterHostPressureClears(t *testing.T) {
 	now := time.Now()
 	gib := uint64(1 << 30)
@@ -531,6 +660,25 @@ boot 11111111-2222-3333-4444-555555555555
 		p.next(now, s, true)
 		if got := p.next(now.Add(hostPressureReclaimDelay), s, true); (got < p.maximum) != (missing == "") {
 			t.Errorf("missing %q: target = %d MiB", missing, got>>20)
+		}
+	}
+}
+
+func TestGuestResourceProbeOnLinux(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("resource probe reads the Linux guest's /proc and GNU df")
+	}
+	out, err := exec.Command("/bin/sh", "-c", resourceProbe).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := parseResources(out)
+	if err != nil || s.DiskTotal == 0 || s.cpuTotal == 0 || s.Total == 0 {
+		t.Fatalf("missing resource readings: %v, %s", err, out)
+	}
+	for file, field := range map[string]string{"/proc/pressure/memory": "memory_psi some ", "/proc/pressure/io": "io_psi some "} {
+		if data, err := os.ReadFile(file); err == nil && strings.HasPrefix(string(data), "some ") && !strings.Contains(string(out), field) {
+			t.Errorf("missing %s", field)
 		}
 	}
 }

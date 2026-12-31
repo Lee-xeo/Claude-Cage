@@ -12,7 +12,7 @@ export function accountInstance(item, accounts) {
 // display through the registry on first use, never by guessing a display ID.
 export function accountBrowsers(catalog) {
   const bound = (catalog?.instances || []).filter(item => item.browser_profile);
-  const accounts = catalog?.accounts || [];
+  const accounts = (catalog?.accounts || []).filter(owner => !owner.browser_removed);
   const byOwner = new Map(bound.map(item => [item.account_id, item]));
   const rows = accounts.map(owner => byOwner.get(owner.id) ||
     { ...owner, account_id: owner.id, running: false, unassigned: true });
@@ -20,31 +20,11 @@ export function accountBrowsers(catalog) {
   return rows.concat(bound.filter(item => !registered.has(item.account_id)));
 }
 
-export function addDesktopBeside(panes, account, defaultEntry) {
-  const current = panes.length ? panes : defaultEntry ? [defaultEntry] : [];
-  if (current.some((pane) => pane.id === account.id)) return current;
-  if (account.id === "default") return [account, ...current.slice(0, 1)];
-  return current.length ? [current[0], account] : [account];
-}
-
-export function removeDesktopPane(panes, id) {
-  const next = panes.filter((pane) => pane.id !== id);
-  if (next.length === 1 && next[0].id === "default") return [];
-  return next;
-}
-
 export function pasteActiveDesktopPane({ activePaneID, defaultControl, controls, text, onUnavailable }) {
   const target = activePaneID === "default" ? defaultControl : controls?.get(activePaneID);
   if (target?.pasteText(text)) return true;
   onUnavailable?.();
   return false;
-}
-
-export function activeDesktopPaneID(panes, focusedID = "") {
-  if (!Array.isArray(panes) || !panes.length) return "default";
-  return panes.some((pane) => pane.id === focusedID)
-    ? focusedID
-    : panes[panes.length - 1].id;
 }
 
 export function hasDefaultDesktop(catalog) {
@@ -125,6 +105,8 @@ export function reconcileAccountDesktopPanes(oldPanes, catalog, viewingDefault =
     if (id === "default" && !hasDefaultDesktop(catalog)) continue;
     const item = catalog.instances.find((a) => a.id === id) || (pane.id === id && id === "default" ? pane : null);
     if (!item || seen.has(id)) continue;
+    // A native last-tab close ends a standalone display without a host stop job.
+    if (pane.browser_only && pane.running && id === pane.id && item.running === false) continue;
     seen.add(id);
     updated.push(item);
   }
@@ -179,28 +161,6 @@ export function claudeDesktopUpdateEventAction({ job, dialogOpen, prompting }) {
   return "prompt";
 }
 
-// #1529: a numbered Desktop pane's account toolbar can be collapsed to give
-// the remote display its height. The choice is a per-instance viewer
-// preference: expanded unless this client stored "collapsed" for the id.
-const desktopToolbarPrefix = "cage.desktop-toolbar-collapsed:";
-export const desktopToolbarStorageKey = (id, scope = (key) => key) => scope(desktopToolbarPrefix + id);
-
-export function readDesktopToolbarCollapsed(key, storage) {
-  try {
-    return (storage ?? globalThis.localStorage)?.getItem(key) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function saveDesktopToolbarCollapsed(key, collapsed, storage) {
-  try {
-    const target = storage ?? globalThis.localStorage;
-    if (collapsed) target?.setItem(key, "1");
-    else target?.removeItem(key);
-  } catch { /* The toolbar stays usable without storage; it just is not remembered. */ }
-}
-
 export function desktopMergeNoticeTarget(previousRedirect, catalog) {
   const nextRedirect = catalog?.redirects?.default || "";
   if (!nextRedirect || nextRedirect === previousRedirect) return null;
@@ -214,8 +174,12 @@ export function loginDestination(pending, sessions, view) {
   const current = sessions.find(item => item.id === pending.session);
   if (current?.kind === "claude-login" &&
       (!current.closed || current.background_login || current.login_pending)) return null;
-  if (!view.desktopOpen || view.settingsOpen || view.managementPage ||
-      view.activeDesktopID !== pending.id) return "";
+  if (!view.desktopOpen || view.settingsOpen || view.managementPage || view.showHome ||
+      view.dialog || view.safetyOpen || view.activeDesktopID !== pending.id) return "";
+  if (pending.request) {
+    if (!current || current.closed || current.paused || current.generation !== pending.generation) return "";
+    if (current.login_return !== pending.request) return null;
+  }
   if (pending.origin === "terminal") return current ? "terminal:" + pending.session : "";
   return "claude-accounts";
 }

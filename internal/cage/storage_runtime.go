@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/storagepath"
 )
@@ -36,9 +34,7 @@ var ErrStorageRuntimeRecovery = errors.New("环境迁移需要客机管理助手
 // RecoverStorage resolves the durable journal using its owning runtime. Plain
 // filesystem callers leave a native VM transaction intact until this succeeds.
 func RecoverStorage(ctx context.Context, profile string, runtime StorageRuntime) error {
-	if _, err := os.Stat(filepath.Join(profile, storagepath.PendingFile)); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
+	if required, err := storagepath.NeedsRecovery(profile); err != nil || !required {
 		return err
 	}
 	lock, err := openStorageLockWithRuntime(ctx, profile, true, runtime)

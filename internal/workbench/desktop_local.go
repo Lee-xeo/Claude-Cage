@@ -180,7 +180,16 @@ func (d *desktopLocal) Connect(ctx context.Context) (_ *remotehost.Session, retu
 			return nil, err
 		}
 	}
+	// Keep an existing owner if its replacement could not load the profile.
+	// A compatible live controller can still serve the current session.
+	var prefsErr error
+	if st.ServiceRunning {
+		prefsErr = desktopclient.CheckWorkbenchPreferences(d.profile)
+	}
 	if !st.Known && st.ServiceRunning && st.ControllerID == "" {
+		if prefsErr != nil {
+			return nil, prefsErr
+		}
 		handed, err := d.handoffOldLocal(ctx)
 		if err != nil {
 			return nil, err
@@ -200,7 +209,7 @@ func (d *desktopLocal) Connect(ctx context.Context) (_ *remotehost.Session, retu
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	if session := desktopclient.DesktopSessionID(); session != "" && st.Known && st.ServiceRunning && !st.Busy && st.LiveTerminals == 0 {
+	if session := desktopclient.DesktopSessionID(); session != "" && prefsErr == nil && st.Known && st.ServiceRunning && !st.Busy && st.LiveTerminals == 0 {
 		if replaced, replaceErr := d.releaseStaleSession(ctx, st, session); replaceErr != nil {
 			diagnostics.Log("warn", "desktop-local", "could not restart controller from previous desktop session: "+replaceErr.Error())
 		} else if replaced {
@@ -208,7 +217,7 @@ func (d *desktopLocal) Connect(ctx context.Context) (_ *remotehost.Session, retu
 			st.ControllerID = ""
 		}
 	}
-	if d.adoptIdleStandalone && st.Known && st.ServiceRunning && !st.Busy && !st.Running && st.LiveTerminals == 0 {
+	if d.adoptIdleStandalone && prefsErr == nil && st.Known && st.ServiceRunning && !st.Busy && !st.Running && st.LiveTerminals == 0 {
 		if adopted, adoptErr := d.releaseIdleStandalone(ctx, st); adoptErr != nil {
 			diagnostics.Log("warn", "desktop-local", "could not restart idle non-desktop controller under desktop app: "+adoptErr.Error())
 		} else if adopted {

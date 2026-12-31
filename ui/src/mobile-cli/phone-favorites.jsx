@@ -11,7 +11,7 @@ function webURL(value) {
   } catch { return null; }
 }
 
-export function PhoneFavorites({frame, navigate, onClose}) {
+export function PhoneFavorites({frame, navigate, onClose, onChanged}) {
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -34,17 +34,21 @@ export function PhoneFavorites({frame, navigate, onClose}) {
       if (!Array.isArray(next?.items) || !Array.isArray(next?.folders)) throw new Error(mobileText("电脑返回的收藏夹格式无效，请更新电脑端 Cage。"));
       setData(next);
       setFolderID(previous => next.folders.some(folder => folder.id === previous) ? previous : "");
-      if (body) {
-        setEditor(null);
-        if (body.folder_id) setExpanded(previous => new Set(previous).add(body.folder_id));
-      }
+      if (body?.action === "save" || (editor && next.items.some(item => item.url === editor.url))) setEditor(null);
+      if (body?.folder_id) setExpanded(previous => new Set(previous).add(body.folder_id));
     } catch (e) {
       if (controller.signal.aborted) return;
-      setData(null); setEditor(null);
       const unsupported = e.status === 404 || e.status === 405 || e instanceof SyntaxError;
+      // Only a rejected write can be retried immediately. After a failed read
+      // or a lost reply (including the bridge's 502), first refresh the list.
+      const rejected = e.status === 400;
+      const unconfirmed = !e.status || e.status === 502;
+      if (!body || !rejected) setData(null);
+      if (unsupported || (!rejected && !unconfirmed)) setEditor(null);
       setError(unsupported ? mobileText("这台电脑尚不支持共享收藏夹，请更新电脑端 Cage。") :
-        body && !e.status ? mobileText("保存结果待确认，请刷新收藏夹。") : e.message);
+        body && unconfirmed ? mobileText("保存结果待确认，请刷新收藏夹。") : e.message);
     } finally {
+      if (body) onChanged();
       if (request.current === controller) {
         request.current = null;
         if (!controller.signal.aborted) setBusy(false);

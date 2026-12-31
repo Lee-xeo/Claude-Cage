@@ -40,7 +40,9 @@ export function DeviceChecks({ target, disabled = false }) {
         {report.checks.map(check => <li key={check.id} data-state={check.state}>
           <strong>{localizeBackendMessage(check.title, tr)}</strong>
           <span>{labels[check.state] ? tr(labels[check.state]) : tr("未观测")}</span>
-          <p>{localizeBackendMessage(check.evidence, tr)}</p>
+          <p>{(check.id === "browser-audio" && check.state === "observed") ||
+            (check.id === "graphics-backend" && check.evidence === report.browser?.webgl?.renderer)
+            ? check.evidence : localizeBackendMessage(check.evidence, tr)}</p>
         </li>)}
       </ul>
     </div>}

@@ -131,7 +131,7 @@ func wireGuardPeers(p map[string]any) ([]map[string]any, error) {
 // Mihomo uses the peers instead of the top-level endpoint whenever peers
 // is non-empty. All peers of a node share a single outbound dialer.
 func dialEndpoints(p map[string]any) []map[string]any {
-	if p["type"] == "wireguard" {
+	if endpointOption(p, "type") == "wireguard" {
 		if peers, err := wireGuardPeers(p); err != nil || len(peers) > 0 {
 			return peers
 		}

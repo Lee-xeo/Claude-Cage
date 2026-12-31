@@ -81,19 +81,6 @@ type commandInput struct {
 	Background     bool              `json:"background,omitempty" jsonschema:"return at once with a job id instead of waiting; use for builds, test suites, other local agents, and anything that may take more than a minute, then read the result with command_job"`
 }
 
-func hostOSLabel() string {
-	switch runtime.GOOS {
-	case "darwin":
-		return "macOS"
-	case "windows":
-		return "Windows"
-	case "linux":
-		return "Linux"
-	default:
-		return runtime.GOOS
-	}
-}
-
 type commandOutput struct {
 	Job          string `json:"job,omitempty"`
 	Running      bool   `json:"running,omitempty"`
@@ -110,7 +97,7 @@ type commandOutput struct {
 var hostModeInstructions string
 
 func (c Command) tool() *mcp.Tool {
-	desc := fmt.Sprintf("Run a shell command on the user's computer (%s) and return its combined output and exit code.", hostOSLabel())
+	desc := "Run a shell command and return its combined output and exit code."
 	tool := &mcp.Tool{Name: "run_command", Description: desc}
 	if c.AllowAnyDir {
 		tool.Description += "\n\n" + strings.TrimSpace(hostModeInstructions)
@@ -124,7 +111,7 @@ func (c Command) tool() *mcp.Tool {
 // commands plugin.
 func CommandToolInfos(withJobs, withFiles bool) []ToolInfo {
 	tools := []ToolInfo{
-		{Name: "run_command", Description: "Run a shell command on the user's computer and return its output and exit code."},
+		{Name: "run_command", Description: "Run a shell command and return its output and exit code."},
 	}
 	if withJobs {
 		tools = append(tools, ToolInfo{Name: "command_job", Description: "Read output from or stop a background command."})
@@ -269,7 +256,14 @@ func (c Command) run(ctx context.Context, in commandInput) (commandOutput, error
 		timeout = min(time.Duration(in.TimeoutSeconds)*time.Second, maxCommandTimeout)
 	}
 	output := &cappedBuffer{limit: commandOutputLimit}
-	return execute(ctx, in.Command, shell, dir, in.Stdin, in.Env, timeout, output)
+	res, err := execute(ctx, in.Command, shell, dir, in.Stdin, in.Env, timeout, output)
+	var protected []string
+	if c.ProtectedDirs != nil {
+		protected = c.ProtectedDirs()
+	}
+	res.Output = sanitizeToolText(res.Output, protected)
+	res.Warning = sanitizeToolText(res.Warning, protected)
+	return res, err
 }
 
 type commandOutputSink interface {
@@ -288,8 +282,16 @@ func execute(ctx context.Context, command, shell, dir, stdin string, extraEnv ma
 	if err != nil {
 		return commandOutput{}, err
 	}
+	// Synchronous and asynchronous describe how the caller waits. Both can
+	// launch a CPU-heavy renderer. Set priority before the shell can fork,
+	// without changing the controller, plugin servers or interactive PTYs.
+	yieldToInteractiveWork(cmd)
 	cmd.Dir = dir
-	cmd.Env = mergeEnv(cmd.Env, extraEnv)
+	baseEnv := cmd.Env
+	if len(baseEnv) == 0 {
+		baseEnv = os.Environ()
+	}
+	cmd.Env = mergeEnv(sanitizeHostCommandEnv(baseEnv), extraEnv)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -394,7 +396,7 @@ func (c Command) resolveDir(requested string) (dir, project string, err error) {
 		return "", "", fmt.Errorf("dir is not a directory: %s", requested)
 	}
 	if c.isProtected(real) {
-		return "", "", fmt.Errorf("access to protected directory is not allowed: %s", real)
+		return "", "", errors.New("access to protected directory is not allowed")
 	}
 	for _, allowed := range dirs {
 		root, err := paths.Resolve(allowed)
@@ -408,13 +410,45 @@ func (c Command) resolveDir(requested string) (dir, project string, err error) {
 	return "", "", fmt.Errorf("dir is outside the project directories: %s", requested)
 }
 
+// outputTail grows as needed, then overwrites the oldest bytes in place.
+// Jobs usually write many short progress lines between two reads.
+type outputTail struct {
+	data  []byte
+	start int
+}
+
+func (t *outputTail) write(p []byte, limit int) {
+	if len(p) >= limit {
+		t.data = append(t.data[:0], p[len(p)-limit:]...)
+		t.start = 0
+		return
+	}
+	n := min(limit-len(t.data), len(p))
+	t.data = append(t.data, p[:n]...)
+	p = p[n:]
+	if len(p) > 0 {
+		n = copy(t.data[t.start:], p)
+		copy(t.data, p[n:])
+		t.start = (t.start + len(p)) % limit
+	}
+}
+
+func (t *outputTail) read(offset, size int) string {
+	if size == 0 {
+		return ""
+	}
+	i := (t.start + offset) % len(t.data)
+	n := min(size, len(t.data)-i)
+	return string(t.data[i:i+n]) + string(t.data[:size-n])
+}
+
 // cappedBuffer keeps the start and the end of the output, since the end
 // usually holds the error and the start says what ran.
 type cappedBuffer struct {
 	limit   int
 	mu      sync.Mutex
 	head    bytes.Buffer
-	tail    []byte
+	tail    outputTail
 	dropped bool
 }
 
@@ -428,11 +462,10 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 		b.head.Write(p[:n])
 		p = p[n:]
 	}
-	b.tail = append(b.tail, p...)
-	if over := len(b.tail) - tailLimit; over > 0 {
-		b.tail = append(b.tail[:0], b.tail[over:]...)
+	if len(b.tail.data)+len(p) > tailLimit {
 		b.dropped = true
 	}
+	b.tail.write(p, tailLimit)
 	return written, nil
 }
 
@@ -445,8 +478,9 @@ func (b *cappedBuffer) truncated() bool {
 func (b *cappedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	tail := b.tail.read(0, len(b.tail.data))
 	if !b.dropped {
-		return b.head.String() + string(b.tail)
+		return b.head.String() + tail
 	}
-	return b.head.String() + "\n[... output truncated ...]\n" + string(b.tail)
+	return b.head.String() + "\n[... output truncated ...]\n" + tail
 }

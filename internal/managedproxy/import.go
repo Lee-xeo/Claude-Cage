@@ -57,10 +57,12 @@ func parseSourceNodes(data []byte, sourceID string, relays map[string]*RelayGrou
 		return nil, nil, errors.New("配置为空或超过 8 MiB")
 	}
 	var input struct {
+		Hosts     NodeHosts        `yaml:"hosts"`
 		Proxies   []map[string]any `yaml:"proxies"`
 		Payload   []map[string]any `yaml:"payload"`
 		Groups    []map[string]any `yaml:"proxy-groups"`
 		Providers yaml.Node        `yaml:"proxy-providers"`
+		Outbounds yaml.Node        `yaml:"outbounds"`
 	}
 	yamlErr := UnmarshalClashConfig(data, &input)
 	var proxies []map[string]any
@@ -76,9 +78,14 @@ func parseSourceNodes(data []byte, sourceID string, relays map[string]*RelayGrou
 		presetReasons = append(presetReasons, inlineReasons...)
 	}
 	if len(proxies) == 0 {
+		if yamlErr == nil && input.Outbounds.Kind == yaml.SequenceNode {
+			return nil, nil, errors.New("暂不支持直接导入含 outbounds 的原生 JSON。粘贴 v2rayN 导出的节点分享链接（每行一个），或导入 Clash/Mihomo YAML。")
+		}
 		// Share-link lists, plain or Base64, are a YAML scalar or an error.
 		if links, reasons, ok := shareLinkNodes(data); ok {
 			proxies, presetReasons, input.Groups = links, reasons, nil
+		} else if nodes, reasons, ok := quantumultNodes(data); ok {
+			proxies, presetReasons, input.Groups = nodes, reasons, nil
 		} else if yamlErr != nil {
 			return nil, nil, errors.New("无法读取订阅内容：需要 Clash/Mihomo YAML、分享链接列表或其 Base64 编码")
 		}
@@ -178,6 +185,8 @@ func parseSourceNodes(data []byte, sourceID string, relays map[string]*RelayGrou
 			} else if local.containsNode(server, nodeServers(p)) {
 				localCount++
 				issue.Reason = ErrLocalProxyNode.Error()
+			} else if err := input.Hosts.apply(p); err != nil {
+				issue.Reason = err.Error()
 			}
 		}
 		issues[i] = issue
@@ -310,6 +319,71 @@ var ErrRelayRequired = errors.New("请在代理链中为此节点配置中转")
 
 func (n Node) NeedsRelay() bool { return n.Config["dialer-proxy"] == pendingDialer }
 
+func dynamicGroupOption(key string) bool {
+	switch optionKey(key) {
+	case "use", "include-all", "include-all-proxies", "include-all-providers", "filter", "exclude-filter", "exclude-type":
+		return true
+	}
+	return false
+}
+
+// ReferencedDialerGroups keeps just the group definitions needed to resolve
+// dialer-proxy on local import. The normal importer still owns all decisions
+// about duplicates, cycles, automatic switching and unsupported groups.
+func ReferencedDialerGroups(groups, nodes []map[string]any) []map[string]any {
+	if len(groups) == 0 {
+		return nil
+	}
+	// A single-member group can itself name another group. Mark the chain
+	// once, then emit in file order so scanning maps cannot change preview IDs.
+	next := make(map[string]string, len(groups))
+	for _, group := range groups {
+		name, _ := group["name"].(string)
+		raw, _ := group["proxies"].([]any)
+		if _, duplicate := next[name]; !duplicate && len(raw) == 1 {
+			next[name], _ = raw[0].(string)
+		} else {
+			next[name] = ""
+		}
+	}
+	used := map[string]bool{}
+	for _, node := range nodes {
+		for key, value := range node {
+			if optionKey(key) == "dialer-proxy" {
+				for name, _ := value.(string); name != "" && !used[name]; name = next[name] {
+					used[name] = true
+				}
+			}
+		}
+	}
+	var kept []map[string]any
+	for _, group := range groups {
+		name, _ := group["name"].(string)
+		if !used[name] {
+			continue
+		}
+		out := map[string]any{"name": name}
+		// Only presence is significant. Do not copy filter values, provider
+		// names, probe URLs or other client settings into a local snapshot.
+		for key := range group {
+			if dynamicGroupOption(key) {
+				out[optionKey(key)] = nil
+			}
+		}
+		if strategy, _ := group["type"].(string); validRelayStrategy(strategy) {
+			out["type"] = strategy
+		}
+		raw, _ := group["proxies"].([]any)
+		members := make([]string, len(raw))
+		for i, member := range raw {
+			members[i], _ = member.(string)
+		}
+		out["proxies"] = members
+		kept = append(kept, out)
+	}
+	return kept
+}
+
 // importDialerGroups resolves singleton wrappers and the two automatic group
 // strategies supported by Cage. Never forward provider URLs or probe options.
 func importDialerGroups(groups []map[string]any, sourceID string, names map[string]string, direct map[string]bool, relays map[string]*RelayGroup) map[string]string {
@@ -330,9 +404,9 @@ func importDialerGroups(groups []map[string]any, sourceID string, names map[stri
 		raw, _ := g["proxies"].([]any)
 		dynamic := false
 		for key := range g {
-			switch optionKey(key) {
-			case "use", "include-all", "include-all-proxies", "include-all-providers", "filter", "exclude-filter", "exclude-type":
+			if dynamicGroupOption(key) {
 				dynamic = true
+				break
 			}
 		}
 		if dynamic {
@@ -413,7 +487,7 @@ func inlineProviderNodes(node *yaml.Node) ([]map[string]any, []string) {
 			reason := ""
 			if !ok {
 				reason = "inline provider 设置了 override 或过滤规则，暂不支持；请展开为顶层 proxies 后再导入"
-			} else if (prefix != "" || suffix != "") && normalizeImportKeys(p, "name", "server") == nil {
+			} else if (prefix != "" || suffix != "") && normalizeImportKeys(p, "name", "server", "type") == nil {
 				name, _ := p["name"].(string)
 				server, _ := p["server"].(string)
 				// Keep subscription notices recognizable for redaction, and bound
@@ -472,23 +546,27 @@ func optionKey(key string) string {
 	return strings.ToLower(strings.ReplaceAll(key, "_", "-"))
 }
 
-// Some subscriptions encode notices as proxies at this exact endpoint.
-// Require both signals; the endpoint and descriptive names are valid on their own.
+// Require a known notice label as well as a placeholder endpoint. Real
+// CDN nodes can share 1.1.1.1:443, so require explicit non-TLS VLESS there.
 func subscriptionNoticeLabel(name, server string, config map[string]any) string {
-	if server != "8.8.8.8" {
-		return ""
-	}
-	foundPort := false
-	for key, value := range config {
-		if !strings.EqualFold(key, "port") {
-			continue
-		}
-		if foundPort || (value != 8 && value != "8") {
+	var port int
+	switch server {
+	case "8.8.8.8":
+		port = 8
+	case "1.1.1.1":
+		tls := importKeys(config, "tls")
+		if config["type"] != "vless" || len(tls) != 1 || config[tls[0]] != false {
 			return ""
 		}
-		foundPort = true
+		port = 443
+	default:
+		return ""
 	}
-	if !foundPort {
+	ports := importKeys(config, "port")
+	if len(ports) != 1 {
+		return ""
+	}
+	if value := config[ports[0]]; value != port && value != strconv.Itoa(port) {
 		return ""
 	}
 	name = strings.TrimSpace(name)
@@ -498,7 +576,7 @@ func subscriptionNoticeLabel(name, server string, config map[string]any) string 
 	if i := strings.IndexAny(name, ":："); i >= 0 {
 		label := strings.TrimSpace(name[:i])
 		switch label {
-		case "剩余流量", "距离下次重置剩余", "套餐到期", "官网":
+		case "剩余流量", "距离下次重置剩余", "套餐到期", "官网", "当前入口":
 			return label
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,25 @@ func TestDesktopLocalProbeLeavesColdProfileUntouched(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
 		t.Fatalf("probe initialized a local workload: %v %v", entries, err)
+	}
+}
+
+func TestDesktopLocalInvalidPreferencesBlockOnlyNewWorkload(t *testing.T) {
+	profile := t.TempDir()
+	config := filepath.Join(profile, "config.json")
+	exe := filepath.Join(profile, "unstartable")
+	if err := os.WriteFile(exe, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profile, "workbench.json"), []byte("null"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDesktopLocalController(config, exe).Connect(t.Context()); err == nil || !strings.Contains(err.Error(), "workbench.json") {
+		t.Fatalf("missing settings repair message in desktop: %v", err)
+	}
+	_, started, err := desktopclient.RemoteLauncher().StartControllerExecutable(t.Context(), config, filepath.Join(profile, "missing"))
+	if started || err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("client-only startup consulted workload settings: %v", err)
 	}
 }
 
@@ -166,6 +186,17 @@ func TestDesktopLocalAuthenticatedViewAndIdleExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = attached.Close()
+	// If the file becomes unreadable after launch, keep the running owner
+	// instead of handing it off to a new process that cannot start.
+	if err := os.WriteFile(filepath.Join(profile, "workbench.json"), []byte("null"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	current, started, err := workloadLauncher.StartControllerExecutable(ctx, config, filepath.Join(profile, "missing"))
+	if err != nil || started || current == nil || current.Record.PID != cmd.Process.Pid {
+		t.Fatalf("existing controller did not take priority: %v", err)
+	}
+	current.Close()
+	d.(*desktopLocal).adoptIdleStandalone = true
 	session, err := d.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)

@@ -131,18 +131,22 @@ const { browser, page, state, errors } = await createWorkbench({
 });
 page.setDefaultTimeout(7000);
 const click = (name) => page.getByRole("button", { name, exact: true }).click();
+// During a new connection the temporary toolbar fallback and the workbench
+// button share a name. Wait for the navigation that survives the handoff.
+const openHosts = () => page.getByRole("navigation", { name: "主导航" })
+  .getByRole("button", { name: "SSH 主机", exact: true }).click();
 const visible = (name) =>
   page.getByText(name, { exact: true }).first().waitFor();
 try {
   await page.getByRole("heading", { name: "Claude Cage" }).waitFor();
   assert.equal(view.mode, "local");
   assert.equal(state.requests.some(r => r.path === "/start"), false);
-  await click("SSH 主机");
+  await openHosts();
   // The working surface survives opening the sidebar and a failed candidate.
   await page.getByRole("heading", { name: "Claude Cage" }).waitFor();
   await click("返回工作台侧栏");
   await page.getByRole("navigation", { name: "主导航" }).waitFor();
-  await click("SSH 主机");
+  await openHosts();
   await click("连接此主机");
   await page.getByText("正在验证…", { exact: true }).waitFor();
   assert.equal(await page.getByRole("dialog").count(), 0);
@@ -182,12 +186,12 @@ try {
   await page.getByRole("navigation", {name: "主导航"}).waitFor();
   assert.equal(view.mode, "local");
   staleStop = false;
-  await click("SSH 主机");
+  await openHosts();
   await click("连接此主机");
   await decision.waitFor();
   await click("保留本机运行");
   await visible("SSH · 云端运行");
-  await click("SSH 主机");
+  await openHosts();
   await page.screenshot({ path: join(reports, "ssh-sidebar-background.png") });
   await page.getByRole("button", { name: /第二台开发机/ }).click();
   await click("连接此主机");
@@ -208,12 +212,12 @@ try {
     ),
   );
   staleStop = false;
-  await click("SSH 主机");
+  await openHosts();
   await click("连接此主机");
   await decision.waitFor();
   await click("保留本机运行");
   await visible("SSH · 云端运行");
-  await click("SSH 主机");
+  await openHosts();
   await page.getByRole("button", { name: /第二台开发机/ }).click();
   await click("连接此主机");
   await decision.waitFor();
@@ -231,8 +235,11 @@ try {
   await visible("SSH · 云端运行");
   assert.equal(view.mode, "remote");
   assert.equal(local.running, false);
-  await click("SSH 主机");
+  await openHosts();
   await click("断开连接");
+  // The sidebar was already visible before disconnect. The picker belongs to
+  // the new connection generation, after the workbench has reloaded.
+  await page.getByRole("heading", { name: "连接 SSH 主机", exact: true }).waitFor();
   await page.getByRole("complementary", { name: "SSH 主机" }).waitFor();
   assert.equal(view.mode, "none");
   assert.equal(

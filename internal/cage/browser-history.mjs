@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { isClaudeSignIn } from "./browser-login.mjs";
+import { isAccountLogin } from "./browser-login.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -74,6 +74,31 @@ function sanitizeItems(raw, limit) {
   return items;
 }
 
+// Keep login links out of both imported visits and live Firefox suggestions.
+function publicVisit({ url }) {
+  if (isAccountLogin(url)) return false;
+  const address = new URL(url);
+  const fields = [...address.searchParams.keys(), ...new URLSearchParams(address.hash.slice(1)).keys()];
+  return !fields.some(name => /^(?:code|token|access_token|id_token|refresh_token|password)$/i.test(name));
+}
+
+export async function accountHistory(input, request) {
+  const payload = normalizeHistoryInput(input);
+  if (payload.mode === "clear") {
+    if (!input.range) throw new Error("清除范围无效");
+    if (payload.range !== "all") {
+      payload.endTime = Date.now();
+      payload.startTime = payload.endTime - validRanges.get(payload.range);
+    }
+  }
+  const result = await request(payload);
+  if (payload.mode === "list" && Array.isArray(result?.items)) {
+    return { items: sanitizeItems(result.items, payload.limit).filter(publicVisit) };
+  }
+  if (payload.mode !== "list" && result?.ok === true) return { ok: true };
+  throw new Error("浏览历史暂时不可用，请重试");
+}
+
 export class BrowserHistory {
   constructor({ cdp, control }) {
     this.cdp = cdp;
@@ -104,6 +129,12 @@ export class BrowserHistory {
     }
     return { ok: true };
   }
+}
+
+// The guest distinguishes an unavailable store from an invalid request.
+// Keep paths and JSON parser excerpts out of the response.
+function phoneHistoryUnavailable() {
+  return Object.assign(new Error("浏览历史暂时不可用，请重试"), { status: 503 });
 }
 
 export class PhoneHistoryStore {
@@ -142,12 +173,7 @@ export class PhoneHistoryStore {
         last_visit_time / 1000 - 11644473600000 AS lastVisitTime FROM urls
         WHERE hidden = 0 AND last_visit_time > 11644473600000000 AND length(url) <= 16384
         ORDER BY last_visit_time DESC LIMIT ?`).all(phoneHistoryLimit);
-      const items = sanitizeItems(rows, phoneHistoryLimit).filter(({ url }) => {
-        if (isClaudeSignIn(url, true)) return false;
-        const address = new URL(url);
-        const fields = [...address.searchParams.keys(), ...new URLSearchParams(address.hash.slice(1)).keys()];
-        return !fields.some(name => /^(?:code|token|access_token|id_token|refresh_token|password)$/i.test(name));
-      });
+      const items = sanitizeItems(rows, phoneHistoryLimit).filter(publicVisit);
       await this.write("default", items);
     } finally {
       db.close();
@@ -156,19 +182,29 @@ export class PhoneHistoryStore {
   async read(profile) {
     const path = this.file(profile);
     try {
-      const parsed = JSON.parse(await readFile(path, "utf8"));
-      return sanitizeItems(parsed?.items, phoneHistoryLimit).sort((a, b) => b.lastVisitTime - a.lastVisitTime);
+      // A lossy UTF-8 read can replace damaged title bytes and still parse as valid JSON.
+      const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+      const parsed = JSON.parse(decoder.decode(await readFile(path)));
+      if (Array.isArray(parsed?.items)) {
+        return sanitizeItems(parsed.items, phoneHistoryLimit).sort((a, b) => b.lastVisitTime - a.lastVisitTime);
+      }
     } catch (error) {
+      // Only a missing file is a new history. Returning [] for a failed read
+      // would let the next visit replace the user's entire history.
       if (error.code === "ENOENT") return [];
-      return [];
     }
+    throw phoneHistoryUnavailable();
   }
   async write(profile, items) {
     const path = this.file(profile);
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    const next = path + ".phone-next";
-    await writeFile(next, JSON.stringify({ items }), { mode: 0o600 });
-    await rename(next, path);
+    try {
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+      const next = path + ".phone-next";
+      await writeFile(next, JSON.stringify({ items }), { mode: 0o600 });
+      await rename(next, path);
+    } catch {
+      throw phoneHistoryUnavailable();
+    }
   }
   validPublicURL(url) {
     try {

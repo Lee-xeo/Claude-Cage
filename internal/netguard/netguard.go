@@ -42,6 +42,11 @@ type Policy struct {
 	resolved map[netip.Addr]time.Time
 }
 
+// HasFileRules reports whether the network file contains any allow or domain rules.
+func (p *Policy) HasFileRules() bool {
+	return len(p.Allow) > 0 || len(p.Domains) > 0
+}
+
 // Rule is an allow line: a network, and a port or 0 for every one.
 type Rule struct {
 	Net  netip.Prefix
@@ -213,16 +218,35 @@ func offHost(a netip.Addr, interfaceAddrs func() ([]net.Addr, error)) bool {
 		return false
 	}
 	for _, addr := range addrs {
-		n, ok := addr.(*net.IPNet)
-		if !ok || n == nil {
-			return false
-		}
-		ip, ok := netip.AddrFromSlice(n.IP)
-		if !ok || ip.Unmap() == a {
+		ip, ok := interfaceAddrIP(addr)
+		if !ok || ip == a {
 			return false
 		}
 	}
 	return true
+}
+
+func interfaceAddrIP(addr net.Addr) (netip.Addr, bool) {
+	var raw net.IP
+	switch v := addr.(type) {
+	case *net.IPNet:
+		if v == nil {
+			return netip.Addr{}, false
+		}
+		raw = v.IP
+	case *net.IPAddr:
+		if v == nil {
+			return netip.Addr{}, false
+		}
+		raw = v.IP
+	default:
+		return netip.Addr{}, false
+	}
+	ip, ok := netip.AddrFromSlice(raw)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
 }
 
 // Name reports whether the guest may resolve name: with Domains, those and

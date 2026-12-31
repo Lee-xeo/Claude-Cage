@@ -57,6 +57,9 @@ while read -r base version; do
             pacman-key --gpgdir "$stage/keyring" --verify "$stage/source/packages/$name.sig" "$stage/source/packages/$name"
             found=true
             break
+        else
+            # An interrupted transfer may have left an unauthenticated partial archive.
+            rm -f -- "$stage/source/packages/$name"
         fi
     done
     $found || { echo "No verified corresponding source for $base $version" >&2; exit 1; }

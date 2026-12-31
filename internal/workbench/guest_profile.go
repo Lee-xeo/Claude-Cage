@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
@@ -24,6 +25,14 @@ func (s *Server) linuxTemplate(script string) (string, error) {
 func (s *Server) linuxPathHasPrefix(path, prefix string) bool {
 	rendered, err := s.linuxTemplate(prefix)
 	return err == nil && strings.HasPrefix(path, rendered)
+}
+
+type hostGPUStatus struct {
+	Supported       bool   `json:"supported"`
+	Backend         string `json:"backend,omitempty"`
+	Display         string `json:"display,omitempty"`
+	VulkanSupported bool   `json:"vulkan_supported,omitempty"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 func (s *Server) guestProfileOptions(w http.ResponseWriter, r *http.Request) {
@@ -54,6 +63,10 @@ func (s *Server) guestProfileOptions(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
+	if p != nil {
+		// The editor only uses the public preferences, never raw machine IDs.
+		p.Migration = nil
+	}
 	jsonReply(w, struct {
 		Profile     *guestprofile.Profile     `json:"profile"`
 		Editable    bool                      `json:"editable"`
@@ -61,7 +74,8 @@ func (s *Server) guestProfileOptions(w http.ResponseWriter, r *http.Request) {
 		HostArch    string                    `json:"host_arch"`
 		Container   bool                      `json:"container"`
 		AudioModels []guestprofile.AudioModel `json:"audio_models"`
-	}{p, p == nil && !exists && !s.busy(), runtime.GOOS, runtime.GOARCH, containerenv.Configured(s.profile), guestprofile.AudioModels()})
+		HostGPU     hostGPUStatus             `json:"host_gpu"`
+	}{p, p == nil && !exists && !s.busy(), runtime.GOOS, runtime.GOARCH, containerenv.Configured(s.profile), guestprofile.AudioModels(), detectHostGPU(r.Context())})
 }
 
 func (s *Server) hasGuestEnvironment(ctx context.Context) (bool, error) {
@@ -87,8 +101,8 @@ func (s *Server) prepareGuestProfile(options *guestprofile.Options) error {
 		if err := options.ValidatePlatform("linux"); err != nil {
 			return err
 		}
-		if options.GPUBackend == "virgl" && (runtime.GOOS != "linux" || containerenv.Configured(s.profile)) {
-			return errors.New("VirGL 目前仅支持 Linux 主机上的 QEMU 客机")
+		if (options.GPUBackend == "virgl" || options.GPUBackend == "host-gpu") && containerenv.Configured(s.profile) {
+			return errors.New("宿主 GPU 加速目前仅支持 QEMU 客机")
 		}
 		if options.GPUBackend == "venus" && containerenv.Configured(s.profile) {
 			return errors.New("Venus 目前仅支持 Linux 主机上的 QEMU 客机")
@@ -120,7 +134,7 @@ func (s *Server) prepareGuestProfile(options *guestprofile.Options) error {
 	o := guestprofile.Options{}
 	if options != nil {
 		o = *options
-		if o.GPUBackend == "virgl" {
+		if o.GPUBackend == "virgl" || o.GPUBackend == "host-gpu" {
 			if err := checkVirGLHost(); err != nil {
 				return err
 			}
@@ -133,4 +147,31 @@ func (s *Server) prepareGuestProfile(options *guestprofile.Options) error {
 	}
 	_, err = guestprofile.Create(s.profile, o)
 	return err
+}
+
+func (s *Server) dnsObservations(w http.ResponseWriter, r *http.Request) {
+	if !s.hasTrustedView(r) {
+		http.Error(w, "请在已信任的工作台中查看 DNS 观测", http.StatusForbidden)
+		return
+	}
+	if !s.vmRunning() {
+		jsonReply(w, map[string]any{"observations": []cage.DNSObservation{}})
+		return
+	}
+	client, err := s.gateClient()
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	obs, err := client.DNSObservations(ctx)
+	if err != nil {
+		requestError(w, err)
+		return
+	}
+	if obs == nil {
+		obs = []cage.DNSObservation{}
+	}
+	jsonReply(w, map[string]any{"observations": obs})
 }

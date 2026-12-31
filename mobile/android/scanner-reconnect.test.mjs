@@ -62,6 +62,16 @@ class Probe extends Base {
         static Client open(Object... args){throw new AssertionError();}
     }
     static class Invitation { String room,token; Instant expiry; static String pin(String s){return s;} }
+    static class TaskNotifications {
+        static class Target { String relay="relay", pin="A", session="from-A"; }
+        boolean enabled(){return true;}
+    }
+    static class Toast {
+        static final int LENGTH_LONG=1;
+        static Toast makeText(Object... args){return new Toast();}
+        void show(){}
+    }
+    static class Monitor { void setBackground(boolean b){} }
     static class Credentials {
         boolean savedA=true;
         boolean saved(){return true;}
@@ -84,7 +94,12 @@ class Probe extends Base {
     Credentials credentials=new Credentials(),trust=credentials;
     java.util.concurrent.Executor worker=Runnable::run;
     Queue<Runnable> ui=new ArrayDeque<>();
-    boolean busy,didBackground=true;
+    boolean busy,resuming,didBackground=true;
+    Monitor monitor=new Monitor();
+    TaskNotifications alerts=new TaskNotifications();
+    TaskNotifications.Target pendingNotification;
+    void syncNotifications(){}
+    void deliverNotification(ConnectedDevice target){assert activeDevice==target;}
     int generation,lifecycleGeneration,workspaceRevision;
     boolean isDestroyed(){return false;} void runOnUiThread(Runnable f){ui.add(f);}
     void setConnecting(boolean value){busy=value;}
@@ -92,6 +107,7 @@ class Probe extends Base {
     void enterDevice(ConnectedDevice d){workspaceRevision++; activeDevice=d; viewingWorkspace=true;}
     void showPair(boolean b){} void broadcastDevices(){} void createBrowser(ConnectedDevice d){}
     ${part(src,"private WebView browser;", "private FrameLayout root;")}
+    ${part(src,"private void openPendingNotification()", "private void deliverNotification(")}
     static class WebView extends View {}
     static class ScriptHandler extends View {}
     ${part(src,"private void connect()", "private void setConnecting(")}
@@ -125,6 +141,42 @@ class Probe extends Base {
             assert a.client.closed==(!a.client.ok&&!mode.equals("replaced")) : mode;
             if(restore) assert p.activeDevice.client==Cagemobile.restored : mode;
         }
+        // A saved SSH host can be selected even when B was paired later.
+        for (boolean enrolled : new boolean[]{true,false}) {
+            Cagemobile.restored=null;
+            Probe p=new Probe();
+            ConnectedDevice b=p.add("B",true);
+            p.enterDevice(b);
+            p.credentials.savedA=enrolled;
+            p.connectTo("relay","A","Cloud A",false,null,null);
+            while(!p.ui.isEmpty()) p.ui.remove().run();
+            assert (Cagemobile.restored!=null)==enrolled;
+            assert p.activeDevice.pin.equals(enrolled?"A":"B");
+            assert p.activeDevice.name.equals(enrolled?"Cloud A":"B");
+            assert !b.client.closed;
+        }
+        for (String mode : new String[]{"cold","warm","forgotten","switched"}) {
+            Cagemobile.restored=null;
+            Probe p=new Probe();
+            ConnectedDevice b=p.add("B",true);
+            p.enterDevice(b);
+            if (mode.equals("warm")) p.add("A",true);
+            if (mode.equals("forgotten")) p.credentials.savedA=false;
+            p.pendingNotification=new TaskNotifications.Target();
+            p.onStart();
+            p.ui.remove().run();
+            if (mode.equals("switched")) p.enterDevice(b);
+            while(!p.ui.isEmpty()) p.ui.remove().run();
+            assert p.pendingNotification==null;
+            assert b.pendingSession==null : "notification fell back to last computer";
+            if (mode.equals("forgotten") || mode.equals("switched")) {
+                assert p.activeDevice==b : mode;
+                if (mode.equals("switched")) assert Cagemobile.restored.closed;
+                else assert Cagemobile.restored==null;
+            } else {
+                assert p.activeDevice.pin.equals("A") && "from-A".equals(p.activeDevice.pendingSession) : mode;
+            }
+        }
     }
 }`);
 });
@@ -143,6 +195,7 @@ struct Bundle {
 struct HostKeychain {
     let host:Host
     var lookup:String{"lookup-"+host.pin}
+    var name:String?{"Cloud "+host.pin}
     static var savedA=true
     static func read(host:Host)throws->HostKeychain?{savedA || host.pin=="B" ? HostKeychain(host:host) : nil}
 }
@@ -180,14 +233,15 @@ final class DispatchQueue {
 }
 ${part(src,"struct ConnectedDevice:", "final class DeviceWebBridge")}
 final class Probe {
-    var didBackground=true,lifecycleGeneration=0,showingWorkspace=true,connecting=false,generation=0,workspaceRevision=0
+    var didBackground=true,lifecycleGeneration=0,showingWorkspace=true,showingSettings=false,connecting=false,generation=0,workspaceRevision=0
     var status="",selectedDeviceID:String?="A",session:CMConnection?
     let linkQueue=DispatchQueue()
     var devices:[ConnectedDevice]=[]
     var selectedDevice:ConnectedDevice?{devices.first{$0.id==selectedDeviceID}}
     var navigationDelegates:[String:AnyObject]=[:]
     func publishDevices(){}
-    func addDevice(_ c:CMConnection,host:Host){session=c;selectedDeviceID=host.pin;showingWorkspace=true}
+    var restoredName:String?
+    func addDevice(_ c:CMConnection,host:Host,name:String?=nil){session=c;selectedDeviceID=host.pin;showingWorkspace=true;restoredName=name}
     ${part(src,"func leaveWorkspace()", "func openArchivedSessions()")}
     ${part(src,"func selectDevice(", "func nameDevice(")}
     ${part(src,"func disconnectDevice(", "func disconnect()")}
@@ -195,7 +249,7 @@ final class Probe {
     ${part(src,"func handleForeground()", "func startPreview()")}
 }
 var connectingStatus:String?
-for mode in ["active","both","switch","leave","lateSwitch","lateLeave","inactive","replaced","switchBoth","home","forgotten"] {
+for mode in ["active","both","switch","leave","lateSwitch","lateLeave","inactive","replaced","switchBoth","home","forgotten","settingsExpired","settingsRestore"] {
     CMConnection.restored=nil
     let p=Probe()
     func item(_ id:String,_ ok:Bool)->ConnectedDevice{
@@ -206,7 +260,8 @@ for mode in ["active","both","switch","leave","lateSwitch","lateLeave","inactive
     let delegate=WorkspaceNavigation()
     p.navigationDelegates["B"]=delegate
     if mode=="home"{p.leaveWorkspace()}
-    HostKeychain.savedA=mode != "forgotten"
+    if mode.hasPrefix("settings"){p.showingSettings=true}
+    HostKeychain.savedA=mode != "forgotten" && mode != "settingsExpired"
     p.handleForeground(); p.linkQueue.flush()
     if mode=="switch" || mode=="switchBoth"{p.selectDevice("B")}
     if mode=="leave"{p.leaveWorkspace()}
@@ -218,13 +273,14 @@ for mode in ["active","both","switch","leave","lateSwitch","lateLeave","inactive
     if mode=="lateSwitch"{p.selectDevice("B")}
     if mode=="lateLeave"{p.leaveWorkspace()}
     DispatchQueue.main.flush(); p.linkQueue.flush()
-    let restore=mode=="both" || mode=="active"
+    if mode.hasPrefix("settings"){precondition(!p.showingSettings && (!p.showingWorkspace || p.selectedDeviceID=="A"),mode)}
+    let restore=mode=="both" || mode=="active" || mode=="settingsRestore"
     precondition((CMConnection.restored != nil)==(restore || mode.hasPrefix("late")),mode)
     if let c=CMConnection.restored{precondition(c.closed == !restore,mode)}
     precondition(!p.connecting && b.connection!.closed == !b.connection!.ok,mode)
     precondition((delegate.resumed === b.webView) == b.connection!.ok,mode)
     precondition(a.connection!.closed == (!a.connection!.ok && mode != "replaced"),mode)
-    if restore{precondition(p.session === CMConnection.restored,mode)}
+    if restore{precondition(p.session === CMConnection.restored && p.restoredName=="Cloud A",mode)}
 }`, { swift: true });
 });
 
@@ -301,6 +357,96 @@ do {
     precondition(response("/", 401) == .cancel)
     precondition(issued == 2 && failures == 1)
 }
+`, { swift: true });
+});
+
+test("iOS suppresses shake-to-undo only while the selected remote display is visible", { skip: process.platform !== "darwin" }, t => {
+  const src = readFileSync(join(here, "../ios/CageMobile/CageMobile.swift"), "utf8");
+  run(t, String.raw`
+import Foundation
+final class UIApplication {
+    static let shared = UIApplication()
+    var applicationSupportsShakeToEdit = true
+}
+struct Host: Equatable { let pin: String }
+final class CMConnection {
+    func close() {}
+}
+final class WKWebView {
+    func stopLoading() {}
+    var navigationDelegate: String?
+    var configuration: WKWebView { self }
+    var userContentController: WKWebView { self }
+    func removeScriptMessageHandler(forName: String) {}
+    func evaluateJavaScript(_ script: String) {}
+}
+${part(src, "struct ConnectedDevice:", "final class DeviceWebBridge")}
+final class Probe {
+    var devices: [ConnectedDevice] = [] { didSet { syncShakeToEdit() } }
+    var selectedDeviceID: String? { didSet { syncShakeToEdit() } }
+    var showingWorkspace = false { didSet { syncShakeToEdit() } }
+    var showingSettings = false { didSet { syncShakeToEdit() } }
+    var didBackground = false { didSet { syncShakeToEdit() } }
+    var session: CMConnection?
+    var selectedDevice: ConnectedDevice? { devices.first { $0.id == selectedDeviceID } }
+    var navigationDelegates: [String: AnyObject] = [:]
+    var workspaceRevision = 0
+    let linkQueue = DispatchQueue.main
+    private var remoteDisplayDevices: Set<String> = []
+    private var savedShakeToEdit: Bool?
+    func publishDevices() {}
+    ${part(src, "func setRemoteDisplayActive(", "func leaveWorkspace()")}
+    ${part(src, "func leaveWorkspace()", "func openArchivedSessions()")}
+    ${part(src, "func selectDevice(", "func nameDevice(")}
+    ${part(src, "func disconnectDevice(", "func disconnect()")}
+}
+func device(_ id: String) -> ConnectedDevice {
+    ConnectedDevice(id: id, name: id, host: Host(pin: id), connection: nil, webView: WKWebView())
+}
+// 1. Default shake-to-undo ON: suppressed only while active remote display is visible.
+UIApplication.shared.applicationSupportsShakeToEdit = true
+let p = Probe()
+p.devices = [device("A"), device("B")]
+p.selectDevice("A")
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == true)
+// Inactive device B reporting remoteDisplay must not suppress while A is shown.
+p.setRemoteDisplayActive("B", true)
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == true)
+// Activating remote display on selected A suppresses shake-to-undo.
+p.setRemoteDisplayActive("A", true)
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == false)
+// Opening settings restores; closing settings suppresses again.
+p.showingSettings = true
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == true)
+p.showingSettings = false
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == false)
+// Leaving workspace restores; re-selecting A suppresses again.
+p.leaveWorkspace()
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == true)
+p.selectDevice("A")
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == false)
+// Backgrounding restores; foregrounding suppresses again.
+p.didBackground = true
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == true)
+p.didBackground = false
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == false)
+// Switching to B (which also has remoteDisplay active) keeps suppressed; turning off B restores.
+p.selectDevice("B")
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == false)
+p.setRemoteDisplayActive("B", false)
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == true)
+// Disconnecting A while A is active restores shake-to-undo and drops A.
+p.selectDevice("A")
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == false)
+p.disconnectDevice("A")
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == true)
+// 2. If user already had shake-to-undo OFF, entering and leaving never turns it ON.
+UIApplication.shared.applicationSupportsShakeToEdit = false
+p.setRemoteDisplayActive("B", true)
+p.selectDevice("B")
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == false)
+p.setRemoteDisplayActive("B", false)
+precondition(UIApplication.shared.applicationSupportsShakeToEdit == false)
 `, { swift: true });
 });
 

@@ -62,19 +62,22 @@ for (const platform of ["darwin", "win32", "linux"]) {
     await page.route("**/api/browser/files/saved", (route) =>
       route.fulfill({ json: [] }),
     );
+    await page.route("**/api/browser/files/downloads/report", route =>
+      route.fulfill({ json: downloads[0] }),
+    );
     await page.route("**/api/browser/download-retry", (route) => {
       calls.push({ action: "retry", ...route.request().postDataJSON() });
       return route.fulfill({ json: { ok: true } });
     });
     state.status.ready = state.status.vm_running = true;
     await page.reload();
-    await page.getByRole("button", { name: "打开浏览器", exact: true }).click();
     const trigger = page.getByRole("button", {
-      name: "浏览器下载",
+      name: "下载列表",
       exact: true,
     });
-    const panel = page.getByRole("dialog", { name: "下载文件", exact: true });
-    const toolbar = page.locator(".browser-chrome .navigation-row");
+    const panel = page.getByRole("dialog", { name: "下载列表", exact: true });
+    const toolbar = page.locator(".workspace-sidebar .sidebar-top");
+    await trigger.waitFor();
     assert.equal(
       await page
         .getByRole("button", { name: "设置", exact: true })
@@ -82,8 +85,8 @@ for (const platform of ["darwin", "win32", "linux"]) {
         .count(),
       1,
     );
-    await page.getByRole("button", { name: "收起侧栏", exact: true }).click();
-    for (const width of [1280, 375]) {
+    const widths = [1280, 375];
+    for (const width of widths) {
       await page.setViewportSize({ width, height: 850 });
       const before = await toolbar.boundingBox();
       await trigger.focus();
@@ -149,16 +152,23 @@ for (const platform of ["darwin", "win32", "linux"]) {
         true,
         "Escape restores the download button focus",
       );
+      const home = page.getByRole("button", { name: "工作台", exact: true });
       await trigger.click();
-      await page.getByRole("textbox", { name: "网页地址或搜索" }).click();
+      await panel.waitFor();
+      await home.focus();
       await panel.waitFor({ state: "hidden" });
-      assert.equal(
-        await page
-          .getByRole("textbox", { name: "网页地址或搜索" })
-          .evaluate((el) => el === document.activeElement),
-        true,
-        "outside clicks keep their intended focus",
-      );
+      assert.ok(await home.evaluate(el => el === document.activeElement), "dismissal must not steal focus");
+      await trigger.click();
+      await panel.waitFor();
+      await home.click();
+      await panel.waitFor({ state: "hidden" });
+      if (width <= 520 && await home.isHidden()) {
+        // Selecting Home can also dismiss the narrow sidebar overlay.
+        await page.getByRole("button", { name: "展开侧栏", exact: true }).click();
+        await trigger.waitFor();
+      } else {
+        assert.ok(await home.evaluate(el => el === document.activeElement), "outside clicks keep their intended focus");
+      }
     }
     await page.setViewportSize({ width: 1280, height: 850 });
     if (platform === "darwin") {
@@ -196,47 +206,40 @@ for (const platform of ["darwin", "win32", "linux"]) {
       await page.emulateMedia({ colorScheme: "light" });
       await page.setViewportSize({ width: 1280, height: 850 });
     }
-    await page.getByRole("button", { name: "浏览器菜单", exact: true }).click();
-    const menu = page.getByRole("menu", { name: "浏览器菜单", exact: true });
-    assert.equal(
-      await menu
-        .getByRole("menuitem", { name: "设置", exact: true })
-        .locator("svg.lucide-settings")
-        .count(),
-      1,
-    );
-    await menu
-      .getByRole("menuitem", { name: "浏览器下载", exact: true })
-      .click();
+    await trigger.click();
     await panel.waitFor();
-    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "收起侧栏", exact: true }).click();
     await panel.waitFor({ state: "hidden" });
     await page.getByRole("button", { name: "展开侧栏", exact: true }).click();
-    await page.getByRole("button", { name: "浏览器下载", exact: true }).click();
+    await trigger.click();
     await panel.waitFor();
+    const anchor = await trigger.boundingBox();
+    const reopened = await panel.boundingBox();
     assert.ok(
-      (await panel.boundingBox()).x > 800,
-      "expanding the sidebar keeps the panel at the upper right",
+      reopened.x <= anchor.x && reopened.x + reopened.width >= anchor.x + anchor.width,
+      "the panel follows the download button after reopening the sidebar",
     );
     await panel.getByRole("button", { name: "关闭面板", exact: true }).click();
     records = [];
     await page.reload();
-    await page.getByRole("button", { name: "打开浏览器", exact: true }).click();
     await trigger.click();
     await panel.getByText("暂无下载", { exact: true }).waitFor();
     await page.screenshot({ path: `${output}/${platform}-empty.png` });
-    assert.ok(
-      calls.some(
-        (call) =>
-          call.action === "browserDownloadAction" && call.operation === "open",
-      ),
-    );
-    assert.ok(
-      calls.some(
-        (call) =>
-          call.action === "browserDownloadAction" &&
-          call.operation === "reveal",
-      ),
+    await page.keyboard.press("Escape");
+    await page.route("**/api/browser/files/saved", route =>
+      route.fulfill({ status: 500, body: "unavailable" }), { times: 1 });
+    await trigger.click();
+    await panel.getByText("暂时无法读取下载记录，请重新打开列表。", { exact: true }).waitFor();
+    assert.equal(await panel.getByText("暂无下载", { exact: true }).count(), 0);
+    await page.keyboard.press("Escape");
+    await trigger.click();
+    await panel.getByText("暂无下载", { exact: true }).waitFor();
+    assert.equal(await panel.getByRole("status").count(), 0);
+    assert.deepEqual(
+      calls.filter(call => call.action === "browserDownloadAction").map(call =>
+        [call.connection_id, call.id, call.operation]),
+      widths.flatMap(() => [["local", "report", "open"], ["local", "report", "reveal"]]),
+      "a matching local target must still open and reveal on the first click",
     );
     assert.ok(calls.some((call) => call.action === "saveBrowserDownload"));
     assert.ok(
@@ -244,7 +247,7 @@ for (const platform of ["darwin", "win32", "linux"]) {
     );
     assert.deepEqual(errors, []);
     console.log(
-      `PASS: ${platform} context, toolbar/menu downloads, 1280/375 layout, progress, scroll, empty state, file actions, retry, Escape/outside dismissal and gear icons.`,
+      `PASS: ${platform} context, sidebar downloads, 1280/375 layout, progress, scroll, empty state, file actions, retry, Escape/outside dismissal and settings icon.`,
     );
   } finally {
     await browser.close();

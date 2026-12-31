@@ -25,6 +25,15 @@ sudo install -d -m 0755 /etc/workbench
 printf 'TZ=%s\nLANG=%s\nLC_ALL=%s\nBROWSER=/usr/local/bin/xdg-open\n' "$CAGE_TZ" "$CAGE_LOCALE" "$CAGE_LOCALE" | sudo tee /etc/workbench/environment >/dev/null
 # Only the browser service reads its interface language.
 printf 'BROWSER_LANG=%s\n' "$BROWSER_LANG" | sudo tee /etc/workbench/browser.env >/dev/null
+if [ "${CAGE_DISABLE_CLI_TELEMETRY:-0}" = "1" ]; then
+  printf 'DISABLE_TELEMETRY=1\nDISABLE_ERROR_REPORTING=1\nCLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n' | sudo tee /etc/workbench/cli-telemetry.env >/dev/null
+else
+  sudo rm -f /etc/workbench/cli-telemetry.env
+fi
+if [[ "${CAGE_DISPLAY_GEOMETRY:-}" =~ ^[0-9]+x[0-9]+$ ]]; then
+  printf '%s\n' "$CAGE_DISPLAY_GEOMETRY" | sudo tee /etc/workbench/display-geometry >/dev/null
+fi
+sudo sed -i '/host\.lima\.internal/d' /etc/hosts 2>/dev/null || true
 sudo update-locale "LANG=$CAGE_LOCALE" "LC_ALL=$CAGE_LOCALE"
 set -a
 . /etc/workbench/environment

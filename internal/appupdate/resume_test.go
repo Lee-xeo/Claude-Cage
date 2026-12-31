@@ -215,3 +215,35 @@ func TestSourceIgnoringRangeRestartsFromTheBeginning(t *testing.T) {
 		t.Fatal("restarted archive differs")
 	}
 }
+
+func TestCancellationBeforePublishingCompletePartialDownload(t *testing.T) {
+	a, content, digest, path := resumeFixture(t)
+	partial := path + "." + digest[:16] + ".part"
+	if err := os.WriteFile(partial, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source := &rangeSource{content: content}
+	// A previous download can have written all its bytes before the process
+	// was interrupted. Cancel when the resumed progress is reported.
+	err := download(ctx, &http.Client{Transport: source}, a, digest, path, func(int64) { cancel() }, func() {})
+	if err == nil || !strings.Contains(err.Error(), "已取消") {
+		t.Fatalf("cancelled download was reported as successful: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("cancelled partial download was published: %v", err)
+	}
+	if got, err := os.ReadFile(partial); err != nil || string(got) != content {
+		t.Fatalf("cancelled download lost its saved bytes: %v", err)
+	}
+	if len(source.requests) != 0 {
+		t.Fatalf("cancelled completed download made a network request: %v", source.requests)
+	}
+	if err := download(context.Background(), &http.Client{Transport: source}, a, digest, path, func(int64) {}, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != content || len(source.requests) != 0 {
+		t.Fatalf("retry did not publish the saved bytes without redownloading: %v", err)
+	}
+}

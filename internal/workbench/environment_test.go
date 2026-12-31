@@ -14,6 +14,142 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
 )
 
+func TestWorkbenchStartupPreservesInvalidPreferences(t *testing.T) {
+	for _, tc := range []struct{ name, saved string }{
+		{"truncated", `{"balanced_display":true,"keyboard":`},
+		{"wrong type", `{"balanced_display":true,"keyboard":42}`},
+		{"invalid UTF-8", `{"browser_home_url":"https://example.invalid/` + "\xff" + `"}`},
+		{"null", "null\n"},
+		{"unpaired surrogate", `{"workspace":"\ud800"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{profile: filepath.Join(t.TempDir(), "profile"), preferences: newPreferences()}
+			if err := os.Mkdir(s.profile, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(s.profile, "workbench.json")
+			if err := os.WriteFile(path, []byte(tc.saved), 0600); err != nil {
+				t.Fatal(err)
+			}
+			// A detached controller cannot pass its startup error back to the
+			// launcher. A missing executable keeps a failed preflight isolated.
+			_, started, launchErr := workloadLauncher.StartControllerExecutable(t.Context(), filepath.Join(s.profile, "config.json"), filepath.Join(s.profile, "missing"))
+			if started || launchErr == nil || !strings.Contains(launchErr.Error(), "workbench.json") || strings.Contains(launchErr.Error(), s.profile) {
+				t.Errorf("launcher did not identify the settings file: %v", launchErr)
+			}
+			if err := s.prepareWorkbench(); err == nil {
+				t.Error("startup accepted invalid preferences")
+			} else if launchErr == nil || err.Error() != launchErr.Error() {
+				t.Errorf("launcher and service reported different errors: %v / %v", launchErr, err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != tc.saved {
+				t.Fatalf("startup replaced the original preferences (read error: %v)", err)
+			}
+		})
+	}
+}
+
+func TestWorkbenchStartupPreservesDanglingSettingsLink(t *testing.T) {
+	s := &Server{profile: t.TempDir(), preferences: newPreferences()}
+	path := filepath.Join(s.profile, "workbench.json")
+	target := filepath.Join(s.profile, "offline", "workbench.json")
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("creating a symbolic link requires permission: %v", err)
+	}
+	if err := s.prepareWorkbench(); err == nil || !strings.Contains(err.Error(), "workbench.json") {
+		t.Fatalf("dangling preferences link treated as first launch: %v", err)
+	}
+	if got, err := os.Readlink(path); err != nil || got != target {
+		t.Fatalf("lost preferences link: %q %v", got, err)
+	}
+}
+
+func TestWorkbenchStartupPreservesDeniedPreferences(t *testing.T) {
+	s := &Server{profile: t.TempDir(), preferences: newPreferences()}
+	path := filepath.Join(s.profile, "workbench.json")
+	const saved = `{"balanced_display":true}`
+	if err := os.WriteFile(path, []byte(saved), 0000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(path); !os.IsPermission(err) {
+		t.Skip("this user or filesystem can still read mode 000 files")
+	}
+	if err := s.prepareWorkbench(); err == nil || !strings.Contains(err.Error(), "workbench.json") {
+		t.Fatalf("missing permissions hint: %v", err)
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != saved {
+		t.Fatalf("permissions failure replaced settings: %v", err)
+	}
+}
+
+func TestWorkbenchPreferencesBreakAfterStartup(t *testing.T) {
+	s := testServer(t)
+	t.Cleanup(func() { _ = os.RemoveAll(cage.DefaultEnvironmentDir(s.profile)) })
+	if err := s.prepareEnvironment(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.profile, "workbench.json")
+	const broken = `{"keyboard":`
+	if err := os.WriteFile(path, []byte(broken), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := s.preferences
+	next.AutoTimezone = !next.AutoTimezone
+	if err := s.apply(savedProfile{cfg, next}, false); err == nil || !strings.Contains(err.Error(), "workbench.json") {
+		t.Fatalf("settings update missed the read error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.profile, "previous-profile.json")); !os.IsNotExist(err) {
+		t.Fatal("settings change began replacing the profile before checking its preferences")
+	}
+	if err := s.prepareEnvironment(); err == nil {
+		t.Fatal("environment setup overwrote unreadable preferences")
+	}
+	w := request(s, http.MethodPost, "/api/browser/preferences", s.origin, `{"browser_home_url":"https://example.invalid/"}`, true)
+	if w.Code == http.StatusOK {
+		t.Fatal("a browser setting overwrote unreadable preferences")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != broken {
+		t.Fatalf("lost original preferences: %q %v", got, err)
+	}
+}
+
+func TestWorkbenchStartupRetriesUnreadablePreferences(t *testing.T) {
+	s := &Server{profile: filepath.Join(t.TempDir(), "profile"), preferences: newPreferences()}
+	path := filepath.Join(s.profile, "workbench.json")
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareWorkbench(); err == nil || !strings.Contains(err.Error(), "workbench.json") || strings.Contains(err.Error(), s.profile) {
+		t.Errorf("expected a safe read error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.profile, "environment.json")); !os.IsNotExist(err) {
+		t.Error("initialized the environment despite a failed settings read")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	const home = "https://example.invalid/\ufffd"
+	if err := writePrivate(path, map[string]any{"balanced_display": true, "project_file_cache": false, "browser_home_url": home}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareWorkbench(); err != nil {
+		t.Fatal(err)
+	}
+	if p := s.preferences; !p.BalancedDisplay || p.AutoLanguage || !p.AutoTimezone || p.HostPluginsOff != "" {
+		t.Error("did not restore legacy settings after repair")
+	}
+	if s.preferences.ProjectFileCache || s.preferences.BrowserHomeURL != home {
+		t.Error("did not preserve explicit settings after repair")
+	}
+}
+
 func TestEnvironmentUpgradeSeparatesPrivateLegacyWorkspaceFromVMIdentity(t *testing.T) {
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -179,11 +315,12 @@ func TestBrowserHomeSavesWithoutRestartAndRoutesNewPages(t *testing.T) {
 	if !s.ready {
 		t.Fatal("preference change stopped the environment")
 	}
+	links := captureBrowserLinks(t, s)
 	w := request(s, "POST", "/api/browser/new", s.origin, `{}`, true)
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	if strings.Join(paths, ",") != "/homepage,/new" {
+	if strings.Join(paths, ",") != "/homepage" || len(links) != 1 || (<-links).url != p.BrowserHomeURL {
 		t.Fatalf("unexpected lifecycle or browser requests: %v", paths)
 	}
 	b, err := os.ReadFile(filepath.Join(s.profile, "workbench.json"))

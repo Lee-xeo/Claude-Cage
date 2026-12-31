@@ -26,6 +26,20 @@ var reviewedDesktopApps = map[string]desktopAppReview{
 		},
 		httpsHosts: []string{"api.adspower.com", "version-v2.adspower.net"},
 	},
+	"chrome-app": {
+		appID: "chrome",
+		digests: []string{
+			"09c69732bb0191c4662666b74108a3c1b3160f515dbdaf1539523516263edafd", // 0.1.0
+		},
+		httpsHosts: []string{"dl.google.com"},
+	},
+	"firefox-app": {
+		appID: "firefox",
+		digests: []string{
+			"adf83265de95ae7b0d0f23ed98c10de3fe6d75ca9b16abe686a8edd56428bddc", // 0.1.0
+		},
+		httpsHosts: []string{"packages.mozilla.org"},
+	},
 	"codex-app": {
 		appID: "codex",
 		digests: []string{
@@ -77,6 +91,12 @@ func prepareDesktopAppInstall(t desktopAppTarget, review desktopAppReview) (desk
 			}
 			t.app = manifest.Contributes.DesktopApps[idx]
 			t.dir = filepath.Join(root, t.plugin)
+			// Google's 2.42.0 Linux archives renamed the executable on both
+			// architectures. Keep the installed 0.1.x manifest and its digest.
+			if t.plugin == "antigravity-app" && t.app.ID == "antigravity" &&
+				t.app.Source.Type == hostbridge.SourceArchive && t.app.Command[0] == "antigravity" {
+				t.archiveLauncher = "antigravity-app"
+			}
 			plan.httpsHosts = review.httpsHosts
 		} else {
 			plan.unreviewedPlugin = t.plugin

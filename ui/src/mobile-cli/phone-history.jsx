@@ -2,8 +2,8 @@ import { mobileLocale, mobileText } from "./language.mjs";
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Globe2, History, RefreshCw, Search, Trash2 } from "lucide-react";
 import { InlineSelect } from "./inline-select";
-import { browserRequest } from "./transport.mjs";
-import { cleanDisplayURL } from "../browser-omnibox.mjs";
+import { accessDenied, browserRequest } from "./transport.mjs";
+import { cleanDisplayURL, isAddressEntry } from "../browser-omnibox.mjs";
 
 function formatTime(timestamp) {
   if (!timestamp) return "";
@@ -14,67 +14,89 @@ function formatTime(timestamp) {
   }
 }
 
-export function PhoneHistory({ navigate, onClose }) {
+export function PhoneHistory({ navigate, onClose, onChanged }) {
   const [items, setItems] = useState(null);
-  const [query, setQuery] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [list, setList] = useState({ query: "" });
+  const [pending, setPending] = useState("list");
   const [error, setError] = useState("");
   const [clearing, setClearing] = useState(false);
   const [range, setRange] = useState("hour");
   const back = useRef(null);
-  const request = useRef(null);
-
-  const sync = async (body, { refresh = false } = {}) => {
-    if (request.current) {
-      request.current.abort();
-      request.current = null;
-    }
-    const controller = new AbortController();
-    request.current = controller;
-    setBusy(true);
-    setError("");
-    try {
-      const payload = body || { mode: "list", query: query.trim(), limit: 120 };
-      const next = await browserRequest("/history", { body: payload, signal: controller.signal });
-      if (controller.signal.aborted) return;
-      if (payload.mode === "list") {
-        if (!Array.isArray(next?.items)) throw new Error(mobileText("电脑返回的浏览历史格式无效，请更新电脑端 Cage。"));
-        setItems(next.items);
-      } else {
-        setClearing(false);
-        if (refresh) {
-          const reloaded = await browserRequest("/history", {
-            body: { mode: "list", query: query.trim(), limit: 120 },
-            signal: controller.signal,
-          });
-          if (!controller.signal.aborted && Array.isArray(reloaded?.items)) setItems(reloaded.items);
-        }
-      }
-    } catch (e) {
-      if (controller.signal.aborted) return;
-      const unsupported = e.status === 404 || e.status === 405 || e instanceof SyntaxError;
-      setError(unsupported ? mobileText("这台电脑尚不支持浏览历史，请更新电脑端 Cage。") : e.message);
-    } finally {
-      if (request.current === controller) {
-        request.current = null;
-        if (!controller.signal.aborted) setBusy(false);
-      }
-    }
-  };
+  const mutation = useRef(null);
+  const busy = Boolean(pending);
+  const { query } = list;
 
   useEffect(() => {
     back.current?.focus({ preventScroll: true });
-    return () => { request.current?.abort(); request.current = null; };
+    return () => mutation.current?.abort();
   }, []);
 
+  // A new filter supersedes only a list read, never a delete or clear.
   useEffect(() => {
-    const timer = setTimeout(() => { void sync({ mode: "list", query: query.trim(), limit: 120 }); }, query ? 160 : 0);
-    return () => clearTimeout(timer);
-  }, [query]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const load = async () => {
+      try {
+        const body = { mode: "list", query: list.query.trim(), limit: 120 };
+        const next = await browserRequest("/history", { body, signal });
+        if (signal.aborted) return;
+        if (!Array.isArray(next?.items) || !next.items.every(isAddressEntry)) {
+          throw new Error(mobileText("电脑返回的浏览历史格式无效，请更新电脑端 Cage。"));
+        }
+        setItems(next.items);
+      } catch (e) {
+        if (signal.aborted) return;
+        if (!list.after || accessDenied(e)) setError(e.message);
+        else setError(list.after === "delete"
+          ? mobileText("已删除历史记录，但未能重新读取列表。请刷新浏览历史。")
+          : mobileText("已清除浏览历史，但未能重新读取列表。请刷新浏览历史。"));
+      } finally {
+        if (!signal.aborted) setPending("");
+      }
+    };
+    const timer = setTimeout(load, list.delay || 0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [list]);
 
-  const open = async (url) => {
+  const reload = (value, delay = 0, after = "") => {
+    setError("");
+    setClearing(false);
+    setItems(null);
+    setPending("list");
+    setList({ query: value, delay, after });
+  };
+
+  const change = async body => {
+    if (busy || mutation.current) return;
+    const controller = new AbortController();
+    const unconfirmed = body.mode === "delete"
+      ? mobileText("删除结果尚未确认，请刷新浏览历史。")
+      : mobileText("清除结果尚未确认，请刷新浏览历史。");
+    mutation.current = controller;
+    setPending(body.mode);
+    setError("");
+    setClearing(false);
+    try {
+      const result = await browserRequest("/history", { body, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (result?.ok !== true) throw new Error(unconfirmed);
+      reload(query, 0, body.mode);
+    } catch (e) {
+      if (controller.signal.aborted) return;
+      setItems(null);
+      setPending("");
+      // The host also returns 502 if a completed write lost its acknowledgement.
+      setError(e.status >= 400 && e.status < 500 ? e.message : unconfirmed);
+    } finally {
+      mutation.current = null;
+      // The write may have reached the guest even if we lost its reply.
+      onChanged();
+    }
+  };
+
+  const open = async url => {
     if (busy) return;
-    setBusy(true);
+    setPending("open");
     setError("");
     try {
       if (await navigate(url)) onClose();
@@ -82,16 +104,8 @@ export function PhoneHistory({ navigate, onClose }) {
     } catch (e) {
       setError(e.message);
     } finally {
-      setBusy(false);
+      setPending("");
     }
-  };
-
-  const remove = async (url) => {
-    await sync({ mode: "delete", url }, { refresh: true });
-  };
-
-  const clear = async () => {
-    await sync({ mode: "clear", range }, { refresh: true });
   };
 
   return (
@@ -115,7 +129,7 @@ export function PhoneHistory({ navigate, onClose }) {
           type="button"
           disabled={busy}
           aria-label={mobileText("刷新浏览历史")}
-          onClick={() => sync({ mode: "list", query: query.trim(), limit: 120 })}
+          onClick={() => reload(query)}
         >
           <RefreshCw size={18} />
         </button>
@@ -127,7 +141,8 @@ export function PhoneHistory({ navigate, onClose }) {
           aria-label={mobileText("搜索浏览历史")}
           placeholder={mobileText("搜索网址或标题")}
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          readOnly={busy && pending !== "list"}
+          onChange={event => reload(event.target.value, event.target.value ? 160 : 0)}
         />
       </label>
       {clearing && (
@@ -144,9 +159,10 @@ export function PhoneHistory({ navigate, onClose }) {
               { value: "all", label: mobileText("全部历史") },
             ]}
           />
+          {query.trim() && <p className="nav-note">{mobileText("将清除所选时段的所有浏览历史，包括不符合搜索条件的记录。")}</p>}
           <div className="bookmark-save-actions">
             <button className="action" type="button" disabled={busy} onClick={() => setClearing(false)}>{mobileText("取消")}</button>
-            <button className="action danger" type="button" disabled={busy} onClick={clear}>{mobileText("清除")}</button>
+            <button className="action danger" type="button" disabled={busy} onClick={() => change({ mode: "clear", range })}>{mobileText("清除")}</button>
           </div>
         </div>
       )}
@@ -171,7 +187,7 @@ export function PhoneHistory({ navigate, onClose }) {
                 type="button"
                 disabled={busy}
                 aria-label={mobileText("删除历史 {0}", item.title || item.url)}
-                onClick={() => remove(item.url)}
+                onClick={() => change({ mode: "delete", url: item.url })}
               >
                 <Trash2 size={16} />
               </button>

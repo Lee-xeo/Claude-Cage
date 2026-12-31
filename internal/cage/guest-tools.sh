@@ -7,6 +7,57 @@ cage_tool_version() {
   awk '$1 ~ /^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$/ && !found { print $1; found=1 }'
 }
 
+cage_firefox_version() {
+  dpkg-query -W -f='${db:Status-Status} ${Version}' firefox-esr 2>/dev/null || :
+}
+
+cage_firefox_ready() {
+  [[ -x /usr/bin/firefox-esr && $(cage_firefox_version) == "installed $CAGE_FIREFOX_ESR_MAJOR".*esr* ]]
+}
+
+# The first matching package pin wins. Keep the latest patch eligible for
+# both explicit installs and system upgrades. Never downgrade a used profile.
+cage_pin_firefox() {
+  local installed policy=/etc/apt/preferences.d/00-firefox-esr
+  installed=$(cage_firefox_version)
+  if [[ $installed =~ ^installed\ ([0-9]+)\. ]] && (( BASH_REMATCH[1] > CAGE_FIREFOX_ESR_MAJOR )); then
+    echo "Firefox ESR ${installed#installed } is newer than $CAGE_FIREFOX_ESR_MAJOR ESR. Automatic downgrade refused to protect browser profiles." >&2
+    return 1
+  fi
+  sudo sh -ec '
+    tmp=$(mktemp "$1.XXXXXX")
+    trap '\''rm -f "$tmp"'\'' EXIT
+    cat > "$tmp"
+    if cmp -s "$tmp" "$1"; then exit 0; fi
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$1"
+  ' sh "$policy" <<EOF
+Package: firefox-esr
+Pin: version /^$CAGE_FIREFOX_ESR_MAJOR[.].*esr/
+Pin-Priority: 990
+
+Package: firefox-esr
+Pin: version *
+Pin-Priority: -1
+EOF
+}
+
+cage_install_firefox() {
+  local installer=$1 candidate
+  shift
+  candidate=$(LC_ALL=C APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-cache policy firefox-esr | awk '$1 == "Candidate:" {print $2}')
+  if [[ $candidate != "$CAGE_FIREFOX_ESR_MAJOR".*esr* ]]; then
+    echo "Firefox $CAGE_FIREFOX_ESR_MAJOR ESR is unavailable from the configured Debian repositories (candidate: ${candidate:-none})." >&2
+    return 1
+  fi
+  # Startup repair runs without the optional mirror prefetcher.
+  if declare -F cage_cache_firefox >/dev/null; then
+    cage_cache_firefox --no-install-recommends --no-remove firefox-esr "$@"
+  fi
+  "$installer" install -y --no-install-recommends --no-remove firefox-esr "$@"
+  cage_firefox_ready || { echo "Expected Firefox $CAGE_FIREFOX_ESR_MAJOR ESR after installation." >&2; return 1; }
+}
+
 # Only desktop package downloads need longer to recover from a stalled read.
 cage_desktop_apt() {
   if [[ $1 == install ]]; then

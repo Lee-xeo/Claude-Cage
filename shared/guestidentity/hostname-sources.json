@@ -1,18 +1,27 @@
 {
   "snapshot_date": "2026-11-13",
-  "catalog_sha256": "8f7257d7aa1f3a1865c4de69995387ca880434c64de1e869f65163d27d00053f",
-  "models": 1593,
-  "unique_prefixes": 1181,
+  "catalog_sha256": "4b3335216822b6d34e0673636609693b72ca154038dc09223c60167a3c2b7642",
+  "models": 1613,
+  "unique_prefixes": 1201,
   "by_vendor": {
     "ASRock": 37,
+    "ASUS": 6,
+    "Acer": 2,
     "Dell": 499,
+    "Framework": 2,
+    "Gigabyte": 2,
     "HP": 551,
-    "Lenovo": 506
+    "LG": 1,
+    "Lenovo": 506,
+    "MSI": 3,
+    "Razer": 1,
+    "Samsung": 1,
+    "System76": 2
   },
   "by_kind": {
     "desktop": 410,
-    "laptop": 960,
-    "motherboard": 37,
+    "laptop": 975,
+    "motherboard": 42,
     "workstation": 186
   },
   "sources": [

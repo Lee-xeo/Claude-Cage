@@ -1051,6 +1051,27 @@ class ChannelTests(unittest.TestCase):
         config = self.home / ".claude"
         request = {"accounts": ["default"], "workspaces": {self.project: self.project}}
         cases = (
+            ("pasted-with-request", [
+                {"type": "user", "message": {"content": '<pasted_content id="1">long log</pasted_content>\n检查错误'}},
+            ], "检查错误"),
+            ("paste-only", [
+                {"type": "user", "message": {"content": '<pasted_content id="2">\n第一行\n第二行\n</pasted_content>'}},
+            ], "第一行 第二行"),
+            ("pasted-id-close-with-request", [
+                {"type": "user", "message": {"content": '\n\n<pasted_content id="fcb7">\n摄影师 海鸥: @...\n</pasted_content id="fcb7">\n\n帮我回一下'}},
+            ], "帮我回一下"),
+            ("paste-only-id-close", [
+                {"type": "user", "message": {"content": '\n\n<pasted_content id="fcb7">\n摄影师 海鸥: @...\n</pasted_content id="fcb7">\n'}},
+            ], "摄影师 海鸥: @..."),
+            ("pasted-mid-prompt-id-close", [
+                {"type": "user", "message": {"content": 'hello <pasted_content id="89a9">\n大段粘贴内容\n</pasted_content id="89a9">\n你为什么现在才说'}},
+            ], "hello 你为什么现在才说"),
+            ("multiple-pastes-and-literal-tag", [
+                {"type": "user", "message": {"content": '看 <pasted_content id="a">one</pasted_content id="a"> 和 <pasted_content id="b">two</pasted_content> 保留 <pasted_content id="c">'}},
+            ], '看 和 保留 <pasted_content id="c">'),
+            ("pasted-body-containing-bare-close", [
+                {"type": "user", "message": {"content": '<pasted_content id="727f">literal </pasted_content> inside</pasted_content id="727f">\n请修复'}},
+            ], "请修复"),
             ("model-only-tag", [
                 {"type": "user", "message": {"content": "<command-name>/model</command-name>"}},
                 {"type": "user", "message": {"content": "Review the demo project"}},
@@ -1097,6 +1118,8 @@ class ChannelTests(unittest.TestCase):
                         self.assertEqual(summary_title or "Claude Code", expected)
                         opened = channel.view(config, session)
                         self.assertEqual(opened["title"], expected)
+                        if name.startswith("paste"):
+                            self.assertEqual(opened["turns"][0]["prompt"], messages[0]["message"]["content"])
                         if name == "model-only-tag":
                             self.assertEqual([t["prompt"] for t in opened["turns"]],
                                              ["<command-name>/model</command-name>", "Review the demo project"])
@@ -1105,20 +1128,31 @@ class ChannelTests(unittest.TestCase):
                     finally:
                         path.unlink(missing_ok=True)
 
-        # Legacy v1 summary cache entries (3-element list) must be recomputed once.
+        # Legacy v1/v4 summary cache entries must be recomputed once.
         legacy_session = str(uuid.uuid4())
         path = self.history(legacy_session, self.project, [
             {"type": "user", "message": {"content": "<command-name>/clear</command-name>"}},
             {"type": "user", "message": {"content": "Real prompt after clear"}},
         ])
+        v4_pasted_session = str(uuid.uuid4())
+        v4_path = self.history(v4_pasted_session, self.project, [
+            {"type": "user", "message": {"content": 'hello <pasted_content id="89a9">body</pasted_content id="89a9"> 你为什么现'}},
+        ])
         summary_path = channel.cache_path("summaries", str(config))
-        channel.save(summary_path, {str(path): [channel.stamp(path.lstat()), self.project, "<command-name>/clear</command-name>"]})
+        channel.save(summary_path, {
+            str(path): [channel.stamp(path.lstat()), self.project, "<command-name>/clear</command-name>"],
+            str(v4_path): [channel.stamp(v4_path.lstat()), self.project, 'hello <pasted_content id="89a9"> 你为什么现', 4],
+        })
         with patch.object(channel, "running_sessions", return_value=[]):
             with patch.object(channel, "history_summary", wraps=channel.history_summary) as summary:
-                self.assertEqual(channel.discover(request)[0]["title"], "Real prompt after clear")
-                self.assertEqual(summary.call_count, 1, "legacy cached command title was not refreshed")
-                self.assertEqual(channel.discover(request)[0]["title"], "Real prompt after clear")
-                self.assertEqual(summary.call_count, 1, "refreshed versioned summary cache was not reused")
+                titles = {item["cli_id"]: item["title"] for item in channel.discover(request)}
+                self.assertEqual(titles[legacy_session], "Real prompt after clear")
+                self.assertEqual(titles[v4_pasted_session], "hello 你为什么现")
+                self.assertEqual(summary.call_count, 2, "legacy and v4 cached titles were not refreshed")
+                titles_again = {item["cli_id"]: item["title"] for item in channel.discover(request)}
+                self.assertEqual(titles_again[legacy_session], "Real prompt after clear")
+                self.assertEqual(titles_again[v4_pasted_session], "hello 你为什么现")
+                self.assertEqual(summary.call_count, 2, "refreshed versioned summary cache was not reused")
 
     def test_purge_removes_only_target_transcripts_and_retries(self):
         target = self.history(self.session, self.project, [{"type":"user", "message":{"content":"delete this"}}])
@@ -1305,6 +1339,91 @@ class ChannelTests(unittest.TestCase):
         self.assertFalse((stored / "agent-linked.jsonl").exists())
         self.assertFalse((stored / "agent-hardlinked.jsonl").exists())
         self.assertEqual((stored / "agent-conflict.jsonl").read_text(), "agent-conflict.jsonl")
+
+    def test_transcript_keeps_inline_images_with_their_own_message(self):
+        def image(data):
+            return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+
+        first, second = image("Zmlyc3QtaW1hZ2U="), image("c2Vjb25kLWltYWdl")
+        remote = {"type": "image", "source": {"type": "url", "url": "https://example.invalid/private"}}
+        path = self.history(self.session, self.project, [
+            {"type": "user", "message": {"content": "之前的文字"}},
+            {"type": "user", "message": {"content": [first, remote, second]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "两张"}, second]}},
+            {"type": "assistant", "message": {"content": [first]}},
+            {"type": "assistant", "isSidechain": True, "message": {"content": [second]}},
+            {"type": "api-request-blob", "message": {"role": "assistant", "content": [first]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": [first]}]}},
+            {"type": "user", "isMeta": True, "message": {"content": [second]}},
+        ])
+        path.write_bytes(path.read_text().replace("\\u4e4b", "之").replace("\n", "\r\n").encode())
+        config = self.home / ".claude"
+        turns = channel.view(config, self.session)["turns"]
+        self.assertEqual([(t["prompt"], t["text"]) for t in turns], [("之前的文字", ""), ("", "两张")])
+        self.assertNotIn("Zmlyc3QtaW1hZ2U=", json.dumps(turns))
+        self.assertNotIn("example.invalid", json.dumps(turns))
+        self.assertNotIn("images", turns[0])
+        def load(key):
+            return channel.read_message_image(config, self.session, key, 0, 64)
+        refs = turns[1]["prompt_images"] + turns[1]["images"]
+        self.assertEqual([load(ref)["data"] for ref in refs],
+                         [item["source"]["data"] for item in [first, second, second, first]])
+        with path.open("a") as f:
+            f.write('{"type":"system"}\n')
+        self.assertEqual(turns, channel.view(config, self.session)["turns"])
+        path.write_bytes(path.read_bytes().replace(b"Zmlyc3QtaW1hZ2U=", b"c2Vjb25kLWltYWdl"))
+        self.assertFalse(load(refs[0]), "a stale reference must not return a replacement image")
+
+    def test_large_message_images_do_not_consume_the_history_text_budget(self):
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD" * (1100 << 10)}}
+        path = self.history(self.session, self.project, [
+            {"type": "user", "message": {"content": [image, {"type": "text", "text": "第一张"}]}},
+            {"type": "assistant", "message": {"content": "回答"}},
+            {"type": "user", "message": {"content": "再看一次"}},
+        ])
+        self.assertEqual(channel.history_summary(path, display=True), (self.project, "第一张"))
+        view = channel.view(self.home / ".claude", self.session)
+        self.assertLess(len(json.dumps(view)), 4096)
+        self.assertFalse(view["history_truncated"])
+        self.assertEqual([t["prompt"] for t in view["turns"]], ["第一张", "再看一次"])
+        ref = view["turns"][0]["prompt_images"][0]
+        piece = channel.read_message_image(self.home / ".claude", self.session, ref, 2, 5)
+        self.assertEqual(piece["data"], "Q0FCQ0E=")
+        self.assertEqual(piece["size"], 3 * (1100 << 10))
+
+    def test_oversized_image_cannot_attach_a_reply_to_the_previous_prompt(self):
+        self.history(self.session, self.project, [
+            {"type": "user", "message": {"content": "第一问"}},
+            {"type": "assistant", "message": {"content": "原回复"}},
+            {"type": "user", "message": {"content": [{"type": "image", "source": {"type": "base64", "data": "QUJD" * 400}}]}},
+            {"type": "assistant", "message": {"content": "不能接在第一问后面"}},
+            {"type": "user", "message": {"content": "最后一问"}},
+            {"type": "assistant", "message": {"content": "新回复"}},
+        ])
+        with patch.object(channel, "HISTORY_ROW_LIMIT", 1024):
+            view = channel.view(self.home / ".claude", self.session)
+        self.assertEqual([(t["prompt"], t["text"]) for t in view["turns"]], [("第一问", "原回复"), ("最后一问", "新回复")])
+        self.assertTrue(view["history_truncated"])
+
+    def test_history_budget_keeps_complete_recent_turns_at_utf8_boundary(self):
+        messages = []
+        for prompt in ["first", "第二行\n\"测试\"🫖", "newest"]:
+            messages += [
+                {"type": "user", "message": {"content": prompt}},
+                {"type": "assistant", "message": {"content": "回答\\路径\t途中"}},
+            ]
+        path = self.history(self.session, self.project, messages)
+        config = self.home / ".claude"
+        full = channel.view(config, self.session, path)
+        self.assertFalse(full["history_truncated"])
+        turns = full["turns"]
+        self.assertEqual(len(turns), 3)
+        recent = len(json.dumps(turns[-2:], ensure_ascii=False).encode("utf-8"))
+        for limit, count in [(recent, 2), (recent - 1, 1), (1, 1)]:
+            with self.subTest(limit=limit), patch.object(channel, "HISTORY_LIMIT", limit):
+                result = channel.view(config, self.session, path)
+                self.assertEqual(result["turns"], turns[-count:])
+                self.assertTrue(result["history_truncated"])
 
     def test_history_pairs_tool_only_rows_and_keeps_task_notice(self):
         self.history(self.session, self.project, [

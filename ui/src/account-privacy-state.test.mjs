@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { addDesktopBeside, desktopTitle, reconcileAccountDesktopPanes } from "./account-desktop-state.mjs";
+import { singleDesktop, placeDesktop } from "./desktop-layout.mjs";
+import { desktopTitle, reconcileAccountDesktopPanes } from "./account-desktop-state.mjs";
 import {
   accountCaption,
   accountRedactor,
@@ -47,7 +48,8 @@ test("actions started from a masked Desktop keep the stored name", () => {
   assert.equal(originalDesktop(stored), stored);
   // act() places the account in pane state; with the original it is restored
   // as soon as names are shown, without waiting for a catalog refresh.
-  const panes = addDesktopBeside([], originalDesktop(masked), { id: "default", label: "默认 Desktop" });
+  const first = singleDesktop({ id: "default", label: "默认 Desktop" });
+  const panes = placeDesktop(first, originalDesktop(masked), { key: first.tree, side: "right" }).panes;
   assert.ok(panes.some((pane) => pane.label === "Personal alias"));
   assert.ok(!panes.some((pane) => pane.masked));
   const catalog = { instances: [stored] };
@@ -134,7 +136,8 @@ test("open dialogs and dynamic messages follow the switch in the same render", (
   // Every confirmation that names an account or Desktop carries a masked title.
   const titled = (source) => (source.match(/privateTitle[,:]/g) || []).length;
   assert.equal(titled(read("./account-desktops.jsx")), 1);
-  assert.equal(titled(read("./claude-accounts.jsx")), 2);
+  const profiles = read("./claude-accounts.jsx");
+  assert.equal(titled(profiles), profiles.match(/onConfirm\(\{/g).length);
   assert.equal(titled(main), 1);
   const cards = read("./claude-accounts.jsx");
   for (const field of ["notice.item", "notice.local", "notice.shared", "notice.message"]) {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/controlapi"
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
+	"github.com/Lee-xeo/Claude-Cage/internal/mobilelink"
 )
 
 func (s *Server) mobileCLIRoutes(mux desktopclient.RouteRegistrar) {
@@ -25,6 +26,7 @@ func (s *Server) mobileCLIRoutes(mux desktopclient.RouteRegistrar) {
 	mux.HandleFunc("POST /api/cli/sessions/{id}/restore", s.mobileRestoreSession)
 	mux.HandleFunc("POST /api/cli/sessions/{id}/purge", s.mobilePurgeSession)
 	mux.HandleFunc("GET /api/mobile/cli/projects", s.mobileProjects)
+	mux.HandleFunc("GET "+mobilelink.NotificationPath, s.mobileNotificationPoll)
 	mux.HandleFunc("GET /api/mobile/cli/sessions", s.mobileSessions)
 	mux.HandleFunc("POST /api/mobile/cli/sessions", s.mobileNewSession)
 	mux.HandleFunc("GET /api/mobile/cli/sessions/{id}", s.mobileSessionView)
@@ -163,8 +165,16 @@ func (s *Server) connectTerminal(w http.ResponseWriter, r *http.Request, automat
 			return
 		}
 	}
-	terminal, err := s.createTerminal(terminalRequest{TerminalRequest: controlapi.TerminalRequest{Workspace: view.Workspace, Kind: "claude"}, sharedID: view.ID, requestContext: r.Context()})
+	terminal, err := s.createTerminal(terminalRequest{
+		TerminalRequest: controlapi.TerminalRequest{Workspace: view.Workspace, Kind: "claude"},
+		sharedID:        view.ID, requestContext: r.Context(), automaticOpen: automatic && !explicitContinue,
+	})
 	if err != nil {
+		// The phone retries conflicts automatically. These require user action.
+		if errors.Is(err, errTerminalShell) || errors.Is(err, errCodeUnlinked) || errors.Is(err, errClaudeNeedsLogin) {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
 		http.Error(w, err.Error(), 409)
 		return
 	}
@@ -298,8 +308,7 @@ func (s *Server) mobileProjects(w http.ResponseWriter, r *http.Request) {
 	ready := s.ready && !s.closing
 	shared := sharedCLILauncher(claudeTerminalCommand(s.preferences))
 	s.mu.Unlock()
-	name, _ := os.Hostname()
-	jsonReply(w, map[string]any{"projects": projects, "ready": ready, "host": name, "shared_sessions": shared})
+	jsonReply(w, map[string]any{"projects": projects, "ready": ready, "host": mobileHostName(), "shared_sessions": shared})
 }
 func (s *Server) mobileSessions(w http.ResponseWriter, r *http.Request) {
 	paths, err := s.projectPaths()
@@ -333,6 +342,7 @@ func (s *Server) mobileSessions(w http.ResponseWriter, r *http.Request) {
 	if !ready || notice != "" {
 		for i := range sessions {
 			sessions[i].Active = false
+			sessions[i].AwaitingApproval = false
 			sessions[i].Paused = false
 		}
 	}

@@ -1,4 +1,5 @@
 import Cocoa
+import CryptoKit
 import LocalAuthentication
 import WebKit
 import UniformTypeIdentifiers
@@ -47,7 +48,64 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     private var appUpdater: CageAppUpdater!
     private var desktopUpdateLock: CageUpdateLock?
 
+    private var cloneLock: CageUpdateLock?
+    private var cloneStore: UUID?
+    private var appTitle = "Cage"
+    private var menuBarItem: NSStatusItem?
+    private var menuBarKey: String { appearanceKey + ".menuBarIcon" }
+    private var appearanceKey: String { "cage.windowAppearance" + (cloneStore?.uuidString ?? "") }
+
+    // open -n is required to start a second copy of this bundle. Keep one
+    // window per clone and wake it even when minimized. The lock is released
+    // by the kernel if this application exits unexpectedly.
+    private func claimCloneWindow() throws -> Bool {
+        let root = CageProfile.configURL().deletingLastPathComponent().resolvingSymlinksInPath()
+        guard FileManager.default.fileExists(atPath: root.appendingPathComponent("clone.json").path) else { return true }
+        let hash = SHA256.hash(data: Data(root.path.utf8))
+        let id = hash.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+        cloneStore = id
+        let wake = Notification.Name("Cage.Focus." + id.uuidString)
+        let center = DistributedNotificationCenter.default()
+        do {
+            cloneLock = try CageUpdateLock(directory: root)
+        } catch is CageUpdateBusy {
+            center.postNotificationName(wake, object: nil, userInfo: nil, deliverImmediately: true)
+            return false
+        }
+        center.addObserver(self, selector: #selector(wakeClone(_:)), name: wake, object: nil)
+        return true
+    }
+
+    @objc private func wakeClone(_ notification: Notification) { focusWindow() }
+    private func showMenuBarIcon(_ enabled: Bool) {
+        guard enabled else {
+            if let item = menuBarItem { NSStatusBar.system.removeStatusItem(item) }
+            menuBarItem = nil
+            return
+        }
+        guard menuBarItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let image = NSApp.applicationIconImage?.copy() as? NSImage
+        image?.size = NSSize(width: 18, height: 18)
+        item.button?.image = image
+        item.button?.toolTip = appTitle
+        item.button?.setAccessibilityLabel(appTitle)
+        item.button?.target = self
+        item.button?.action = #selector(focusWindow)
+        menuBarItem = item
+    }
+
+    @objc private func focusWindow() {
+        if let window {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+            publishWindowVisibility()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     private struct DesktopEntry {
+        let cloneName: String
         let status: String
         let url: URL?
         let message: String
@@ -112,14 +170,15 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         let app = NSApplication.shared
         let delegate = CageApp()
         do {
+            guard try delegate.claimCloneWindow() else { return }
             delegate.desktopUpdateLock = try CageUpdateLock(directory: Bundle.main.bundleURL, shared: true)
             if UUID(uuidString: ProcessInfo.processInfo.environment["CAGE_UPDATE_CONFIRMATION"] ?? "") == nil {
                 try CageUpdateLock.checkInstaller(for: Bundle.main.bundleURL)
             }
         } catch {
             let alert = NSAlert()
-            alert.messageText = error is CageUpdateBusy ? "Cage 更新进行中" : "无法打开 Cage 工作台"
-            alert.informativeText = error.localizedDescription
+            alert.messageText = error is CageUpdateBusy ? CageLanguage.text("Cage 更新进行中") : CageLanguage.text("无法打开 Cage 工作台")
+            alert.informativeText = CageLanguage.text(error.localizedDescription)
             alert.runModal()
             return
         }
@@ -137,7 +196,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         return withExtendedLifetime(auth) { dispatchMain() }
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let appearance = UserDefaults.standard.dictionary(forKey: "cage.windowAppearance") ?? [:]
+        let appearance = UserDefaults.standard.dictionary(forKey: appearanceKey) ?? [:]
         let mode = appearance["mode"] as? String ?? "system"
         NSApp.appearance = mode == "system" ? nil : NSAppearance(named: mode == "dark" ? .darkAqua : .aqua)
         makeMenus()
@@ -148,8 +207,9 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         window.minSize = NSSize(width: 820, height: 580)
         window.isReleasedWhenClosed = false
         window.delegate = self
-        let restoredFrame = window.setFrameUsingName("CageMainWindow")
-        window.setFrameAutosaveName("CageMainWindow")
+        let frameKey = "CageMainWindow" + (cloneStore?.uuidString ?? "")
+        let restoredFrame = window.setFrameUsingName(frameKey)
+        window.setFrameAutosaveName(frameKey)
         if !restoredFrame {
             window.center()
         }
@@ -189,6 +249,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         NSLayoutConstraint.activate([loading.centerXAnchor.constraint(equalTo: content.centerXAnchor), loading.centerYAnchor.constraint(equalTo: content.centerYAnchor, constant: -16), loading.widthAnchor.constraint(lessThanOrEqualToConstant: 600), retry.centerXAnchor.constraint(equalTo: content.centerXAnchor), retry.topAnchor.constraint(equalTo: loading.bottomAnchor, constant: 20)])
         NSLayoutConstraint.activate([existingEnvironmentButton.centerXAnchor.constraint(equalTo: content.centerXAnchor), existingEnvironmentButton.topAnchor.constraint(equalTo: retry.bottomAnchor, constant: 10), completeUpdateButton.centerXAnchor.constraint(equalTo: content.centerXAnchor), completeUpdateButton.topAnchor.constraint(equalTo: existingEnvironmentButton.bottomAnchor, constant: 10)])
         applyAppearance(appearance)
+        showMenuBarIcon(UserDefaults.standard.bool(forKey: menuBarKey))
         appUpdater = CageAppUpdater(bundleURL: Bundle.main.bundleURL, onChange: { [weak self] state in
             if state["phase"] as? String == "failed" { CageDiagnostics.record("App update failed: " + (state["message"] as? String ?? "unknown error")) }
             guard let data = try? JSONSerialization.data(withJSONObject: state), let json = String(data: data, encoding: .utf8) else { return }
@@ -268,7 +329,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     @objc private func about() {
         let version = Bundle.main.object(forInfoDictionaryKey: "CageVersion") as? String ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? CageLanguage.text("开发版本")
         let status = controllerNeedsUpdate ? "\n" + CageLanguage.text("当前连接旧后台；更新尚未完成。") : ""
-        NSApp.orderFrontStandardAboutPanel(options: [.applicationName:"Cage", .applicationVersion:version, .credits:NSAttributedString(string:CageLanguage.text("本机隔离编码工作区") + "\n" + CageLanguage.text("基于 agent-vm、Lima、Chromium、noVNC 与 xterm.js") + status)])
+        NSApp.orderFrontStandardAboutPanel(options: [.applicationName:"Cage", .applicationVersion:version, .credits:NSAttributedString(string:CageLanguage.text("本机隔离编码工作区") + "\n" + CageLanguage.text("基于 agent-vm、Lima、Firefox ESR、noVNC 与 xterm.js") + status)])
     }
     @objc private func settings() { action("settings") }
     @objc private func installTerminalCommand() {
@@ -323,7 +384,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             previous.removeFromSuperview()
         }
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = cloneStore.map { WKWebsiteDataStore(forIdentifier: $0) } ?? .default()
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "cage")
         config.userContentController.addUserScript(WKUserScript(source: "window.cageNativeIMEAvailable = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let fresh = WKWebView(frame: .zero, configuration: config)
@@ -375,6 +436,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                 let data = output.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit()
                 let result = (try? JSONSerialization.jsonObject(with: data)) as? [String:Any]
+                let cloneName = result?["clone_name"] as? String ?? ""
                 let status = result?["status"] as? String ?? ""
                 let message = result?["message"] as? String ?? ""
                 if status == "error" && !message.isEmpty { throw DesktopFailure.reported(message) }
@@ -386,11 +448,11 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                     throw DesktopFailure.code(data.isEmpty ? "stdout=empty" : "stdout=invalid-json")
                 }
                 if status == "upgrade_pending" {
-                    DispatchQueue.main.async { completion(.success(DesktopEntry(status:status, url:nil, message:message.isEmpty ? "工作台未能启动，请重试连接。" : message))) }
+                    DispatchQueue.main.async { completion(.success(DesktopEntry(cloneName:cloneName, status:status, url:nil, message:message.isEmpty ? "工作台未能启动，请重试连接。" : message))) }
                     return
                 }
                 guard let raw = result?["url"] as? String, let url = URL(string: raw), url.scheme == "http", url.host == "localhost", url.port != nil, url.fragment?.isEmpty == false else { throw DesktopFailure.code("stdout=invalid-entry") }
-                DispatchQueue.main.async { completion(.success(DesktopEntry(status:status, url:url, message:""))) }
+                DispatchQueue.main.async { completion(.success(DesktopEntry(cloneName:cloneName, status:status, url:url, message:""))) }
             } catch {
                 let failure = error as? DesktopFailure ?? .code("launch=\((error as NSError).code)")
                 DispatchQueue.main.async { completion(.failure(failure)) }
@@ -409,8 +471,10 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             case .success(let entry):
                 self.controllerNeedsUpdate = entry.status != "ready"
                 self.completeUpdateMenu.isHidden = !self.controllerNeedsUpdate
-                let appTitle = "Cage"
-                self.window.title = self.controllerNeedsUpdate ? CageLanguage.text("Cage（更新待完成）") : appTitle
+                self.appTitle = entry.cloneName.isEmpty ? "Cage" : "Cage · " + entry.cloneName
+                self.menuBarItem?.button?.toolTip = self.appTitle
+                self.menuBarItem?.button?.setAccessibilityLabel(self.appTitle)
+                self.window.title = self.controllerNeedsUpdate ? CageLanguage.text("Cage（更新待完成）") : self.appTitle
                 if let url = entry.url { self.expectedPort = url.port!; self.webView.load(URLRequest(url: url)) }
                 else { self.displayError(entry.message); self.completeUpdateButton.isHidden = false; self.existingEnvironmentButton.isHidden = false }
             case .failure(.reported(let message)):
@@ -423,9 +487,6 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     private func browserFile(_ operation: String, id: String, connection: String = "local", path: String? = nil, reply: @escaping (Any?, String?) -> Void) {
         guard UUID(uuidString: id) != nil else { reply(nil,"下载标识无效"); return }
         fileCommand(["browser-file", "--json", "--connection", connection, operation, id] + (path.map { [$0] } ?? []), reply: reply)
-    }
-    private func clipboardText(_ board: NSPasteboard) -> String? {
-        CageSharedClipboard.text(board)
     }
     private func clipboardCacheCommand(_ action: String, id: String = "", reply: @escaping (Any?, String?) -> Void) {
         guard let data = try? JSONSerialization.data(withJSONObject: ["action": action, "cache_id": id]),
@@ -637,12 +698,18 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
             retry.title = CageLanguage.text("重试连接")
             existingEnvironmentButton.title = CageLanguage.text("打开现有环境保存文件")
             completeUpdateButton.title = CageLanguage.text("保存后停止环境并完成更新")
-            window.title = controllerNeedsUpdate ? CageLanguage.text("Cage（更新待完成）") : "Cage"
+            window.title = controllerNeedsUpdate ? CageLanguage.text("Cage（更新待完成）") : appTitle
             replyHandler(true, nil)
+        case "menuBarIcon":
+            if let enabled = body["enabled"] as? Bool {
+                UserDefaults.standard.set(enabled, forKey: menuBarKey)
+                showMenuBarIcon(enabled)
+            }
+            replyHandler(menuBarItem != nil, nil)
         case "appearance":
             guard let mode = body["mode"] as? String, ["system", "light", "dark"].contains(mode), let background = body["background"] as? String, background.range(of: "^#[0-9a-fA-F]{6}$", options: .regularExpression) != nil else { replyHandler(nil,"外观参数无效"); return }
             let value: [String:Any] = ["mode":mode,"background":background,"translucent":body["translucent"] as? Bool ?? false]
-            UserDefaults.standard.set(value, forKey: "cage.windowAppearance")
+            UserDefaults.standard.set(value, forKey: appearanceKey)
             applyAppearance(value)
             replyHandler(true,nil)
         case "clipboardRead": replyHandler(NSPasteboard.general.string(forType:.string) ?? "",nil)
@@ -654,11 +721,23 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         case "clipboardSyncRelease":
             guard let id = body["files"] as? String, UUID(uuidString: id) != nil else { replyHandler(nil,"剪贴板文件标识无效"); return }
             fileCommand(["clipboard-files", "--json", "--connection", body["connection_id"] as? String ?? "local", "release", id], reply: replyHandler)
-        case "clipboardSyncRead":
-            watchClipboardCaches()
+        case "clipboardSyncRead", "clipboardReadContent":
+            let sync = action == "clipboardSyncRead"
+            if sync { watchClipboardCaches() }
             let board = NSPasteboard.general
             let revision = board.changeCount
-            if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly:true]) as? [URL], !urls.isEmpty {
+            guard let content = CageSharedClipboard.read(board, revision: revision) else {
+                if sync { replyHandler(["busy": true], nil) }
+                else { replyHandler(nil, "无法确认本机剪贴板版本，请重新复制。") }
+                return
+            }
+            switch content {
+            case .files(let urls):
+                if !sync {
+                    do { replyHandler(try rememberFiles(urls), nil) }
+                    catch { replyHandler(nil, error.localizedDescription) }
+                    return
+                }
                 if body["defer_files"] as? Bool == true { replyHandler(["revision":revision,"files_pending":true,"count":urls.count],nil); return }
                 let reader = UUID(), generation = clipboardGeneration
                 clipboardReaders[reader] = urls.map(\.path)
@@ -671,13 +750,14 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                     payload["revision"] = revision
                     replyHandler(payload,nil)
                 }
-            } else if let text = clipboardText(board) {
-                replyHandler(["revision":revision,"text":text],nil)
-            } else if let image = NSImage(pasteboard:board), let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data:tiff) {
-                guard bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0, bitmap.pixelsWide <= 40_000_000 / bitmap.pixelsHigh,
-                      let png = bitmap.representation(using:.png,properties:[:]), png.count <= 20 * 1024 * 1024 else { replyHandler(nil,"图片不能超过 20 MB 或 4000 万像素"); return }
-                replyHandler(["revision":revision,"png":png.base64EncodedString()],nil)
-            } else { replyHandler(["revision":revision,"text":board.string(forType:.string) ?? ""],nil) }
+            case .text(let text):
+                replyHandler(sync ? ["revision": revision, "text": text] : ["text": text], nil)
+            case .png(let png):
+                let encoded = png.base64EncodedString()
+                replyHandler(sync ? ["revision": revision, "png": encoded] : ["png": encoded], nil)
+            case .imageTooLarge:
+                replyHandler(nil, "图片不能超过 20 MB 或 4000 万像素")
+            }
         case "clipboardSyncWrite":
             watchClipboardCaches()
             let board = NSPasteboard.general
@@ -717,22 +797,6 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                     write(paths.map { URL(fileURLWithPath:$0) }, cache)
                 }
             } else { write(nil, "") }
-        case "clipboardReadContent":
-            let board = NSPasteboard.general
-            if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-                do { replyHandler(try rememberFiles(urls), nil) }
-                catch { replyHandler(nil, error.localizedDescription) }
-            } else if let text = clipboardText(board) {
-                replyHandler(["text":text],nil)
-            } else if let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation,
-               let bitmap = NSBitmapImageRep(data: tiff) {
-                guard bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0,
-                      bitmap.pixelsWide <= 40_000_000 / bitmap.pixelsHigh,
-                      let png = bitmap.representation(using: .png, properties: [:]), png.count <= 20 * 1024 * 1024 else {
-                    replyHandler(nil,"图片不能超过 20 MB 或 4000 万像素"); return
-                }
-                replyHandler(["png":png.base64EncodedString()],nil)
-            } else { replyHandler(["text":board.string(forType:.string) ?? ""],nil) }
         case "chooseUploadFiles":
             guard !nativeFilePanelOpen else { replyHandler(nil,"请先完成当前文件窗口"); return }
             let panel = NSOpenPanel()
@@ -851,12 +915,7 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         case "showNotification":
             deliverNotification(body: body, reply: replyHandler)
         case "focusWindow":
-            if window != nil {
-                if window.isMiniaturized { window.deminiaturize(nil) }
-                window.makeKeyAndOrderFront(nil)
-            }
-            NSApp.activate(ignoringOtherApps: true)
-            publishWindowVisibility()
+            focusWindow()
             replyHandler(true, nil)
         case "openNotificationSettings":
             if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {

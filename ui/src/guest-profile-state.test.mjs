@@ -15,8 +15,8 @@ test("only Debian 13 offers Venus and keeps it selected", () => {
   }
 });
 
-test("clearing Venus preserves default, VirGL and an empty profile", () => {
-  for (const profile of [null, {}, { gpu_backend: "default" }, { gpu_backend: "virgl" }]) {
+test("clearing Venus preserves other GPU options and an empty profile", () => {
+  for (const profile of [null, {}, { gpu_backend: "default" }, { gpu_backend: "virgl" }, { gpu_backend: "host-gpu" }]) {
     assert.equal(clearUnsupportedVenus(profile, "debian-12"), profile);
   }
 });

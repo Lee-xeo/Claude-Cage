@@ -34,8 +34,13 @@ final class DeviceWebBridge: NSObject, WKScriptMessageHandler {
             if let name = body["name"] as? String {model.nameDevice(id, name)}
             return
         }
+        if action == "remoteDisplay" {
+            if let active = body["active"] as? Bool {model.setRemoteDisplayActive(id, active)}
+            return
+        }
         guard model.showingWorkspace, model.selectedDeviceID == id else {return}
         if action == "home" {model.leaveWorkspace()}
+        else if action == "settings" {model.showingSettings = true}
     }
 }
 
@@ -51,11 +56,14 @@ final class ConnectionModel: ObservableObject {
     @Published var status = ""
     @Published var connecting = false
     @Published var session: CMConnection?
-    @Published var devices: [ConnectedDevice] = []
-    @Published var selectedDeviceID: String?
-    @Published var showingWorkspace = false
+    @Published var devices: [ConnectedDevice] = [] { didSet { syncShakeToEdit() } }
+    @Published var selectedDeviceID: String? { didSet { syncShakeToEdit() } }
+    @Published var showingWorkspace = false { didSet { syncShakeToEdit() } }
+    @Published var showingSettings = false { didSet { syncShakeToEdit() } }
     var selectedDevice: ConnectedDevice? {devices.first {$0.id == selectedDeviceID}}
 
+    private var remoteDisplayDevices: Set<String> = []
+    private var savedShakeToEdit: Bool?
     private var invitation: Invitation?
     private var imported: HostAccess?
     private var trusted: Host?
@@ -155,7 +163,12 @@ final class ConnectionModel: ObservableObject {
         } catch { status = "文件无效或临时邀请已过期，请重新导入。" }
     }
     func forget() {
-        do { try HostKeychain.forget(host: trusted) } catch { status = "移除未完成，请解锁手机后重试。"; return }
+        guard let trusted else {return}
+        forgetComputer(trusted)
+    }
+    func forgetComputer(_ host: Host) {
+        do { try HostKeychain.forget(host: host) } catch { status = "移除未完成，请解锁手机后重试。"; return }
+        guard trusted == host else {status = "已忘记主机。"; return}
         UserDefaults.standard.removeObject(forKey: trustKey)
         trusted = nil; imported = nil; invitation = nil; relay = UserDefaults.standard.string(forKey:"preferred-relay") ?? CMConnection.defaultRelay(); pin = ""
         hasSaved = false; needsTrust = false; verified = false; hasInvitation = false
@@ -209,8 +222,38 @@ final class ConnectionModel: ObservableObject {
             }
         }
     }
+    deinit {
+        if let saved = savedShakeToEdit {
+            DispatchQueue.main.async {
+                UIApplication.shared.applicationSupportsShakeToEdit = saved
+            }
+        }
+    }
+    func setRemoteDisplayActive(_ id: String, _ active: Bool) {
+        if active {
+            remoteDisplayDevices.insert(id)
+        } else {
+            remoteDisplayDevices.remove(id)
+        }
+        syncShakeToEdit()
+    }
+    func syncShakeToEdit() {
+        remoteDisplayDevices.formIntersection(Set(devices.map(\.id)))
+        let suppress = showingWorkspace && !showingSettings && !didBackground &&
+            selectedDeviceID.map { remoteDisplayDevices.contains($0) } == true
+        if suppress {
+            if savedShakeToEdit == nil {
+                savedShakeToEdit = UIApplication.shared.applicationSupportsShakeToEdit
+            }
+            UIApplication.shared.applicationSupportsShakeToEdit = false
+        } else if let saved = savedShakeToEdit {
+            UIApplication.shared.applicationSupportsShakeToEdit = saved
+            savedShakeToEdit = nil
+        }
+    }
     func leaveWorkspace() {
         workspaceRevision += 1
+        showingSettings = false
         showingWorkspace = false
     }
     func openArchivedSessions() {
@@ -224,7 +267,7 @@ final class ConnectionModel: ObservableObject {
     func selectDevice(_ id: String) {
         guard devices.contains(where: {$0.id == id}) else {return}
         workspaceRevision += 1
-        selectedDeviceID = id; showingWorkspace = true
+        selectedDeviceID = id; showingWorkspace = true; showingSettings = false
         session = selectedDevice?.connection
         publishDevices()
     }
@@ -232,9 +275,11 @@ final class ConnectionModel: ObservableObject {
         guard let index = devices.firstIndex(where: {$0.id == id}) else {return}
         let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, devices[index].name != name else {return}
-        devices[index].name = String(name.prefix(120)); publishDevices()
+        devices[index].name = String(name.prefix(120))
+        if let host = devices[index].host {try? HostKeychain.rememberName(devices[index].name, for: host)}
+        publishDevices()
     }
-    private func addDevice(_ connection: CMConnection, host: Host) {
+    private func addDevice(_ connection: CMConnection, host: Host, name: String? = nil) {
         let id = host.relay + "|" + host.pin
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -249,6 +294,8 @@ final class ConnectionModel: ObservableObject {
             if self.selectedDeviceID == id {self.leaveWorkspace()}
             self.disconnectDevice(id)
             self.status = "工作区已失效，请重新连接。"
+        }, onReset: { [weak self] in
+            self?.setRemoteDisplayActive(id, false)
         })
         if didBackground {delegate.suspend()}
         config.userContentController.add(DeviceWebBridge(model: self, id: id, origin: connection.launchURL), name: "cageDevices")
@@ -258,7 +305,7 @@ final class ConnectionModel: ObservableObject {
         web.navigationDelegate = delegate
         // WKWebView holds its navigation delegate weakly.
         navigationDelegates[id] = delegate
-        devices.append(ConnectedDevice(id: id, name: "已连接电脑", host: host, connection: connection, webView: web))
+        devices.append(ConnectedDevice(id: id, name: name ?? "已连接电脑", host: host, connection: connection, webView: web))
         selectDevice(id)
         let entry = WorkspaceNavigation.entry(connection.launchURL, archived: openArchivedAfterConnect)
         openArchivedAfterConnect = false
@@ -266,7 +313,7 @@ final class ConnectionModel: ObservableObject {
     }
     private var navigationDelegates: [String: WKNavigationDelegate] = [:]
     private func deviceScript(_ current: String) -> String {
-        let value: [String: Any] = ["current": current, "devices": devices.map {["id": $0.id, "name": $0.name]}]
+        let value: [String: Any] = ["current": current, "settings": true, "devices": devices.map {["id": $0.id, "name": $0.name]}]
         let data = try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
         return "window.__cageDevices=" + String(decoding: data, as: UTF8.self) + ";window.dispatchEvent(new CustomEvent('cage-devices',{detail:window.__cageDevices}));"
     }
@@ -290,6 +337,8 @@ final class ConnectionModel: ObservableObject {
         old.webView.configuration.userContentController.removeScriptMessageHandler(forName: "cageDevices")
         devices.removeAll {$0.id == id}; navigationDelegates.removeValue(forKey: id)
         if selectedDeviceID == id {
+            // Never return from settings to a different computer on expiry.
+            if showingSettings && showingWorkspace { showingSettings = false; showingWorkspace = false }
             workspaceRevision += 1
             selectedDeviceID = devices.first?.id; session = selectedDevice?.connection
             if selectedDeviceID == nil {showingWorkspace = false}
@@ -299,6 +348,13 @@ final class ConnectionModel: ObservableObject {
     }
     func disconnect() {if let id = selectedDeviceID {disconnectDevice(id)}}
     func reconnect() {disconnect(); connect()}
+    func reconnectComputer(_ computer: SavedComputer) {
+        if devices.contains(where: {$0.id == computer.id}) {selectDevice(computer.id); return}
+        connectSavedHost(computer.host)
+    }
+    func needsDefaultReconnect(_ computers: [SavedComputer]) -> Bool {
+        hasInvitation || (hasSaved && !computers.contains(where: {$0.host == trusted}))
+    }
     func reconnectSaved() {
         if let host = trusted {
             let id = host.relay + "|" + host.pin
@@ -306,7 +362,7 @@ final class ConnectionModel: ObservableObject {
         }
         connect()
     }
-    private var didBackground = false
+    private var didBackground = false { didSet { syncShakeToEdit() } }
     private var lifecycleGeneration = 0
     private var workspaceRevision = 0
     private func connectSavedHost(_ host: Host) {
@@ -321,26 +377,27 @@ final class ConnectionModel: ObservableObject {
         linkQueue.async {
             let result = Result {
                 guard let saved = try HostKeychain.read(host: host), saved.host == host else { throw InputError.unavailable }
-                return try CMConnection.connectSaved(relay: host.relay, lookup: saved.lookup, pin: host.pin, assets: directory.path)
+                let session = try CMConnection.connectSaved(relay: host.relay, lookup: saved.lookup, pin: host.pin, assets: directory.path)
+                return (session, saved.name)
             }
             DispatchQueue.main.async {
                 guard attempt == self.generation else {
-                    if case .success(let old) = result { DispatchQueue.global().async { old.close() } }
+                    if case .success((let old, _)) = result { DispatchQueue.global().async { old.close() } }
                     return
                 }
                 self.connecting = false
                 guard workspace == self.workspaceRevision else {
-                    if case .success(let old) = result { self.linkQueue.async { old.close() } }
+                    if case .success((let old, _)) = result { self.linkQueue.async { old.close() } }
                     self.status = ""
                     return
                 }
                 switch result {
-                case .success(let session):
+                case .success((let session, let name)):
                     self.status = ""
                     if self.didBackground {
                         self.linkQueue.async { session.suspend() }
                     }
-                    self.addDevice(session, host: host)
+                    self.addDevice(session, host: host, name: name)
                 case .failure(let error): self.status = error.localizedDescription
                 }
             }
@@ -430,16 +487,18 @@ private final class WorkspaceNavigation: NSObject, WKNavigationDelegate {
     let origin: URL
     private let renew: () -> URL?
     private let unavailable: () -> Void
+    private let onReset: (() -> Void)?
     private var suspended = false
     private enum Destination { case workspace, archived }
     private var pending: Destination?
     private var recovery: WKNavigation?
     private var generation = 0
 
-    init(_ origin: URL, renew: @escaping () -> URL?, unavailable: @escaping () -> Void) {
+    init(_ origin: URL, renew: @escaping () -> URL?, unavailable: @escaping () -> Void, onReset: (() -> Void)? = nil) {
         self.origin = origin
         self.renew = renew
         self.unavailable = unavailable
+        self.onReset = onReset
     }
     static func entry(_ launch: URL, archived: Bool) -> URL {
         archived ? launch.appending(queryItems: [URLQueryItem(name: "page", value: "archived")]) : launch
@@ -481,6 +540,7 @@ private final class WorkspaceNavigation: NSObject, WKNavigationDelegate {
         }
     }
     private func restore(_ webView: WKWebView, destination: Destination? = nil) {
+        onReset?()
         generation += 1
         let target = destination ?? (webView.url?.query == "page=archived" ? .archived : .workspace)
         pending = target
@@ -549,6 +609,45 @@ private struct CageButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .opacity(enabled ? (configuration.isPressed ? 0.9 : 1) : 0.5)
+    }
+}
+
+// Keep the hint in the content overlay, outside the navigation bar's clipping bounds.
+private struct TrailingIconAction: ViewModifier {
+    let name: LocalizedStringKey
+    let symbol: String
+    let action: () -> Void
+    @FocusState private var focused: Bool
+    @State private var hovering = false
+    @State private var held = false
+    @State private var dismissed = false
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(action: action) {Image(systemName: symbol)}
+                    .accessibilityLabel(Text(name))
+                    .focused($focused)
+                    .onChange(of: focused) {dismissed = false}
+                    .onHover {hovering = $0; dismissed = false}
+                    .onKeyPress(.escape) {dismissed = true; return .handled}
+                    .highPriorityGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+                        dismissed = false
+                        held = true
+                    })
+            }
+        }.overlay(alignment: .topTrailing) {
+            if !dismissed && (hovering || focused || held) {
+                Text(name).font(.caption).foregroundStyle(CageStyle.ink)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.trailing, 12).padding(.top, 4)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }.task(id: held) {
+            guard held else {return}
+            do {try await Task.sleep(for: .milliseconds(1800)); held = false} catch {}
+        }.onDisappear {held = false; hovering = false}
     }
 }
 
@@ -715,6 +814,11 @@ private struct ConnectionSheet: View {
     @State private var manual = false
     @State private var scanning = false
     @State private var disconnecting: ConnectedDevice?
+    @State private var computers: [SavedComputer] = []
+    @State private var forgetting: SavedComputer?
+    private var offline: [SavedComputer] {
+        computers.filter {computer in !model.devices.contains(where: {$0.id == computer.id})}
+    }
     @State private var previewScanned = false
     @State private var code = ""
     var body: some View {
@@ -739,7 +843,16 @@ private struct ConnectionSheet: View {
                         }
                     } label: {ActionLabel(title: "扫码连接", symbol: "qrcode.viewfinder")}
                     Button {manual = true} label: {ActionLabel(title: "使用配对码", symbol: "key", primary: false)}
-                    if model.hasSaved || model.hasInvitation {
+                    ForEach(offline) { computer in
+                        Button {model.reconnectComputer(computer)} label: {
+                            Text("重新连接 · " + computer.name).frame(minHeight: 44)
+                        }
+                        .disabled(model.needsTrust || model.fingerprint.isEmpty)
+                        .contextMenu {
+                            Button("忘记主机", role: .destructive) {forgetting = computer}
+                        }
+                    }
+                    if model.needsDefaultReconnect(offline) {
                         Button("重新连接", action: model.reconnectSaved).frame(minHeight: 44).disabled(!model.canConnect)
                     }
                     if !model.devices.isEmpty {
@@ -772,6 +885,16 @@ private struct ConnectionSheet: View {
                         if !model.status.isEmpty {Section {status}}
                     }.buttonStyle(.automatic).navigationTitle("配对码")
                 }
+                .onAppear {computers = (try? HostKeychain.computers()) ?? []}
+                .alert("忘记主机？", isPresented: Binding(get: {forgetting != nil}, set: {if !$0 {forgetting = nil}}), presenting: forgetting) { computer in
+                    Button("忘记主机", role: .destructive) {
+                        model.forgetComputer(computer.host)
+                        computers = (try? HostKeychain.computers()) ?? []
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: { computer in
+                    Text("移除「" + computer.name + "」的地址、指纹和重连凭据？")
+                }
                 .sheet(item: $disconnecting) {device in
                     VStack(spacing: 20) {
                         Text("取消连接？").font(.title2.bold())
@@ -780,6 +903,7 @@ private struct ConnectionSheet: View {
                             .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         Button("取消连接", role: .destructive) {
                             model.disconnectDevice(device.id)
+                            computers = (try? HostKeychain.computers()) ?? []
                             disconnecting = nil
                         }.frame(maxWidth: .infinity, minHeight: 48)
                         Button("保留连接") {disconnecting = nil}.frame(minHeight: 44)
@@ -888,7 +1012,6 @@ struct CageMobileApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = ConnectionModel()
     @AppStorage("appearance-theme") private var theme = CageTheme.system
-    @State private var showingSettings = false
     @State private var pairing = false
 
     var body: some Scene {
@@ -901,17 +1024,17 @@ struct CageMobileApp: App {
                         home
                     }
                 }
-                .navigationDestination(isPresented: $showingSettings) {
+                .navigationDestination(isPresented: $model.showingSettings) {
                     SettingsScreen(model: model, theme: $theme, connect: model.connect)
                 }
             }.tint(CageStyle.ink).preferredColorScheme(theme.scheme)
                 .sheet(isPresented: $pairing) {
                     ConnectionSheet(model: model, previewConnected: {
-                        pairing = false; showingSettings = false; model.startPreview()
+                        pairing = false; model.startPreview()
                     }).tint(CageStyle.ink).preferredColorScheme(theme.scheme)
                 }
                 .onChange(of: model.showingWorkspace) { _, connected in
-                    if connected {pairing = false; showingSettings = false}
+                    if connected {pairing = false}
                 }
                 .onChange(of: model.relay) {model.verified = false}
                 .onChange(of: model.pin) {model.verified = false}
@@ -946,11 +1069,6 @@ struct CageMobileApp: App {
             }.scrollBounceBehavior(.basedOnSize)
         }.background(CageStyle.paper.ignoresSafeArea()).buttonStyle(CageButtonStyle())
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {showingSettings = true} label: {Image(systemName: "gearshape")}
-                        .accessibilityLabel("设置")
-                }
-            }
+            .modifier(TrailingIconAction(name: "设置", symbol: "gearshape") {model.showingSettings = true})
     }
 }

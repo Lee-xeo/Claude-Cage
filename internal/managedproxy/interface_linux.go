@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"golang.org/x/sys/unix"
 )
 
 func linuxPhysicalInterface(ctx context.Context) (string, error) {
@@ -29,23 +30,64 @@ func linuxPhysicalInterface(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return linuxUplink(string(routes), interfaces, physical, "/", linuxVeth)
+}
+
+// Keep the container fallback out of isPhysicalLink. A veth must never make
+// a bridge, a PPPoE lower link or a manual selection look like hardware.
+func linuxUplink(routes string, interfaces []net.Interface, physical map[string]bool, root string, isVeth func(string) bool) (string, error) {
 	usable := map[string]bool{}
 	for _, iface := range interfaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		if !physical[iface.Name] {
-			continue
-		}
-		addresses, _ := iface.Addrs()
-		for _, address := range addresses {
-			ip, _, err := net.ParseCIDR(address.String())
-			if err == nil && ip.To4() != nil && !ip.IsLinkLocalUnicast() && !ip.IsUnspecified() {
-				usable[iface.Name] = true
-			}
+		if physical[iface.Name] && iface.Flags&net.FlagUp != 0 && iface.Flags&net.FlagLoopback == 0 && routableIPv4(iface) != "" {
+			usable[iface.Name] = true
 		}
 	}
-	return selectLinuxPhysicalInterface(string(routes), usable)
+	name, err := selectLinuxPhysicalInterface(routes, usable)
+	if err == nil || !linuxContainer(root) {
+		return name, err
+	}
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagPointToPoint != 0 || !validEgressName(iface.Name) {
+			continue
+		}
+		if status, _ := classifyHostNIC(iface); status != egressNICOK {
+			continue
+		}
+		dir := filepath.Join(root, "sys/class/net", iface.Name)
+		index, err := os.ReadFile(filepath.Join(dir, "ifindex"))
+		if err != nil || strings.TrimSpace(string(index)) != strconv.Itoa(iface.Index) {
+			continue
+		}
+		// Require a standalone Ethernet pair, not a port of a bridge or bond.
+		if _, err := os.Lstat(filepath.Join(dir, "master")); os.IsNotExist(err) && isVeth(iface.Name) {
+			usable[iface.Name] = true
+		}
+	}
+	return selectLinuxPhysicalInterface(routes, usable)
+}
+
+func linuxContainer(root string) bool {
+	if data, err := os.ReadFile(filepath.Join(root, "run/systemd/container")); err == nil && strings.TrimSpace(string(data)) != "" {
+		return true
+	}
+	for _, marker := range []string{"dev/.lxc-boot-id", ".dockerenv", "run/.containerenv"} {
+		if info, err := os.Stat(filepath.Join(root, marker)); err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
+// The kernel driver distinguishes veth from TAP, dummy, bridge and tunnel
+// interfaces without relying on names or requiring a privileged helper.
+func linuxVeth(name string) bool {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	info, err := unix.IoctlGetEthtoolDrvinfo(fd, name)
+	return err == nil && unix.ByteSliceToString(info.Driver[:]) == "veth"
 }
 
 // 链路聚合与 VLAN 的最大嵌套层数，同时防止异常的 lower_* 链接成环。
@@ -110,6 +152,48 @@ func selectLinuxPhysicalInterface(routes string, usable map[string]bool) (string
 func physicalNames(ctx context.Context, ifaces []net.Interface) (map[string]bool, error) {
 	sessions, _ := os.ReadFile("/proc/net/pppoe")
 	return linuxPhysicalNames(ctx, ifaces, "/sys/class/net", sessions, activePPPoE)
+}
+
+func manualEgressLinks(ctx context.Context, ifaces []net.Interface) (manualLinks, error) {
+	physical, err := physicalNames(ctx, ifaces)
+	if err != nil {
+		return nil, err
+	}
+	links := manualLinks{}
+	for _, iface := range ifaces {
+		if physical[iface.Name] {
+			links[iface.Name] = ""
+		} else if id := linuxTunnelIdentity("/sys/class/net", iface); id != "" {
+			links[iface.Name] = id
+		}
+	}
+	return links, nil
+}
+
+// A TUN device can have any name. Check the kernel flags (not TAP),
+// then tie the choice to the ifindex in this boot.
+func linuxTunnelIdentity(root string, iface net.Interface) string {
+	if !validEgressName(iface.Name) || iface.Flags&net.FlagPointToPoint == 0 || len(iface.HardwareAddr) != 0 {
+		return ""
+	}
+	dir := filepath.Join(root, iface.Name)
+	data, err := os.ReadFile(filepath.Join(dir, "tun_flags"))
+	if err != nil {
+		return ""
+	}
+	flags, err := strconv.ParseUint(strings.TrimSpace(string(data)), 0, 32)
+	if err != nil || flags&(unix.IFF_TUN|unix.IFF_TAP) != unix.IFF_TUN {
+		return ""
+	}
+	idx, err := os.ReadFile(filepath.Join(dir, "ifindex"))
+	if err != nil || strings.TrimSpace(string(idx)) != strconv.Itoa(iface.Index) {
+		return ""
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil || len(boot) == 0 {
+		return ""
+	}
+	return string(boot) + strconv.Itoa(iface.Index)
 }
 
 func linuxPhysicalNames(ctx context.Context, ifaces []net.Interface, sysRoot string, sessions []byte, active func(context.Context, map[string]bool) map[string]bool) (map[string]bool, error) {

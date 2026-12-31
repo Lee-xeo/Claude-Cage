@@ -51,7 +51,7 @@ try {
     # a broken script fails in the first minute instead of after packaging.
     Invoke-BuildTool 'node' @('scripts/check-version.mjs')
     Invoke-BuildTool 'uv' @('run', '--no-project', '--python', '3.13', 'internal/workbench/cache_maintenance_test.py')
-    Invoke-BuildTool 'node' @('--test', 'internal/cage/browser-clipboard.test.mjs', 'internal/cage/browser-visibility.test.mjs', 'scripts/windows-native-bridge.test.mjs', 'scripts/fetch-build-artifact.test.mjs')
+    Invoke-BuildTool 'node' @('--test', 'internal/cage/browser-clipboard.test.mjs', 'internal/cage/browser-visibility.test.mjs', 'internal/cage/browser-editor-terminal.test.mjs', 'scripts/windows-native-bridge.test.mjs', 'scripts/fetch-build-artifact.test.mjs')
     if ($Release) {
         Enter-CiPhase 'Release signing configuration'
         if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Release candidates require an explicitly dispatched release workflow.' }
@@ -90,8 +90,8 @@ try {
     & (Join-Path $PSScriptRoot 'windows-build-output.test.ps1')
     & (Join-Path $PSScriptRoot 'windows-repository-links.test.ps1')
     & (Join-Path $PSScriptRoot 'test-windows-installer-options.ps1')
-    # NSIS is x86 and resolves $SYSDIR to SysWOW64. Match its real helper host.
-    $installationPowerShell = Join-Path $env:SystemRoot 'SysWOW64/WindowsPowerShell/v1.0/powershell.exe'
+    # Match the native PowerShell 5.1 used for the installation transaction.
+    $installationPowerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell/v1.0/powershell.exe'
     & (Join-Path $PSScriptRoot 'test-windows-installation-files.ps1') -HelperShell $installationPowerShell -InstallerSmoke
     if ($Release) {
         Enter-CiPhase 'Corresponding sources'
@@ -133,6 +133,8 @@ try {
         } finally {
             $env:PATH = $testPath
         }
+        # This helper is a separate Go module. Windows resolves its SSH home via USERPROFILE.
+        Invoke-BuildTool 'go' @('-C', 'tools/tailnet', 'test', '-run', '^(TestControlURLPersistenceIsolationAndFailClosed|TestInteractiveAuthorizationFlow|TestSSHSettingsFollowTheFolder)$', './...')
         Invoke-BuildTool 'node' @('scripts/test-proxy-core.mjs', (Join-Path $repository '_output/windows-amd64/app/resources/mihomo.exe'))
         Invoke-BuildTool 'go' @('test', 'github.com/lima-vm/lima/v2/pkg/driver/qemu', '-run', 'Test(WindowsFirmwareArgument|WindowsPackagedFirmwareBeatsOldUserCopy|WHPXQEMU64Features|WindowsCPUResolution|QemuExecutionErrorWindows)$')
         Invoke-BuildTool 'go' @('test', 'github.com/lima-vm/lima/v2/pkg/hostagent', '-run', '^TestResourceProbeCommand$')

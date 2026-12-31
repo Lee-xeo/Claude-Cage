@@ -412,7 +412,7 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 		fmt.Fprintf(e.io.Stderr, "Error: %v\n", err)
 		return 1
 	}
-	warnDomains(e.state, e.io.Stderr)
+	warnNetworkPolicy(e.state, e.io.Stderr)
 	// A directory without a VM definition cannot be resumed.
 	if d := filepath.Join(LimaHome(e.state), building); isDirNoYAML(d) {
 		fmt.Fprintf(e.io.Stderr, "Detected partial VM state at %s (no lima.yaml): cleaning up.\n", d)
@@ -440,8 +440,15 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 		return 1
 	}
 
-	cpus = host.Cap("cpus", cpus, e.io.Stderr)
-	memory = host.Cap("memory", memory, e.io.Stderr)
+	if os.Getenv(cage.ConfigEnv) != "" {
+		// Cage passes its configured allocation to setup. Applying the
+		// automatic share again would shrink a valid manual selection.
+		maxMemory, maxCPUs := cage.ManualResourceLimits()
+		memory, cpus = min(memory, maxMemory), min(cpus, maxCPUs)
+	} else {
+		cpus = host.Cap("cpus", cpus, e.io.Stderr)
+		memory = host.Cap("memory", memory, e.io.Stderr)
+	}
 	host.WarnDiskSpace(LimaHome(e.state), disk, e.io.Stderr)
 
 	if err := os.MkdirAll(string(e.state), 0o755); err != nil {

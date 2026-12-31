@@ -106,6 +106,23 @@ func TestPackageInstallFailureClassification(t *testing.T) {
 	}
 }
 
+// #2044: a long package URL left only "unexpected e…" in the displayed tail.
+func TestPackageInstallFailureRecognizesInterruptedDownloadBeyondPreview(t *testing.T) {
+	const prefix = "E: Failed to fetch https://example.invalid/"
+	const suffix = ".deb  SSL connection failed: error:0A000126:SSL routines::unexpected e"
+	path := strings.Repeat("x", aptTailLineBytes-len(prefix)-len(suffix))
+	log := prefix + path + suffix + "of while reading\n" +
+		"E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?\n" +
+		"APT_FAILED exit=100 command=apt-get install -y --no-install-recommends claude-desktop\n"
+	err := packageInstallFailure("安装或更新环境软件", errors.New("exit status 100"), log)
+	if err == nil || !strings.Contains(err.Error(), "APT 下载连接提前中断") {
+		t.Fatalf("download interruption not identified: %v", err)
+	}
+	if strings.Contains(err.Error(), "example.invalid") || strings.Contains(err.Error(), "while reading") {
+		t.Fatalf("download URL or clipped output exposed: %v", err)
+	}
+}
+
 // Issue #1448: only a package-manager lock held by another live process is recoverable by
 // waiting. Interrupted or broken package state and missing permissions keep the
 // plain, non-retryable failure.

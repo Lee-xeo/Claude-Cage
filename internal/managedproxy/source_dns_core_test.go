@@ -83,14 +83,23 @@ func TestCoreSourceNodeDNSIsolation(t *testing.T) {
 	s, _ := Load(profile)
 	for i, host := range []string{"first.example.test", "second.example.test", "ordinary.example.test"} {
 		input := sourceDNSInput(host)
-		if i < 2 {
+		if i == 0 {
 			input = sourceDNSInput(host, fmt.Sprintf("https://resolver-%d.example.test/dns-query", i))
+		}
+		if i == 0 {
+			// The node and the second source share a server name. Only
+			// this source redirects it, before the node resolver is chosen.
+			input = strings.Replace(input, host, "second.example.test", 1) +
+				"hosts: {second.example.test: first.example.test}\n"
 		}
 		input = strings.Replace(input, "port: 8080", fmt.Sprintf("port: %d", upstream.Listener.Addr().(*net.TCPAddr).Port), 1)
 		if err := s.Import(fmt.Sprint(i), "", []byte(input), fmt.Sprint(i), 0, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// The first source follows its subscription, the second was edited
+	// manually. Neither may change the third or the guest's own resolver.
+	s.Sources[1].ManualNodeDNS = []string{"https://manual.example.test/dns-query"}
 	s.Selected = s.Sources[0].Nodes[0].ID
 	if err := Validate(context.Background(), profile, s); err != nil {
 		t.Fatal(err)
@@ -114,6 +123,14 @@ func TestCoreSourceNodeDNSIsolation(t *testing.T) {
 	d["proxy-server-nameserver"] = []string{defaultDNS}
 	d["nameserver"] = []string{defaultDNS}
 	policy := d["proxy-server-nameserver-policy"].(map[string]any)
+	for host, want := range map[string]string{
+		"first.example.test":  "https://resolver-0.example.test/dns-query",
+		"second.example.test": "https://manual.example.test/dns-query",
+	} {
+		if servers, ok := policy[host].([]any); !ok || len(servers) != 1 || servers[0] != want {
+			t.Fatalf("wrong node resolver before local substitution: %s = %v", host, policy[host])
+		}
+	}
 	policy["first.example.test"] = []string{firstDNS}
 	policy["second.example.test"] = []string{secondDNS}
 	cfg["mixed-port"] = 0

@@ -312,6 +312,12 @@ type features struct {
 	// e.g. "Available CPUs:\n...\nx86 base...\nx86 host...\n...\n"
 	// Not machine-readable, but checking strings.Contains() should be fine.
 	CPUHelp []byte
+	// MachinePropsHelp is the output of `qemu-system -machine <machine>,help`
+	MachinePropsHelp []byte
+	// DeviceHelp is the output of `qemu-system -M none -device help`
+	DeviceHelp []byte
+	// NVMeHelp is the output of `qemu-system -M none -device nvme,help`
+	NVMeHelp []byte
 }
 
 func inspectFeatures(ctx context.Context, exe, machine string) (*features, error) {
@@ -328,6 +334,15 @@ func inspectFeatures(ctx context.Context, exe, machine string) (*features, error
 	}
 	// Avoid error: "No machine specified, and there is no default"
 	if f.CPUHelp, err = qemuHelp(ctx, exe, "-cpu", "help", "-machine", machine); err != nil {
+		logrus.Warn(err)
+	}
+	if f.MachinePropsHelp, err = qemuHelp(ctx, exe, "-machine", machine+",help"); err != nil {
+		logrus.Warn(err)
+	}
+	if f.DeviceHelp, err = qemuHelp(ctx, exe, "-M", "none", "-device", "help"); err != nil {
+		logrus.Warn(err)
+	}
+	if f.NVMeHelp, err = qemuHelp(ctx, exe, "-M", "none", "-device", "nvme,help"); err != nil {
 		logrus.Warn(err)
 	}
 	return &f, nil
@@ -562,6 +577,7 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
 
 	// CPU
 	cpu := resolveCPUType(y, version)
+	cpu = hardenCPUArg(cpu, accel, *y.Arch, y.GuestIdentity)
 	if runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
 		switch {
 		case strings.HasPrefix(cpu, "host"), strings.HasPrefix(cpu, "max"):
@@ -571,7 +587,8 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
 		}
 	}
 	// `qemu-system-ppc64 -help` does not show "max", but it is actually accepted
-	if cpu != "max" && !strings.Contains(string(features.CPUHelp), strings.Split(cpu, ",")[0]) {
+	baseCPU := strings.Split(cpu, ",")[0]
+	if baseCPU != "max" && !strings.Contains(string(features.CPUHelp), baseCPU) {
 		return "", nil, fmt.Errorf("cpu %#q is not supported by %s", cpu, exe)
 	}
 	args = appendArgsIfNoConflict(args, "-cpu", cpu)
@@ -632,10 +649,16 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
 		machine := "s390-ccw-virtio,accel=" + accel
 		args = appendArgsIfNoConflict(args, "-machine", machine)
 	}
+	args = applyACPIOEMToMachineArgs(args, string(features.MachinePropsHelp), y.GuestIdentity)
 
 	// SMP
-	args = appendArgsIfNoConflict(args, "-smp",
-		fmt.Sprintf("%d,sockets=1,cores=%d,threads=1", *y.CPUs, *y.CPUs))
+	if *y.Arch == limatype.X8664 && *y.CPUs >= 4 && *y.CPUs%2 == 0 {
+		args = appendArgsIfNoConflict(args, "-smp",
+			fmt.Sprintf("%d,sockets=1,cores=%d,threads=2", *y.CPUs, *y.CPUs/2))
+	} else {
+		args = appendArgsIfNoConflict(args, "-smp",
+			fmt.Sprintf("%d,sockets=1,cores=%d,threads=1", *y.CPUs, *y.CPUs))
+	}
 
 	// Firmware
 	legacyBIOS := *y.Firmware.LegacyBIOS
@@ -718,8 +741,7 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
 			args = append(args, "-drive", fmt.Sprintf("file=%s,if=virtio,discard=unmap,detect-zeroes=unmap", diskPath))
 		} else {
 			// bootindex=1 fixes non-deterministic boot order when extra disks are present (#4936)
-			args = append(args, "-drive", fmt.Sprintf("file=%s,if=none,discard=unmap,detect-zeroes=unmap,id=boot-disk", diskPath))
-			args = append(args, "-device", fmt.Sprintf("%s,drive=boot-disk,bootindex=1", virtioBlk))
+			args = append(args, bootDiskArgs(diskPath, virtioBlk, *y.OS, *y.Arch, string(features.DeviceHelp), string(features.NVMeHelp), y.GuestIdentity)...)
 		}
 	}
 	if isoPresent {
@@ -963,8 +985,8 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
 		}
 	}
 	// Graphics
-	if *y.Video.Display == "egl-headless" && (runtime.GOOS != "linux" || *y.OS != limatype.LINUX) {
-		return "", nil, errors.New("egl-headless VirGL requires a Linux host and Linux guest")
+	if isAcceleratedDisplay(*y.Video.Display) && *y.OS != limatype.LINUX {
+		return "", nil, errors.New("accelerated VirGL display requires a Linux guest")
 	}
 	if *y.Video.Display != "" {
 		display := *y.Video.Display
@@ -984,7 +1006,7 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
 		if venus {
 			args = append(args, "-vga", "none", "-device", venusDevice)
 		} else {
-			args = append(args, "-device", graphicsDevice(string(*y.Arch), *y.OS == limatype.WINDOWS, *y.Video.Display == "egl-headless"))
+			args = append(args, "-device", graphicsDevice(string(*y.Arch), *y.OS == limatype.WINDOWS, isAcceleratedDisplay(*y.Video.Display)))
 		}
 		args = append(args, "-device", "virtio-keyboard-pci")
 		args = append(args, "-device", "virtio-"+input+"-pci")
@@ -1104,7 +1126,15 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
 		args = append(args, "-device", "virtserialport,chardev=qga0,name="+filenames.VirtioPort)
 	}
 
-	args = append(args, guestIdentityArgs(y.GuestIdentity)...)
+	if *y.OS == limatype.LINUX && (*y.Arch == limatype.X8664 || *y.Arch == limatype.AARCH64) && y.GuestIdentity != nil && (y.GuestIdentity.PowerProfile == "battery" || y.GuestIdentity.ACPIOEMID != "") {
+		if amlPath, err := writePowerSSDT(cfg.InstanceDir, y.GuestIdentity); err == nil {
+			args = append(args, "-acpitable", "file="+strings.ReplaceAll(amlPath, ",", ",,"))
+		} else {
+			logrus.WithError(err).Warn("Failed to generate ACPI power SSDT")
+		}
+	}
+
+	args = append(args, guestIdentityArgsWithFirmware(y.GuestIdentity, !noFirmware)...)
 
 	// QEMU process
 	args = append(args, "-name", "lima-"+cfg.Name)
@@ -1113,21 +1143,187 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
 	return exe, args, nil
 }
 
+func smbiosEscape(s string) string {
+	return strings.ReplaceAll(s, ",", ",,")
+}
+
+func appendSMBIOSField(fields []string, key, val string) []string {
+	if val == "" {
+		return fields
+	}
+	return append(fields, key+"="+smbiosEscape(val))
+}
+
 func guestIdentityArgs(identity *guestidentity.Identity) []string {
+	return guestIdentityArgsWithFirmware(identity, false)
+}
+
+func guestIdentityArgsWithFirmware(identity *guestidentity.Identity, uefi bool) []string {
 	if identity == nil {
 		return nil
 	}
 	args := []string{"-uuid", identity.UUID}
-	if identity.SystemSerial != "" {
-		args = append(args, "-smbios", fmt.Sprintf("type=1,uuid=%s,serial=%s", identity.UUID, identity.SystemSerial))
+	if identity.BIOSVendor != "" || identity.BIOSVersion != "" || identity.BIOSDate != "" {
+		fields := []string{"type=0"}
+		fields = appendSMBIOSField(fields, "vendor", identity.BIOSVendor)
+		fields = appendSMBIOSField(fields, "version", identity.BIOSVersion)
+		fields = appendSMBIOSField(fields, "date", identity.BIOSDate)
+		if uefi {
+			fields = append(fields, "uefi=on")
+		}
+		args = append(args, "-smbios", strings.Join(fields, ","))
 	}
-	if identity.BoardSerial != "" {
-		args = append(args, "-smbios", fmt.Sprintf("type=2,serial=%s", identity.BoardSerial))
+	if identity.SystemSerial != "" || identity.HardwareVendor != "" || identity.HardwareProduct != "" {
+		fields := []string{"type=1"}
+		fields = appendSMBIOSField(fields, "manufacturer", identity.HardwareVendor)
+		fields = appendSMBIOSField(fields, "product", identity.HardwareProduct)
+		fields = appendSMBIOSField(fields, "version", identity.HardwareVersion)
+		fields = append(fields, "uuid="+identity.UUID)
+		fields = appendSMBIOSField(fields, "serial", identity.SystemSerial)
+		fields = appendSMBIOSField(fields, "sku", identity.HardwareSKU)
+		fields = appendSMBIOSField(fields, "family", identity.HardwareFamily)
+		args = append(args, "-smbios", strings.Join(fields, ","))
 	}
-	if identity.ChassisSerial != "" {
-		args = append(args, "-smbios", fmt.Sprintf("type=3,serial=%s", identity.ChassisSerial))
+	if identity.BoardSerial != "" || identity.BoardVendor != "" || identity.BoardProduct != "" {
+		fields := []string{"type=2"}
+		fields = appendSMBIOSField(fields, "manufacturer", identity.BoardVendor)
+		fields = appendSMBIOSField(fields, "product", identity.BoardProduct)
+		fields = appendSMBIOSField(fields, "version", identity.BoardVersion)
+		fields = appendSMBIOSField(fields, "serial", identity.BoardSerial)
+		args = append(args, "-smbios", strings.Join(fields, ","))
+	}
+	if identity.ChassisSerial != "" || identity.ChassisVendor != "" || identity.ChassisAssetTag != "" {
+		fields := []string{"type=3"}
+		fields = appendSMBIOSField(fields, "manufacturer", identity.ChassisVendor)
+		fields = appendSMBIOSField(fields, "serial", identity.ChassisSerial)
+		fields = appendSMBIOSField(fields, "asset", identity.ChassisAssetTag)
+		args = append(args, "-smbios", strings.Join(fields, ","))
+	}
+	if identity.CPUManufacturer != "" || identity.CPUVersion != "" {
+		sockPfx := identity.CPUSocket
+		if sockPfx == "" {
+			sockPfx = "U3E1"
+		}
+		fields := []string{"type=4"}
+		fields = appendSMBIOSField(fields, "sock_pfx", sockPfx)
+		fields = appendSMBIOSField(fields, "manufacturer", identity.CPUManufacturer)
+		fields = appendSMBIOSField(fields, "version", identity.CPUVersion)
+		args = append(args, "-smbios", strings.Join(fields, ","))
+	}
+	if identity.MemoryManufacturer != "" || identity.MemoryPartNumber != "" {
+		locPfx := identity.MemoryLocator
+		if locPfx == "" {
+			locPfx = "DIMM"
+		}
+		bank := identity.MemoryBank
+		if bank == "" {
+			bank = "BANK 0"
+		}
+		fields := []string{"type=17"}
+		fields = appendSMBIOSField(fields, "loc_pfx", locPfx)
+		fields = appendSMBIOSField(fields, "bank", bank)
+		fields = appendSMBIOSField(fields, "manufacturer", identity.MemoryManufacturer)
+		fields = appendSMBIOSField(fields, "serial", identity.MemorySerial)
+		fields = appendSMBIOSField(fields, "part", identity.MemoryPartNumber)
+		if identity.MemorySpeed > 0 {
+			fields = append(fields, fmt.Sprintf("speed=%d", identity.MemorySpeed))
+		}
+		args = append(args, "-smbios", strings.Join(fields, ","))
 	}
 	return args
+}
+
+func hardenCPUArg(cpu, accel string, arch limatype.Arch, identity *guestidentity.Identity) string {
+	if arch != limatype.X8664 || identity == nil {
+		return cpu
+	}
+	baseCPU := strings.Split(cpu, ",")[0]
+	switch accel {
+	case "kvm":
+		if !strings.Contains(cpu, "hypervisor") {
+			cpu += ",-hypervisor"
+		}
+		if !strings.Contains(cpu, "kvm=") {
+			cpu += ",kvm=off"
+		}
+	case "hvf", "tcg":
+		if !strings.Contains(cpu, "hypervisor") {
+			cpu += ",-hypervisor"
+		}
+	}
+	if (baseCPU == "qemu64" || baseCPU == "max") && identity.CPUVersion != "" && !strings.Contains(cpu, "model-id=") {
+		cpu += ",model-id=" + smbiosEscape(identity.CPUVersion)
+	}
+	return cpu
+}
+
+func trimACPIOEM(s string, maxLen int) string {
+	s = strings.ReplaceAll(s, ",", "")
+	s = strings.TrimRight(s, " ")
+	if len(s) > maxLen {
+		s = s[:maxLen]
+	}
+	return s
+}
+
+func applyACPIOEMToMachineArgs(args []string, machinePropsHelp string, identity *guestidentity.Identity) []string {
+	if identity == nil || machinePropsHelp == "" {
+		return args
+	}
+	oemID := trimACPIOEM(identity.ACPIOEMID, 6)
+	tableID := trimACPIOEM(identity.ACPIOEMTableID, 8)
+	if oemID == "" && tableID == "" {
+		return args
+	}
+	hasOEMID := strings.Contains(machinePropsHelp, "x-oem-id=")
+	hasTableID := strings.Contains(machinePropsHelp, "x-oem-table-id=")
+	if !hasOEMID && !hasTableID {
+		return args
+	}
+	out := slices.Clone(args)
+	for i := 0; i+1 < len(out); i++ {
+		if out[i] != "-machine" {
+			continue
+		}
+		val := out[i+1]
+		if hasOEMID && oemID != "" && !strings.Contains(val, "x-oem-id=") {
+			val += ",x-oem-id=" + oemID
+		}
+		if hasTableID && tableID != "" && !strings.Contains(val, "x-oem-table-id=") {
+			val += ",x-oem-table-id=" + tableID
+		}
+		out[i+1] = val
+		break
+	}
+	return out
+}
+
+func bootDiskArgs(diskPath, virtioBlk, osName string, arch limatype.Arch, deviceHelp, nvmeHelp string, identity *guestidentity.Identity) []string {
+	args := []string{
+		"-drive", fmt.Sprintf("file=%s,if=none,discard=unmap,detect-zeroes=unmap,id=boot-disk", diskPath),
+	}
+	useNVMe := osName == limatype.LINUX &&
+		(arch == limatype.X8664 || arch == limatype.AARCH64) &&
+		identity != nil && identity.DiskModel != "" &&
+		strings.Contains(deviceHelp, `"nvme"`) &&
+		strings.Contains(nvmeHelp, "model=")
+	if useNVMe {
+		model := strings.ReplaceAll(identity.DiskModel, ",", "")
+		if len(model) > 40 {
+			model = model[:40]
+		}
+		dev := "nvme,drive=boot-disk,bootindex=1"
+		if identity.DiskSerial != "" {
+			dev += ",serial=" + smbiosEscape(identity.DiskSerial)
+		}
+		dev += ",model=" + model
+		return append(args, "-device", dev)
+	}
+	blkDev := fmt.Sprintf("%s,drive=boot-disk,bootindex=1", virtioBlk)
+	if identity != nil && identity.DiskSerial != "" {
+		blkDev += ",serial=" + smbiosEscape(identity.DiskSerial)
+	}
+	return append(args, "-device", blkDev)
 }
 
 func FindVirtiofsd(ctx context.Context, qemuExe string) (string, error) {

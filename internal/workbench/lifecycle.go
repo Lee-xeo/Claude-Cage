@@ -88,6 +88,7 @@ func (s *Server) startMonitors() {
 func (s *Server) beginClose() {
 	s.mu.Lock()
 	s.closing = true
+	s.recovery = networkRecovery{}
 	s.lifetimeContextLocked()
 	s.lifeCancel()
 	if s.checkCancel != nil {
@@ -140,7 +141,9 @@ func (s *Server) closeService() error {
 		s.op.Lock()
 		defer s.op.Unlock()
 		s.closeProjectShares()
+		s.hostPagesMu.Lock()
 		s.closeHostTools()
+		s.hostPagesMu.Unlock()
 		s.notifications.stopWatcher()
 		s.mu.Lock()
 		browser := s.browserControl

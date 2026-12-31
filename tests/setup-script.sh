@@ -64,16 +64,22 @@ fi
 # Exercise the real package transaction without installing on the host.
 # Standalone runs have no build revision and always execute the stage.
 eval "$(awk '/^setup_(done|finished)\(\) \{/,/^}/' "$SETUP_SH")"
-firefox_block="$(awk '/^if \[\[ "\$INSTALL_FIREFOX" == "1" \]\]/,/^fi$/' "$SETUP_SH")"
+firefox_block="$(awk '/^if \[\[ "\$INSTALL_FIREFOX" == "1"/,/^fi$/' "$SETUP_SH")"
 firefox_install="$(
+  set -e
+  source "$SELF_DIR/internal/cage/tool-versions.env"
+  source "$SELF_DIR/internal/cage/guest-tools.sh"
   INSTALL_FIREFOX=1 CLAUDE_CAGE=1
-  sudo() { :; }
+  dpkg-query() { return 1; }
+  apt-cache() { echo "  Candidate: 153.9.0esr-1~deb13u1"; }
+  cage_firefox_ready() { return 0; }
+  sudo() { cat >/dev/null; printf 'pin: %s\n' "${!#}"; }
   apt_get() { printf 'install: %s\n' "$*"; }
   cage_cache_firefox() { printf 'cache: %s\n' "$*"; }
   eval "$firefox_block"
 )"
 case "$firefox_install" in
-  *'install: install -y --no-install-recommends firefox-esr '*) pass "the browser transaction installs Firefox ESR";;
+  *'pin: /etc/apt/preferences.d/'*'install: install -y --no-install-recommends --no-remove firefox-esr '*) pass "the browser transaction installs Firefox ESR";;
   *) fail "Firefox ESR not installed: $firefox_install";;
 esac
 

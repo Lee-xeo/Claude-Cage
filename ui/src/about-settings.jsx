@@ -31,19 +31,24 @@ function RepositoryLink({ kind, onError, children }) {
   }}>{children}<ExternalLink size={13} aria-hidden="true" /></a>;
 }
 
+function checkTime(value) {
+  return new Date(value).toLocaleString(activeInterfaceLanguage());
+}
+
 function CheckResult({ label, item, source, onError }) {
   const tr = useTranslation();
   return <section className="about-result" aria-label={tr(label)}>
     <h4>{tr(label)}</h4>
     {!item ? <p className="footnote">{tr("尚未检查")}</p> : <>
       <p className={item.error ? "error-message" : "about-result-status"}>
-        {item.error
+        {item.retryAt ? tr("更新源请求受限") : item.error
           ? localizeBackendMessage(item.error, tr)
           : tr((source ? sourceMessages : releaseMessages)[item.status])}
       </p>
-      {item.retryAt && <p className="footnote">{tr("可于") + " "}{new Date(item.retryAt).toLocaleString(activeInterfaceLanguage())}{" " + tr("后重试")}</p>}
+      {item.retryAt && <p className="footnote">{tr("可于 {0} 后重试", checkTime(item.retryAt))}</p>}
+      {item.retryAt && item.lastSuccessAt && <p className="footnote">{tr("上次成功检查 {0}", checkTime(item.lastSuccessAt))}</p>}
       {source && item.commit && <p className="about-result-detail">{tr("主分支提交") + " "}<code title={item.commit}>{item.commit.slice(0, 12)}</code></p>}
-      {source && item.status === "available" && item.aheadBy > 0 && <p className="footnote">{tr("主分支新增") + " "}{item.aheadBy}{" " + tr("个提交")}</p>}
+      {source && item.status === "available" && item.aheadBy > 0 && <p className="footnote">{tr("主分支新增 {0} 个提交", item.aheadBy.toLocaleString(activeInterfaceLanguage()))}</p>}
       {!source && item.version && <p className="about-result-detail">{item.version} · {item.prerelease ? tr("预发行版") : tr("正式版")}</p>}
       <RepositoryLink kind={source ? "source" : "releases"} onError={onError}>{source ? tr("查看源码提交") : tr("查看发行说明与下载")}</RepositoryLink>
     </>}
@@ -99,7 +104,7 @@ export function AboutSettings() {
         {busy ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />}
         {busy ? tr("正在检查…") : coolingDown ? tr("等待重试") : tr("检测更新")}
       </button>
-      {result?.checkedAt && <span className="footnote">{tr("检查时间：")}{new Date(result.checkedAt).toLocaleString(activeInterfaceLanguage())}</span>}
+      {result?.checkedAt && <span className="footnote">{tr("检查时间：{0}", checkTime(result.checkedAt))}</span>}
     </div>
     <p className="footnote">{tr("优先通过主机网络与系统代理检查主分支提交和最新发行版，包含预发行版；主机连接失败时尝试 Cage 所选代理。检查后可前往发布页下载。")}</p>
     {busy && <p role="status">{tr("正在核对源码提交与发行版…")}</p>}

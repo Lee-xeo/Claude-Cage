@@ -112,6 +112,18 @@ cage agent call proxy.status
 
 `host_download:true` 明确允许主机联网下载这份订阅，仅用于订阅获取；环境不会因此获得直连回退。已有 Cage 代理时，可省略它让订阅经过现有代理。不要自动从本机浏览器、代理软件或其他 Agent 的凭据文件提取订阅。
 
+HTTPS 订阅支持在链接中指定 Basic 认证的用户名和密码。下载时只向原站发送认证头，跳转到其他主机或端口后不再发送。为便于刷新，完整链接会保存在本机受访问权限保护的代理配置文件中。请通过标准输入传入，勿写入命令行或日志。
+
+`proxy.edit` 可单独修改一个来源的节点解析。保留 `proxy.status` 返回的来源 `id`、`name` 和 `interval_hours`，按需设置 `node_dns_mode`。省略该字段时保留原设置。
+
+| 操作 | `node_dns_mode` | `node_dns` |
+| --- | --- | --- |
+| 手动指定，后续更新订阅时保留 | `custom` | 最多 4 个远程 HTTPS DoH 地址组成的数组。已有手动地址时省略数组可保留现值 |
+| 将来源当前的地址固定为手动设置 | `keep_current` | 省略。仅在 `can_keep_node_dns` 为真时使用 |
+| 移除手动设置并跟随最新来源 | `source` | 省略 |
+
+状态只列出解析服务的主机名。请通过受保护的输入文件或标准输入传递含私有路径或参数的地址。仅修改来源名称时不要把主机名当成完整地址重新提交。
+
 从本地 YAML 文件导入时，CLI 仍接收 JSON，YAML 原文放入 `content` 字段。可用 Node.js 读取私有文件并直接通过管道传入，避免将节点内容拼到命令行参数中：
 
 ```sh
@@ -194,6 +206,8 @@ cage agent call network.check --wait 5m
 ```
 
 以 `status.ready`、`vm_running` 以及 `safety` 中当前配置对应的网络检查与授权共同判断可用性；`status.network_open` 表示当前授权是否仍放行虚拟机外网，`status.network_paused` 表示用户已手动暂停联网，`proxy.status.network_open` 只说明代理本身是否就绪。外网未放行时虚拟机内的连接会被拒绝，`doctor` 会报告 `network_paused`、`network_checking` 或 `network_closed`，而不是 `environment_ready`；`cage run`、`cage shell` 和 `cage claude` 也会在 stderr 提示。网络暂停时保持用户的暂停意图，只有用户要求恢复联网才运行 `network.check`。完成首次引导使用 `initialization.set` 的 `{"action":"complete"}`，后台会再次核对环境与网络状态。
+
+当本地虚拟机的下载共享断开，且最近的检查报告在共享目录一项显示 `can_repair_share` 时，可手动执行 `cage agent call network.repair-share --wait 5m`。命令不接受目录参数，只尝试重新连接原来的下载目录，保留已有终端和其他项目。遇到占用、残留文件或路径不符时先按提示处理。手动暂停外网后，请先用 `network.check` 明确恢复联网意图。只有全部关键检查通过后才放行外网。
 
 换网络或睡眠唤醒后，后台会在需要时重新绑定物理网卡，并重新检查出口。恢复任务失败后保留待恢复状态，至少等待 15 秒再试；停止环境后不再排队恢复，手动暂停期间不会自动放行外网。最近一次保存的检查报告不能代替当前配置和当前运行实例的有效授权。
 
@@ -314,7 +328,7 @@ cage agent call settings.get --scope selected --connection 当前连接代次
 | 密码保险箱 | vault.get 列元数据；vault.change 的 action 为 save/delete/unblock/reveal；reveal 仍需 account_password，再次验证后返回真实密码；vault.browser 提供页面填充和保存。 |
 | 手机配对 | mobile.get/pair/remove；自建中继输入 admin/relay，配对结果是私密邀请码。 |
 | Tailscale 与 SSH 公钥 | tailscale.get，以及 install/connect/login/disconnect/logout/control-server/add-key/remove-key；自建控制服务器字段为 control_url（空字符串恢复官方），公钥字段为 key。 |
-| 浏览器首页 | browser.preferences.get/set；set 立即更新浏览器，失败保留旧值，长度限制与界面一致。settings.patch 单独修改首页时复用同一保存流程。 |
+| 账号浏览器与启动主页 | `browser.preferences.get` 返回当前浏览器、Chrome 是否可用以及主页。用 `browser.preferences.set` 单独提交 `browser_engine`（`firefox` 或 `chrome`）或 `browser_home_url`。切换浏览器在下次启动账号实例时生效。首页保存失败会保留旧值，`settings.patch` 单独修改首页时复用同一保存流程。 |
 | Cookie、权限、扩展、收藏 | browser.cookies/settings/extensions；favorites.get/change。Cookie 的 mode、scope、id、cookieKey 与界面相同；mode 为 set 时在 cookie 中给出 name、value、domain、path、secure、httpOnly、sameSite（Strict/Lax/None，可省略）和 expires（Unix 秒，省略为会话 Cookie），带 cookieKey 表示编辑该条。set 只写入 id 所指网站标签自身的会话和站点，规则与界面相同；partitioned 暂不支持，会被明确拒绝。value 属于敏感数据，应通过私有管道传入。 |
 | SSH 主机与部署、指纹核对、连接与切换 | 两个客户端均有 `client.hosts`、`client.hosts.create` 和 `client.disconnect`。完整版用 `client.candidate/commit/cancel` 切换，轻量端用 `client.connect` 连接。更新或删除主机用 `PUT/DELETE /api/client/hosts/主机ID`。 |
 | 已归档会话、名称、固定、账户切换 | request 访问 /api/cli/sessions 和 /api/cli/sessions/会话ID/{metadata,account,archive,restore,purge,open}。 |
@@ -356,7 +370,6 @@ cage agent request GET /api/agent/native/返回的ID --scope desktop
 | 逻辑键 | 原始字符串编码 |
 | --- | --- |
 | cage-sidebar-collapsed | `true` 或 `false` |
-| cage-browser-tab-layout | JSON 字符串，例如 `"vertical"`，在外层 JSON 中需要转义引号 |
 | cage-keyboard | `mac` / `native`，仅远端客户端；本机使用 settings.keyboard |
 | cage.audio | JSON 对象，例如 `{"muted":false,"volume":0.5}` |
 | cage-desktop-zoom | 0.75、0.9、1、1.1、1.25、1.5 |

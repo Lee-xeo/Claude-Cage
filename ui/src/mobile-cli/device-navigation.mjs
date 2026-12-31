@@ -9,3 +9,7 @@ export function deviceCommand(action, fields = {}) {
   }
   return false;
 }
+
+export function remoteDisplayActive({ visible = false, covered = false, overlayOpen = false, documentHidden = false } = {}) {
+  return Boolean(visible && !covered && !overlayOpen && !documentHidden);
+}

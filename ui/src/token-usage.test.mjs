@@ -27,6 +27,47 @@ test("calendar uses Monday columns, handles leap years and never shifts dates wi
   assert.equal(yearCalendar("2026")[0].row,3);
   assert.equal(yearCalendar("2026").at(-1).date,"2026-12-31");
 });
+test("the trend starts one day before the first recorded value, including zero, and keeps gaps through today", () => {
+  const calendar = yearCalendar("2026");
+  const days = summarizeUsage([
+    {date:"2026-12-01", cost:null},
+    {date:"2026-12-26", cost:0},
+    {date:"2026-12-28", cost:2},
+    {date:"2026-12-30", cost:5},
+    {date:"2026-12-31", cost:9},
+  ]);
+  const series = mode => usageSeries(calendar, days, "cost", mode, "2026-12-30");
+  const daily = series("daily");
+  assert.equal(daily[0].date, "2026-12-25");
+  assert.equal(daily.at(-1).date, "2026-12-30");
+  assert.deepEqual(daily.map(p => p.value), [null, 0, null, 2, null, 5]);
+  assert.deepEqual(series("cumulative").map(p => p.value), [null, 0, 0, 2, 2, 7]);
+});
+
+test("weekly trends include the previous week, skip no weeks and stop at the end of a past year", () => {
+  const days = summarizeUsage([
+    {date:"2024-12-15", input_tokens:4},
+    {date:"2024-12-23", input_tokens:7},
+    {date:"2024-12-24", input_tokens:8},
+    {date:"2025-01-01", input_tokens:30},
+  ]);
+  const weeks = usageSeries(yearCalendar("2024"), days, "total", "weekly", "2026-01-02");
+  assert.deepEqual(weeks.map(p => [p.date, p.value]), [
+    ["2024-12-02", null], ["2024-12-09", 4], ["2024-12-16", null],
+    ["2024-12-23", 15], ["2024-12-30", null],
+  ]);
+});
+
+test("an empty year keeps its full range and a single point never adds dates outside the year", () => {
+  const calendar = yearCalendar("2024");
+  const empty = usageSeries(calendar, new Map(), "total", "daily", "2026-01-02");
+  assert.equal(empty.length, 366);
+  assert.ok(empty.every(p => p.value === null));
+  const single = date => usageSeries(calendar, summarizeUsage([{date, input_tokens:5}]), "total", "daily", date);
+  assert.deepEqual(single("2024-01-01"), [{date:"2024-01-01", value:5}]);
+  assert.deepEqual(single("2024-12-31"), [{date:"2024-12-30", value:null}, {date:"2024-12-31", value:5}]);
+});
+
 test("daily gaps stay unknown, weekly sums do not overlap, cumulative sums only recorded tokens",()=>{
   const calendar=yearCalendar("2026");
   const days=summarizeUsage([{date:"2026-01-01",input_tokens:10},{date:"2026-01-03",input_tokens:30},{date:"2026-01-05",input_tokens:5}]);
@@ -73,4 +114,38 @@ test("heatmap tooltip centers above cells, clamps to container/viewport edges, f
   assert.equal(zoomed.left,126);
   assert.equal(zoomed.top,6);
   assert.equal(zoomed.arrowLeft,80);
+});
+
+test("estimate uses all five prices, filters before summing and never counts unknown costs as free", async () => {
+  const { priceUsage } = await import("./token-pricing.mjs");
+  const model = "claude-sonnet-4-5-20250929";
+  const rows = priceUsage([
+    {date:"2026-01-01",model,client:"terminal",source:"a",input_tokens:1e6,output_tokens:1e6,cache_read_input_tokens:1e6,cache_creation_input_tokens:3e6,cache_write_5m:1e6,cache_write_1h:2e6},
+    {date:"2026-01-01",model,client:"terminal",source:"b",input_tokens:1e6,cache_creation_input_tokens:400},
+    {date:"2026-01-02",model:"provider/"+model,client:"ide",input_tokens:80},
+    {date:"2026-01-03",model:"constructor",client:"ide",input_tokens:17},
+    {date:"2026-01-04",model:"free",client:"remote",input_tokens:5},
+  ], {free:{input:0,output:0,read:0,write_5m:0,write_1h:0}});
+  const days = summarizeUsage(rows);
+  assert.equal(metricValue(summarizeUsage(rows,{source:"a"}).get("2026-01-01"),"cost"),34.05);
+  assert.equal(metricValue(days.get("2026-01-01"),"total"),7000400);
+  assert.equal(days.get("2026-01-01").unpriced,400);
+  const groups = usageBreakdown(rows,{year:"2026"},"cost");
+  assert.equal(groups.find(group=>group.client==="terminal").value,37.05);
+  assert.equal(groups.find(group=>group.client==="ide").value,null);
+  assert.equal(groups.find(group=>group.client==="remote").value,0);
+  const points = mode=>usageSeries(yearCalendar("2026"),days,"cost",mode,"2026-01-04").map(point=>point.value);
+  assert.deepEqual(points("daily"),[37.05,null,null,0]);
+  assert.deepEqual(points("weekly"),[37.05]);
+  assert.deepEqual(points("cumulative"),[37.05,37.05,37.05,37.05]);
+  assert.equal(heatLevel(.03,.04),3);
+});
+
+test("Haiku tiers apply per request, manual prices replace both tiers, old ambiguous rows stay unpriced", async () => {
+  const { priceUsage } = await import("./token-pricing.mjs");
+  const model = "claude-haiku-5-5";
+  const rows = [false,true,undefined].map(over_100k=>({model,over_100k,input_tokens:1e6,requests:12}));
+  assert.deepEqual(priceUsage(rows).map(row=>row.cost),[.1,.5,null]);
+  assert.deepEqual(priceUsage(rows,{[model]:{input:2,output:1,read:.1,write_5m:3,write_1h:4}}).map(row=>row.cost),[2,2,2]);
+  assert.equal(priceUsage([{model:"claude-opus-4-6",cache_creation_input_tokens:12}])[0].cost,null);
 });

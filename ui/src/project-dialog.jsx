@@ -3,9 +3,10 @@ import React, { useEffect, useState } from "react";
 import { FolderOpen, LoaderCircle, PencilLine, Plus, Trash2 } from "lucide-react";
 import { api, native, nativeAvailable } from "./api";
 import { SafetyMessage } from "./safety-message";
+import { localizeBackendMessage } from "./backend-message.mjs";
 import { Modal } from "./views";
 import { ProjectRecovery } from "./project-recovery";
-import { projectGroups, projectName, projectSaveOpens, rememberClientProjectName } from "./workspace-state.mjs";
+import { projectFolderName, projectGroups, projectName, projectSaveOpens, rememberClientProjectName } from "./workspace-state.mjs";
 import { getClientContext, isRemoteClient } from "./client-context.mjs";
 import { useTranslation } from "./interface-language.mjs";
 
@@ -78,7 +79,7 @@ export function ProjectDialog({
     finally { setSubmitting(false); }
   };
   const projectList = [...new Set([...projects, ...shares.map((s) => s.guest_path)])].filter(project => !removed.includes(project));
-  const displayName = value => projectName(value, groups);
+  const displayName = value => projectName(value, groups, tr);
   const draftFolders = [...new Set([...folders, ...(path.trim() ? [path.trim()] : [])])];
   const appendFolder = value => {
     const folder = value.trim();
@@ -110,6 +111,12 @@ export function ProjectDialog({
     } catch (e) { setError(e.message); }
     finally { setSubmitting(false); }
   };
+  const removalNotice = target => (
+    <>
+      <p>{tr("移除“{0}”将解除所有绑定文件夹的共享。原文件和会话历史保留，重新添加相同目录后可继续使用历史。", displayName(target))}</p>
+      <p className="field-help">{tr("请先保存文件，并关闭此项目的终端、运行中会话和编辑器。移除当前项目后选中剩余项目；移除最后一个项目后，可重新添加文件夹。")}</p>
+    </>
+  );
   if (directRemoveTarget) {
     return (
       <Modal
@@ -118,7 +125,7 @@ export function ProjectDialog({
         footer={
           <>
             <span className="save-note">
-              {busy ? submitting ? tr("正在移除项目…") : status.job?.message : tr("会话历史保留")}
+              {busy ? submitting ? tr("正在移除项目…") : localizeBackendMessage(status.job?.message, tr) : tr("会话历史保留")}
             </span>
             <button disabled={busy} onClick={onClose}>
               {tr("取消")}
@@ -136,8 +143,7 @@ export function ProjectDialog({
         }
       >
         <div className="modal-body project-form">
-          <p>{tr("移除“")}{displayName(directRemoveTarget)}{tr("”将解除所有绑定文件夹的共享。原文件和会话历史保留，重新添加相同目录后可继续使用历史。")}</p>
-          <p className="field-help">{tr("请先保存文件，并关闭此项目的终端、运行中会话和编辑器。移除当前项目后选中剩余项目；移除最后一个项目后，可重新添加文件夹。")}</p>
+          {removalNotice(directRemoveTarget)}
           {error && (
             <div className="error-message" role="alert">
               <SafetyMessage message={error} />
@@ -214,7 +220,7 @@ export function ProjectDialog({
         <>
           <span className="save-note">
             {busy
-              ? submitting ? removeTarget ? tr("正在移除项目…") : tr("正在连接项目…") : status.job?.message
+              ? submitting ? removeTarget ? tr("正在移除项目…") : tr("正在连接项目…") : localizeBackendMessage(status.job?.message, tr)
               : adding ? editing ? tr("会话历史保留") : tr("首个文件夹为默认目录") : tr("使用已授权的 Cage 项目")}
           </span>
           <button disabled={busy} onClick={onClose}>
@@ -247,7 +253,7 @@ export function ProjectDialog({
             <FolderOpen size={16} />{tr("共享本机项目…")}
           </button>
           {sharing && <fieldset className="project-picker-list project-permissions" disabled={busy}>
-            <legend>{tr("共享给")}{context.name || tr("当前云端 Cage")}</legend>
+            <legend>{context.name ? tr("共享给{0}", context.name) : tr("共享给当前云端 Cage")}</legend>
             <p className="field-help">{tr("云端按需读取项目。目录外访问和链接受限，断开连接后共享结束。")}</p>
             <label><input type="checkbox" checked={writeAccess} onChange={(e) => setWriteAccess(e.target.checked)} />{tr("允许云端修改和删除本机项目文件")}</label>
             <button type="button" onClick={share}>{tr("选择本机文件夹…")}</button>
@@ -277,10 +283,9 @@ export function ProjectDialog({
               </div>;
             })}
           </fieldset>
-          {selectedShare && <button type="button" disabled={submitting} onClick={() => revoke(selectedShare)}>{tr("停止共享本机项目（")}{selectedShare.readonly ? tr("只读") : tr("读写")}）</button>}
+          {selectedShare && <button type="button" disabled={submitting} onClick={() => revoke(selectedShare)}>{tr("停止共享本机项目（{0}）", selectedShare.readonly ? tr("只读") : tr("读写"))}</button>}
           {removeTarget && <section className="project-remove-confirm" aria-label={tr("确认移除项目")}>
-            <p>{tr("移除“")}{displayName(removeTarget)}{tr("”将解除所有绑定文件夹的共享。原文件和会话历史保留，重新添加相同目录后可继续使用历史。")}</p>
-            <p className="field-help">{tr("请先保存文件，并关闭此项目的终端、运行中会话和编辑器。移除当前项目后选中剩余项目；移除最后一个项目后，可重新添加文件夹。")}</p>
+            {removalNotice(removeTarget)}
             <div className="project-remove-actions">
               <button type="button" disabled={busy} onClick={() => { setRemoveTarget(""); setError(""); }}>{tr("取消移除")}</button>
               <button type="button" className="primary danger" disabled={busy} onClick={remove}>{tr("确认移除项目")}</button>
@@ -294,11 +299,16 @@ export function ProjectDialog({
           <input id="project-name" autoFocus value={name} maxLength={100} onChange={event => setName(event.target.value)} placeholder={tr("例如：课程系统")} disabled={busy} />
           <label>{tr("源文件夹")}</label>
           {folders.length > 0 && <ul className="project-folder-list" aria-label={tr("已绑定文件夹")}>
-            {folders.map((folder, index) => <li key={folder}>
-              <FolderOpen size={16} aria-hidden="true" /><span><strong>{projectName(folder)}</strong><small>{folder}</small></span>
-              {index === 0 && <small className="project-folder-default">{tr("默认")}</small>}
-              <button type="button" disabled={busy || folder === editing} aria-label={tr("移除文件夹 {0}", (projectName(folder)))} title={folder === editing ? tr("默认文件夹用于关联会话历史，需保留") : tr("解除文件夹绑定")} onClick={() => setFolders(previous => previous.filter(value => value !== folder))}>{tr("移除")}</button>
-            </li>)}
+            {folders.map((folder, index) => {
+              const label = projectFolderName(folder, folders, tr);
+              return <li key={folder}>
+                <FolderOpen size={16} aria-hidden="true" /><span><strong>{label}</strong><small>{folder}</small></span>
+                {index === 0 && <small className="project-folder-default">{tr("默认")}</small>}
+                <button type="button" disabled={busy || folder === editing} aria-label={tr("移除文件夹 {0}", label)}
+                  title={folder === editing ? tr("默认文件夹用于关联会话历史，需保留") : tr("解除文件夹绑定")}
+                  onClick={() => setFolders(previous => previous.filter(value => value !== folder))}>{tr("移除")}</button>
+              </li>;
+            })}
           </ul>}
           <label htmlFor="project-path">{tr("添加文件夹")}</label>
           <div className="folder-input">
@@ -331,7 +341,8 @@ export function ProjectDialog({
             <button type="button" disabled={browsing || !directories.selectable} onClick={() => { appendFolder(directories.path); setDirectories(null); }}>{tr("选择此云端文件夹")}</button>
           </section>}
         </>}
-        {adding && <p className="field-help">{tr("Claude 从默认文件夹启动，并可读写其余绑定文件夹。修改绑定后，新建或重新打开会话生效。")}{editing && tr("默认文件夹用于关联会话历史，需保留。解绑前请关闭项目的终端、运行中会话和编辑器。")}</p>}
+        {adding && <p className="field-help">{tr("Claude 从默认文件夹启动，并可读写其余绑定文件夹。修改绑定后，新建或重新打开会话生效。")}</p>}
+        {adding && editing && <p className="field-help">{tr("默认文件夹用于关联会话历史，需保留。解绑前请关闭项目的终端、运行中会话和编辑器。")}</p>}
         <p className="field-help project-picker-note">
           <span>{remote ? tr("云端项目保存在服务器上。") : tr("绑定文件夹中的改动会直接写入本机。")}</span>
           <span>{tr("所有项目共用 Cage 环境，已有终端和网页会保持运行。")}</span>

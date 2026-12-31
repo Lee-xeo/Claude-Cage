@@ -3,6 +3,7 @@ export function isSafetyCheckMessage(message) {
 }
 
 const waitLabels = {
+  static_ip: "等待绑定的静态 IP 恢复",
   guest_memory: "等待客机内存缓解",
   host_memory: "等待主机内存缓解",
   both_memory: "等待客机和主机内存缓解",
@@ -34,6 +35,12 @@ export function networkState(status, now = Date.now()) {
   return { mode: "unknown", label: "外网状态待确认" };
 }
 
+export function canRepairShare(status) {
+  return Boolean(status?.ready && !status.network_paused && networkState(status).mode === "closed" &&
+    status.safety?.report?.checks?.some(check =>
+      check.id === "filesystem_boundary" && check.state === "failed" && check.can_repair_share === true));
+}
+
 export function networkLabel(network, tr) {
   return network.dnsUnavailable
     ? `${tr("加密 DNS")} · ${tr(network.label)}`
@@ -51,12 +58,19 @@ export function canonicalExitPolicy(value = {}) {
   };
 }
 
-export function reportForSharing(report) {
+// Only the copy for the clipboard is localized. Keep raw report data,
+// diagnostics, state tokens and the list of exported fields unchanged.
+export function reportForSharing(report, display = text => text) {
   return {
     policy: report.policy,
     created_at: report.created_at,
-    checks: report.checks,
-    scope: "采样与运行时策略检查；不代表平台账号资格或完整虚拟化审计",
+    checks: report.checks.map(check => ({
+      ...check,
+      title: display(check.title),
+      evidence: display(check.evidence),
+      ...(check.remedy && { remedy: display(check.remedy) }),
+    })),
+    scope: display("采样与运行时策略检查；不代表平台账号资格或完整虚拟化审计"),
   };
 }
 

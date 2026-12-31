@@ -191,6 +191,92 @@ func TestBrowserClientLogsControllerAuthSeparately(t *testing.T) {
 	}
 }
 
+func TestBrowserDownloadSourceFailureReachesWorkbench(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("cross-language browser controller check needs Node.js")
+	}
+	// Exercise the actual download manager and pass its errors through the
+	// browser client and HTTP handler. A path-bearing I/O error must stay local.
+	data, err := exec.CommandContext(t.Context(), node, "--input-type=module", "-e", `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { randomUUID } from "node:crypto";
+import { DownloadManager } from "../cage/browser-downloads.mjs";
+import { backendMessageKeys } from "../../ui/src/backend-message.mjs";
+const downloads = new DownloadManager({directory: process.argv[1]});
+const id = randomUUID();
+downloads.begin(id, "report.txt");
+fs.lstatSync = () => { throw Object.assign(new Error("EIO: /home/private-file"), {code:"EIO"}); };
+syncBuiltinESMExports();
+downloads.progress({guid: id, state: "completed"});
+const errors = {};
+for (const action of ["retry", "discard"]) {
+  try { downloads[action](id); }
+  catch (error) {
+    if (!backendMessageKeys.includes(error.message)) throw error;
+    errors["/download-" + action] = {error: error.message};
+  }
+}
+console.log(JSON.stringify(errors));`, t.TempDir()).CombinedOutput()
+	if err != nil {
+		t.Fatalf("download manager: %v: %s", err, data)
+	}
+	var replies map[string]json.RawMessage
+	if err := json.Unmarshal(data, &replies); err != nil {
+		t.Fatal(err)
+	}
+	s := testServer(t)
+	s.ready = true
+	s.browserControl = browserClientForTest(t, s, browserTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(string(replies[r.URL.Path])))}, nil
+	}))
+	for _, action := range []string{"download-retry", "download-discard"} {
+		w := request(s, http.MethodPost, "/api/browser/"+action, s.origin, `{"id":"download-id"}`, true)
+		if w.Code != http.StatusBadGateway || strings.TrimSpace(w.Body.String()) != "文件已移动、删除或暂时无法读取" {
+			t.Errorf("%s returned %d %q", action, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestBrowserClientDownloadSourceMessage(t *testing.T) {
+	profile := t.TempDir()
+	previous := diagnostics.Default()
+	diagnostics.SetDefault(diagnostics.New(profile))
+	t.Cleanup(func() { diagnostics.SetDefault(previous) })
+	const message = "文件已移动、删除或暂时无法读取"
+	for _, tc := range []struct {
+		method, path string
+		status       int
+		reason       string
+		wantMessage  bool
+	}{
+		{"POST", "/download-retry", 400, message, true},
+		{"POST", "/download-discard", 400, message, true},
+		{"GET", "/download-retry", 400, message, false},
+		{"POST", "/new", 400, message, false},
+		{"POST", "/download-retry", 503, message, false},
+		{"POST", "/download-discard", 400, message + ": /home/private-file", false},
+	} {
+		client := browserClientForTest(t, &Server{}, browserTransport(func(*http.Request) (*http.Response, error) {
+			data, _ := json.Marshal(map[string]string{"error": tc.reason})
+			return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+		}))
+		_, err := client.request(t.Context(), "token", tc.method, tc.path, nil)
+		want := browserServiceStatusFailure(tc.path, tc.status).Error()
+		if tc.wantMessage {
+			want = message
+		}
+		if err == nil || err.Error() != want {
+			t.Errorf("%s %s status %d: got %v, want %q", tc.method, tc.path, tc.status, err, want)
+		}
+	}
+	log, err := os.ReadFile(filepath.Join(profile, "logs", "events.jsonl"))
+	if err != nil || strings.Contains(string(log), "private-file") {
+		t.Fatalf("download error log unavailable or contains a private path: %v", err)
+	}
+}
+
 func TestBrowserClientLogsAllowlistedReasonOnly(t *testing.T) {
 	profile := t.TempDir()
 	previous := diagnostics.Default()

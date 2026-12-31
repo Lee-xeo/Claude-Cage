@@ -7,7 +7,8 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
 const collector=fileURLToPath(new URL('./bundle-qemu-sources.sh',import.meta.url));
-test('source collector includes pinned firmware and authenticated package sources with a complete manifest',async t=>{
+for (const partial of [false, true]) {
+test(partial ? 'source collector excludes failed downloads when a different archive format succeeds' : 'source collector includes pinned firmware and authenticated package sources with a complete manifest',async t=>{
  const root=await mkdtemp(join(tmpdir(),'cage-qemu-source-test-'));t.after(()=>rm(root,{recursive:true,force:true}));
  const repository=join(root,'repository'),runtime=join(root,'runtime'),bin=join(root,'bin'),artifact=join(root,'bundle.tar.gz'),keyring=join(root,'installed-keyring');
  for(const path of [bin,runtime,keyring,join(repository,'packaging/windows'),join(repository,'scripts'),join(repository,'patches/qemu')])await mkdir(path,{recursive:true});
@@ -26,14 +27,16 @@ test('source collector includes pinned firmware and authenticated package source
  if [[ "$*" == *rev-parse* ]];then printf '${sha}\\n';fi
  if [[ "$*" == *'submodule update'* ]];then for ((i=1;i<=$#;i++));do if [[ "\${!i}" == -C ]];then j=$((i+1));q="\${!j}";fi;done;mkdir -p "$q/roms/seabios";echo 'firmware code' > "$q/roms/seabios/code.c";echo 'gitdir: private' > "$q/roms/seabios/.git";fi
  if [[ "$*" == *'submodule status'* ]];then printf ' ${sha} roms/seabios\\n';fi`);
- await command('curl',`while [[ $# -gt 0 ]];do if [[ "$1" == -o ]];then shift;destination=$1;fi;shift;done;printf '${content.replaceAll('\n','\\n')}' > "$destination"`);
+ await command('curl',`while [[ $# -gt 0 ]];do if [[ "$1" == -o ]];then shift;destination=$1;fi;shift;done ; if [[ "\${SOURCE_TEST_PARTIAL:-}" == yes && "$destination" == *.src.tar.zst ]]; then printf 'interrupted download' > "$destination"; exit 18; fi; printf '${content.replaceAll('\n','\\n')}' > "$destination"`);
  await command('pacman-key','[[ "$1" == --gpgdir && "$3" == --verify && "$2" != "$SOURCE_TEST_KEYRING" ]]; [[ $(cat "$2/pubring.gpg") == pubring.gpg && $(cat "$2/trustdb.gpg") == trustdb.gpg ]]; [[ ! -e "$2/private-keys-must-not-copy" ]]; grep -qx lock-never "$2/gpg.conf"; printf "%s\\n" "$*" >> "$SOURCE_TEST_VERIFICATIONS"');
- execFileSync('bash',[collector,repository,runtime,artifact],{env:{...process.env,PATH:bin+':'+process.env.PATH,CAGE_NODE:process.execPath,SOURCE_TEST_KEYRING:keyring,SOURCE_TEST_VERIFICATIONS:join(root,'verified')},stdio:'pipe'});
+ execFileSync('bash',[collector,repository,runtime,artifact],{env:{...process.env,PATH:bin+':'+process.env.PATH,CAGE_NODE:process.execPath,SOURCE_TEST_KEYRING:keyring,SOURCE_TEST_VERIFICATIONS:join(root,'verified'),SOURCE_TEST_PARTIAL:partial?'yes':'no'},stdio:'pipe'});
  assert.deepEqual((await readdir(keyring)).sort(),['private-keys-must-not-copy','pubring.gpg','trustdb.gpg']);
  const listing=execFileSync('tar',['-tzf',artifact],{encoding:'utf8'});
- for(const path of ['source/firmware-revisions.txt','source/qemu/roms/seabios/code.c','source/packages/mingw-w64-fixture-1.2.3-1.src.tar.zst','source/cage/patches/fixture.patch','source/SHA256SUMS'])assert.ok(listing.includes(path),path);
+ for(const path of ['source/firmware-revisions.txt','source/qemu/roms/seabios/code.c','source/packages/mingw-w64-fixture-1.2.3-1.src.tar.'+(partial?'xz':'zst'),'source/cage/patches/fixture.patch','source/SHA256SUMS'])assert.ok(listing.includes(path),path);
  assert.ok(!listing.includes('/.git'));
+ if(partial) assert.ok(!listing.includes('source/packages/mingw-w64-fixture-1.2.3-1.src.tar.zst'), 'failed archive must not enter the manifest or bundle');
  assert.ok((await readFile(join(root,'verified'),'utf8')).includes('--verify'));
  const extract=join(root,'extracted');await mkdir(extract);execFileSync('tar',['-xzf',artifact,'-C',extract]);
  execFileSync('shasum',['-a','256','-c','SHA256SUMS'],{cwd:join(extract,'source'),stdio:'pipe'});
 });
+}

@@ -116,7 +116,7 @@ func TestVenusIsOptInForLinux(t *testing.T) {
 	for _, tc := range []struct {
 		backend string
 		virgl   bool
-	}{{"", false}, {"default", false}, {"virgl", true}} {
+	}{{"", false}, {"default", false}, {"virgl", true}, {"host-gpu", true}} {
 		other, err := New(Options{GPUBackend: tc.backend})
 		if err != nil {
 			t.Fatal(err)

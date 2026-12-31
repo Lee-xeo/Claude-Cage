@@ -42,9 +42,10 @@ sudo install -d -o cage-browser -g cage-browser -m 0700 /home/cage-browser/.vnc
 cat "$HOME/.config/workbench/browser-password" | sudo -u cage-browser sh -c 'umask 077; tigervncpasswd -f > "$HOME/.vnc/passwd"'
 sudo systemctl stop browser-session || true
 # Upgrade existing disks in place without changing personal profiles.
-if [[ ! -x /usr/bin/firefox-esr ]]; then
+cage_pin_firefox
+if ! cage_firefox_ready; then
   cage_apt_get update
-  cage_apt_get install -y --no-install-recommends --no-remove firefox-esr
+  cage_install_firefox cage_apt_get
 fi
 # Publish per-VM control credentials for the browser process and SSH owner only.
 sudo env CAGE_DISPLAY_SCALE="${CAGE_DISPLAY_SCALE:-2}" CAGE_WORKSPACE="$PWD" CAGE_USER_HOME="$HOME" python3 - <<'PYCONTROL'

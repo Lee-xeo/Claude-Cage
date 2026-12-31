@@ -39,13 +39,14 @@ const saved = async () => {
     .filter({ hasText: /更改自动保存|已同步 Codex 外观/ })
     .waitFor();
 };
+const light = () => page.getByRole("region", { name: "浅色主题", exact: true });
+const lightColor = name => light().getByRole("textbox", { name: `浅色主题的${name}`, exact: true });
 const edit = async (label, value) => {
-  const input = page.getByLabel(label, { exact: true });
+  const input = lightColor(label);
   await input.fill(value);
   await input.press("Enter");
   await saved();
 };
-const light = () => page.getByRole("region", { name: "浅色主题", exact: true });
 const color = (key) =>
   page.evaluate(
     (key) => getComputedStyle(document.documentElement).getPropertyValue(key),
@@ -61,32 +62,32 @@ try {
   await page.emulateMedia({ colorScheme: "light" });
   await open();
   await shot("themes-light");
-  await edit("浅色主题背景", "#fdf6e3");
+  await edit("背景", "#fdf6e3");
   await light().getByRole("button", { name: "自定义", exact: true }).click();
   await light().getByText("界面与层级", { exact: true }).click();
-  await edit("浅色主题面板背景", "#e8dec3");
+  await edit("面板背景", "#e8dec3");
   assert.equal(await color("--chrome"), "#e8dec3");
   await light().getByText("按钮与交互", { exact: true }).click();
-  await edit("浅色主题主按钮背景", "#426b52");
-  await edit("浅色主题主按钮文字", "#ffffff");
+  await edit("主按钮背景", "#426b52");
+  await edit("主按钮文字", "#ffffff");
   assert.equal(await color("--button"), "#426b52");
   await light().getByText("终端", { exact: true }).click();
-  await edit("浅色主题终端背景", "#101820");
+  await edit("终端背景", "#101820");
   await light().getByText("终端 ANSI 配色", { exact: true }).click();
-  await edit("浅色主题终端红色", "#f08080");
+  await edit("终端红色", "#f08080");
   await shot("themes-colors");
   const originalChrome = state.appearance.lightTheme.colors.chrome;
-  await page.getByLabel("浅色主题面板背景", { exact: true }).fill("#oops");
-  await page.getByLabel("浅色主题面板背景", { exact: true }).press("Tab");
+  await lightColor("面板背景").fill("#oops");
+  await lightColor("面板背景").press("Tab");
   assert.equal(state.appearance.lightTheme.colors.chrome, originalChrome);
-  await page.getByLabel("浅色主题面板背景", { exact: true }).press("Escape");
+  await lightColor("面板背景").press("Escape");
   checks.push("基础色和元素色即时生效、终端和 ANSI 独立覆盖、无效 HEX 不提交");
   await page.getByLabel("主题名称", { exact: true }).fill("森林日光");
   await page.getByRole("button", { name: "另存为主题", exact: true }).click();
   await page.getByRole("status").filter({ hasText: "主题已保存" }).waitFor();
   assert.equal(state.appearance.customThemes.length, 1);
   const savedTheme = structuredClone(state.appearance.customThemes[0]);
-  await edit("浅色主题背景", "#eeeeee");
+  await edit("背景", "#eeeeee");
   await page
     .getByRole("button", { name: "恢复已保存配色", exact: true })
     .click();
@@ -132,7 +133,7 @@ try {
     "命名保存、切换还原、原生导出内容、同名导入不覆盖、取消和无效文件保留设置",
   );
   const second = state.appearance.customThemes[1];
-  await edit("浅色主题背景", "#f5efdd");
+  await edit("背景", "#f5efdd");
   await page.getByLabel("主题名称", { exact: true }).fill("森林日光 II");
   await page.getByRole("button", { name: "更新此主题", exact: true }).click();
   await page.getByRole("status").filter({ hasText: "主题已保存" }).waitFor();
@@ -140,8 +141,8 @@ try {
   assert.equal(state.appearance.customThemes[1].name, "森林日光 II");
   assert.equal(state.appearance.customThemes[0].name, "森林日光");
   state.failAppearance = true;
-  await page.getByLabel("浅色主题背景", { exact: true }).fill("#fafafa");
-  await page.getByLabel("浅色主题背景", { exact: true }).press("Enter");
+  await lightColor("背景").fill("#fafafa");
+  await lightColor("背景").press("Enter");
   await page
     .getByRole("alert")
     .filter({ hasText: "外观设置未能保存" })
@@ -155,14 +156,14 @@ try {
   await open();
   assert.equal(state.appearance.customThemes.length, 2);
   assert.equal(
-    await page.getByLabel("浅色主题背景", { exact: true }).inputValue(),
+    await lightColor("背景").inputValue(),
     "#fafafa",
   );
   await chooseInline(page
     .getByLabel("已保存的主题", { exact: true }), second.id);
   await saved();
   assert.equal(
-    await page.getByLabel("浅色主题背景", { exact: true }).inputValue(),
+    await lightColor("背景").inputValue(),
     "#f5efdd",
   );
   // Codex sync must preserve the user's library.
@@ -216,7 +217,7 @@ try {
   );
   await light().getByRole("button", { name: "自定义", exact: true }).click();
   await light().getByText("界面与层级", { exact: true }).click();
-  const row = page.getByLabel("浅色主题面板背景", { exact: true });
+  const row = lightColor("面板背景");
   await row.scrollIntoViewIfNeeded();
   await shot("themes-minimum-colors");
   const bounds = await row.boundingBox();
@@ -239,20 +240,27 @@ try {
     ),
   );
   await shot("themes-terminal");
+  const terminal = page.locator(".terminal-host:not([aria-hidden])");
+  await terminal.waitFor();
+  const ids = state.terminals.map(tab => tab.id);
   const connections = state.terminalConnections;
   await open();
   await light().getByRole("button", { name: "自定义", exact: true }).click();
   await light().getByText("终端", { exact: true }).click();
-  await edit("浅色主题终端背景", "#202830");
+  await edit("终端背景", "#202830");
   await page.getByRole("button", { name: "返回工作台", exact: true }).click();
   await page.waitForFunction(() =>
     [...document.querySelectorAll(".xterm-scrollable-element")].some(
       (el) => getComputedStyle(el).backgroundColor === "rgb(32, 40, 48)",
     ),
   );
-  assert.equal(state.terminalConnections, connections);
+  // Settings hides the terminal and parks its stream. Returning attaches
+  // once to the same session, as in appearance-smoke.mjs.
+  await terminal.waitFor();
+  assert.deepEqual(state.terminals.map(tab => tab.id), ids);
+  assert.equal(state.terminalConnections, connections + 1);
   checks.push(
-    "浏览器文件上传与下载往返、浅深色与 820px 无溢出、已有终端实时改色且不重连",
+    "浏览器文件上传与下载往返、浅深色与 820px 无溢出、已有终端实时改色并接回原会话",
   );
   assert.deepEqual(errors, []);
   assert.ok(

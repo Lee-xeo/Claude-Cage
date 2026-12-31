@@ -32,6 +32,7 @@ internal sealed class MainWindow : Form
     private readonly ToolStripMenuItem completeUpdateTrayItem;
     private readonly AppUpdater updater;
     private int expectedPort;
+    private string appTitle = "Cage";
     private bool controllerNeedsUpdate, allowQuit, bootstrapping, initializing, webFailed, quitProbeInFlight, pickerOpen;
     private bool? lastPublishedVisible, lastPublishedFocused;
     private bool completingSmoke;
@@ -535,6 +536,9 @@ internal sealed class MainWindow : Form
                 DisplayError(data.Text("message"));
                 return;
             }
+            var cloneName = data.Text("clone_name");
+            appTitle = string.IsNullOrEmpty(cloneName) ? "Cage" : "Cage · " + cloneName;
+            tray.Text = appTitle;
             controllerNeedsUpdate = data.Text("status") != "ready";
             if (data.Text("status") == "upgrade_pending")
             {
@@ -542,7 +546,7 @@ internal sealed class MainWindow : Form
             }
             var entry = UpdatePolicy.Entry(data.Text("url")); expectedPort = entry.Port;
             smokePhase = "loading_workbench";
-            Text = controllerNeedsUpdate ? InterfaceLanguage.Text("Cage（更新待完成）") : "Cage";
+            Text = controllerNeedsUpdate ? InterfaceLanguage.Text("Cage（更新待完成）") : appTitle;
             web.CoreWebView2.Navigate(entry.AbsoluteUri);
         }
         catch (OperationCanceledException) { if (!lifetime.IsCancellationRequested) Error(InterfaceLanguage.Text("启动工作台失败：等待本机后台响应超时。请点击“重试连接”；仍失败时请保留此提示并反馈给维护者。")); }
@@ -693,7 +697,7 @@ internal sealed class MainWindow : Form
                     using (var picker = new FolderBrowserDialog { Description = InterfaceLanguage.Text(request.Text("purpose") == "environmentStorage" ? "请选择用于保存镜像和虚拟磁盘的空文件夹。" : "仅此文件夹会与 Cage 共享。请选择具体项目。"), UseDescriptionForTitle = true, ShowNewFolderButton = true })
                         result = ShowPickerDialog(picker) == DialogResult.OK ? picker.SelectedPath : "";
                     break;
-                case "clipboardRead": result = SharedClipboard.WithRetry(() => Clipboard.ContainsText() ? Clipboard.GetText() : ""); break;
+                case "clipboardRead": result = await SharedClipboard.ReadOnSta(Clipboard.GetText, lifetime.Token); break;
                 case "clipboardRevision": result = SharedClipboard.Revision; break;
                 case "clipboardSyncCancel": SharedClipboard.Cancel(); result = true; break;
                 case "clipboardSyncRead": result = await SharedClipboard.Read(request, lifetime.Token); break;
@@ -734,17 +738,11 @@ internal sealed class MainWindow : Form
                     result = response.Data; break;
                 }
                 case "clipboardReadContent":
-                    if (SharedClipboard.WithRetry(Clipboard.ContainsFileDropList)) result = RememberFiles(SharedClipboard.WithRetry(() => Clipboard.GetFileDropList().Cast<string>().ToArray()));
-                    else if (SharedClipboard.RichText(SharedClipboard.WithRetry(Clipboard.GetDataObject)) is { } copiedText) result = new { text = copiedText };
-                    else if (SharedClipboard.ReadPngBytes() is { } pngBytes)
-                    {
-                        if (pngBytes.Length > 20 * 1024 * 1024) throw new InvalidDataException("图片不能超过 20 MB");
-                        using var pngStream = new MemoryStream(pngBytes);
-                        using var clipboardImage = Image.FromStream(pngStream);
-                        if ((long)clipboardImage.Width * clipboardImage.Height > 40_000_000) throw new InvalidDataException("图片不能超过 4000 万像素");
-                        result = new { png = Convert.ToBase64String(pngBytes) };
-                    }
-                    else result = new { text = SharedClipboard.WithRetry(() => Clipboard.ContainsText() ? Clipboard.GetText() : "") };
+                    var selection = await SharedClipboard.ReadContent(Clipboard.GetDataObject, lifetime.Token)
+                        ?? throw new IOException("剪贴板尚未同步，请重新复制后重试");
+                    if (selection.Files is { } selectedFiles) result = RememberFiles(selectedFiles);
+                    else if (selection.Png is { } png) result = new { png };
+                    else result = new { text = selection.Text };
                     break;
                 case "appReference":
                     var appReference = request.Text("kind") switch {
@@ -782,7 +780,7 @@ internal sealed class MainWindow : Form
                     retry.Text = InterfaceLanguage.Text("重试连接");
                     existing.Text = InterfaceLanguage.Text("打开现有环境保存文件");
                     complete.Text = InterfaceLanguage.Text("保存后停止环境并完成更新");
-                    Text = controllerNeedsUpdate ? InterfaceLanguage.Text("Cage（更新待完成）") : "Cage";
+                    Text = controllerNeedsUpdate ? InterfaceLanguage.Text("Cage（更新待完成）") : appTitle;
                     result = true; break;
                 case "appearance":
                     var mode = request.Text("mode"); var background = request.Text("background");

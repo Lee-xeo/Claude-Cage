@@ -59,7 +59,8 @@ func parseHardwareCatalog(input io.Reader) (*hardwareCatalog, error) {
 			return nil, errors.New("invalid hardware model or hostname prefix")
 		}
 		switch profile.vendor {
-		case "Dell", "HP", "Lenovo", "ASRock":
+		case "Dell", "HP", "Lenovo", "ASRock",
+			"ASUS", "Acer", "MSI", "Gigabyte", "Framework", "System76", "Samsung", "LG", "Razer":
 		default:
 			return nil, errors.New("unknown hardware catalog vendor")
 		}

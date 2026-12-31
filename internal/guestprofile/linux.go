@@ -46,9 +46,10 @@ func (p *Profile) Linux(script string) string {
 	script = strings.ReplaceAll(script, "audio-input null_input", "audio-input "+p.AudioInputName())
 	script = strings.ReplaceAll(script, "2880x1800", fmt.Sprintf("%dx%d", p.DisplayWidth, p.DisplayHeight))
 	script = strings.ReplaceAll(script, "--window-size=1440,900", fmt.Sprintf("--window-size=%d,%d", p.BrowserWidth, p.BrowserHeight))
-	if p.GPUBackend == "virgl" {
+	if p.GPUBackend == "virgl" || p.GPUBackend == "host-gpu" {
 		script = strings.ReplaceAll(script, "/usr/bin/Xtigervnc :77 -geometry ", "/usr/bin/Xtigervnc :77 -rendernode /dev/dri/renderD128 -geometry ")
 		script = strings.ReplaceAll(script, `Xtigervnc "$DISPLAY" -geometry `, `Xtigervnc "$DISPLAY" -rendernode /dev/dri/renderD128 -geometry `)
+		script = strings.ReplaceAll(script, `Xtigervnc -displayfd 3 3>"$XDG_RUNTIME_DIR/display" -geometry `, `Xtigervnc -displayfd 3 3>"$XDG_RUNTIME_DIR/display" -rendernode /dev/dri/renderD128 -geometry `)
 		// Dependencies and both accounts must exist before checking DRI3.
 		marker := "# New website passwords belong to the host vault. Keep existing browser data."
 		if !strings.Contains(script, "# CAGE_VIRGL_SETUP") {

@@ -1,16 +1,35 @@
-# Carries MCP messages between stdin/stdout and an HTTP MCP server, for
-# clients that can only start a server as a local program.
-# Usage: relay.py <endpoint.json>, a file holding {"url": ..., "headers": {...}}.
+# Carries MCP messages between stdin/stdout and an HTTP or Unix-socket MCP
+# server, for clients that start a server as a local program.
+# Usage: relay.py <endpoint.json>, holding {"url": ..., "headers": {...}} or
+# {"socket": ..., "headers": {...}}.
+import http.client
 import json
+import os
+import socket
 import sys
 import threading
 import urllib.error
 import urllib.request
 
 
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, timeout=None):
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = socket_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if self.timeout is not None:
+            sock.settimeout(self.timeout)
+        sock.connect(self.socket_path)
+        self.sock = sock
+
+
 class Relay:
     def __init__(self, endpoint, output):
-        self.url = endpoint["url"]
+        self.url = endpoint.get("url")
+        raw_socket = endpoint.get("socket")
+        self.socket_path = os.path.expanduser(os.path.expandvars(raw_socket)) if raw_socket else None
         self.headers = dict(endpoint.get("headers") or {})
         self.output = output
         self.lock = threading.Lock()
@@ -30,18 +49,36 @@ class Relay:
             headers["Mcp-Session-Id"] = self.session
         if self.version:
             headers["MCP-Protocol-Version"] = self.version
-        request = urllib.request.Request(self.url, json.dumps(message).encode(), headers, method="POST")
+        payload = json.dumps(message).encode()
         try:
             # A tool call may run for a long time; the server ends it.
-            with urllib.request.urlopen(request, timeout=None) as response:
-                self.session = response.headers.get("Mcp-Session-Id") or self.session
-                kind = (response.headers.get("Content-Type") or "").split(";")[0].strip()
-                if kind == "text/event-stream":
-                    for reply in events(response):
-                        self.deliver(reply)
-                elif kind == "application/json":
-                    self.deliver(json.loads(response.read()))
-        except (urllib.error.URLError, OSError, ValueError) as error:
+            if self.socket_path:
+                conn = UnixHTTPConnection(self.socket_path, timeout=None)
+                try:
+                    conn.request("POST", "/", body=payload, headers=headers)
+                    response = conn.getresponse()
+                    if response.status >= 400:
+                        raise urllib.error.HTTPError("unix://localhost/", response.status, response.reason, response.headers, None)
+                    self.session = response.getheader("Mcp-Session-Id") or self.session
+                    kind = (response.getheader("Content-Type") or "").split(";")[0].strip()
+                    if kind == "text/event-stream":
+                        for reply in events(response):
+                            self.deliver(reply)
+                    elif kind == "application/json":
+                        self.deliver(json.loads(response.read()))
+                finally:
+                    conn.close()
+            else:
+                request = urllib.request.Request(self.url, payload, headers, method="POST")
+                with urllib.request.urlopen(request, timeout=None) as response:
+                    self.session = response.headers.get("Mcp-Session-Id") or self.session
+                    kind = (response.headers.get("Content-Type") or "").split(";")[0].strip()
+                    if kind == "text/event-stream":
+                        for reply in events(response):
+                            self.deliver(reply)
+                    elif kind == "application/json":
+                        self.deliver(json.loads(response.read()))
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as error:
             self.fail(message, error)
 
     def deliver(self, reply):

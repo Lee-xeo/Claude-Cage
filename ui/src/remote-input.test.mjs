@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { webcrypto } from "node:crypto";
 import { translate } from "./message-catalog.mjs";
+import { localizeBackendMessage } from "./backend-message.mjs";
 import { shortcutKey } from "./platform.mjs";
 import { caretPollDelay, caretPollFast, caretFreshFor } from "./caret-poll.mjs";
 const source = readFileSync(
@@ -141,11 +142,11 @@ function fixture(native = false, browserComposition = false, options = {}) {
       insertText: options.insertText || (async (text) => {
         texts.push(text);
       }),
-      insertComposition: browserComposition ? async (id, value) => {
+      insertComposition: options.insertComposition || (browserComposition ? async (id, value) => {
         if (id !== currentTabId) throw new Error("Input target changed");
         compositions.push({ id, ...value });
         return options.compositionResult?.();
-      } : null,
+      } : null),
       tabId: () => currentTabId,
       caretRect: options.caretRect || (browserComposition ? async () => ({
         available: true, context: "a".repeat(32), rect: [240, 120, 0, 24],
@@ -327,6 +328,86 @@ test("web workbench reads the clipboard for non-Latin paste without a native bri
     assert.equal(e.defaultPrevented, true);
     assert.equal(f.reads(), 1);
     assert.deepEqual(f.pastes, ["中文🙂"]);
+  } finally { f.controller.dispose(); }
+});
+
+test("a synced image goes to the editor terminal as a path; other pastes keep the guest shortcut (#1834)", async () => {
+  const pasteV = keys => keys.some(([sym, code, down]) => sym === 0x76 && code === "KeyV" && down);
+  const cases = [
+    { synced: { png: "first PNG" }, terminal: async () => true, shortcut: false, status: "路径已插入终端" },
+    { synced: { png: "first PNG" }, terminal: async () => false, shortcut: true },
+    { synced: {}, shortcut: true },
+    { synced: undefined, shortcut: true },
+    // An ordinary field whose view changed during the probe gets no shortcut.
+    { synced: { png: "first PNG" }, terminal: async f => { f.setTabId("tab-2"); return false; }, shortcut: false, status: "粘贴位置已切换" },
+    // A confirmed terminal that lost its view stops instead of pasting elsewhere.
+    { synced: { png: "first PNG" }, terminal: async () => { throw new Error("粘贴接收位置已切换，请重新粘贴"); }, shortcut: false, status: "粘贴接收位置已切换" },
+  ];
+  for (const c of cases) {
+    const images = [];
+    let f;
+    f = fixture(true, false, {
+      clipboardActive: () => true,
+      syncClipboard: async () => c.synced,
+      preparePaste: () => ({
+        terminal: () => c.terminal(f),
+        send: async ({ png }) => images.push(png),
+        dispose() {},
+      }),
+    });
+    try {
+      f.setMode("native");
+      f.key("keydown", "v", "KeyV", { ctrlKey: true });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(pasteV(f.keys), c.shortcut, JSON.stringify(c.synced));
+      // The terminal receives the synced image, never a fresh clipboard read.
+      assert.deepEqual(images, c.status === "路径已插入终端" ? ["first PNG"] : []);
+      assert.equal(f.reads(), 0);
+      if (c.status) assert.ok(f.statuses.some(text => text.includes(c.status)), f.statuses.join());
+    } finally { f.controller.dispose(); }
+  }
+});
+
+test("switching editor terminals while clipboard sync is pending never sends the image to the second terminal", async () => {
+  const sent = [], released = [];
+  let focused = "A";
+  const preparePaste = () => {
+    const target = focused;
+    return {
+      terminal: async () => true,
+      send: async ({ png }) => {
+        if (focused !== target) throw new Error("粘贴接收位置已切换");
+        sent.push([target, png]);
+      },
+      dispose: () => released.push(target),
+    };
+  };
+  const f = fixture(true, false, {
+    clipboardActive: () => true,
+    caretRect: async () => ({ available: true, context: "a".repeat(32) }),
+    preparePaste,
+    syncClipboard: async () => { focused = "B"; return { png: "A-image" }; },
+  });
+  try {
+    await f.controller.readAndPaste();
+    assert.deepEqual(sent, []);
+    assert.deepEqual(released, ["A"]);
+    assert.ok(!f.keys.some(([, code]) => code === "KeyV"));
+    assert.ok(f.statuses.some(text => text.includes("粘贴接收位置已切换")));
+  } finally { f.controller.dispose(); }
+});
+
+test("a paste waits for clipboard sync and refuses another field at the same coordinates", async () => {
+  let context = "a".repeat(32);
+  const f = fixture(true, false, {
+    clipboardActive: () => true,
+    caretRect: async () => ({ available: true, context, rect: [16, 24, 1, 24] }),
+    syncClipboard: async () => { context = "b".repeat(32); },
+  });
+  try {
+    await f.controller.readAndPaste();
+    assert.ok(!f.keys.some(([, code]) => code === "KeyV"));
+    assert.ok(f.statuses.some(text => text.includes("粘贴位置已切换")));
   } finally { f.controller.dispose(); }
 });
 
@@ -638,6 +719,283 @@ test("Win32 browser input combines a phrase without moving it to a new tab (#155
   } finally { f.controller.dispose(); }
 });
 
+// The guest bridge (native-ime.py) behind the serialized RFB input queue
+// (novnc-patch.py): a rejected request also rejects input queued behind it.
+function guestComposition() {
+  const guest = { context: "a".repeat(32), available: true, fail: "", session: "", sequence: -1, requests: [], committed: [] };
+  let chain = null;
+  guest.insertComposition = (_id, value) => {
+    const result = (chain || Promise.resolve()).then(async () => {
+      // A request whose input fence times out never reaches the guest.
+      if (guest.fence) { const fence = guest.fence; guest.fence = null; await fence(); }
+      guest.requests.push(value.mode);
+      if (value.mode === "cancel") return { available: false };
+      // A transport failure leaves the guest field as it was.
+      if (guest.fail) { const message = guest.fail; guest.fail = ""; throw new Error(message); }
+      // views.jsx rejects an answer without an editable field.
+      if (!guest.available) throw new Error("输入位置已失去焦点，请重新输入");
+      if (value.mode === "begin") {
+        if (value.context !== guest.context) throw new Error("Input target changed");
+        Object.assign(guest, { session: value.session, sequence: value.sequence });
+        return { available: true, context: guest.context };
+      }
+      if (value.session !== guest.session || value.sequence <= guest.sequence) throw new Error("Input session expired");
+      guest.sequence = value.sequence;
+      if (value.mode === "commit") { guest.session = ""; guest.committed.push(value.text); }
+      return { available: true, context: guest.context };
+    });
+    chain = result;
+    const clear = () => { if (chain === result) chain = null; };
+    result.then(clear, clear);
+    return result;
+  };
+  guest.caretRect = async () => guest.available
+    ? { available: true, context: guest.context, rect: [240, 120, 0, 24] } : { available: false };
+  return guest;
+}
+
+function nativeGuestFixture() {
+  const clock = fakeClock(), guest = guestComposition();
+  let owner;
+  const f = fixture(true, true, {
+    ...clock,
+    insertComposition: guest.insertComposition,
+    caretRect: guest.caretRect,
+    surface: { width: 800, height: 600, getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }) },
+    native: async (name, value) => {
+      if (name === "remoteInput" && value.operation === "activate") owner = value.owner;
+      return true;
+    },
+  });
+  const native = (kind, text) => f.win.dispatchEvent(new CustomEvent("cage-native-input", { detail: { kind, owner, text } }));
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  return { f, clock, guest, native, settle, owner: () => owner };
+}
+
+const retypePrompt = "文字输入未完成，请重新输入";
+
+test("the prompt to enter rejected text again is translated in the status bar (#1922)", () => {
+  const languages = JSON.parse(readFileSync(new URL("../../internal/uilocale/languages.json", import.meta.url), "utf8")).slice(1);
+  for (const { id } of languages) {
+    const catalog = JSON.parse(readFileSync(new URL(`./locales/${id}.json`, import.meta.url), "utf8"));
+    // The status bar shows onStatus text through localizeBackendMessage.
+    const shown = localizeBackendMessage(retypePrompt, source => catalog[source] ?? source);
+    assert.notEqual(shown, retypePrompt, `${id} is missing the prompt`);
+  }
+});
+
+// A new context can be a reset of the same field or another field that the
+// page focused by itself. The text goes to neither; the user enters it again.
+for (const moment of ["before the composition", "before the guest answers"]) {
+  test(`an emoji panel commit is not sent to a context replaced ${moment} (#1922)`, async () => {
+    const { f, clock, guest, native, settle, owner } = nativeGuestFixture();
+    try {
+      f.win.chrome = { webview: {} };
+      f.win.cageNativeIMEAvailable = true;
+      f.rfb.focus();
+      await clock.advance(0);
+      assert.ok(owner(), "the browser must use the native input control");
+      if (moment === "before the composition") guest.context = "b".repeat(32);
+      // Win+; commits the selection as a composition whose result follows at once.
+      native("compositionstart");
+      native("compositionend", "😂");
+      // No click or tab switch: the page moved focus from field A to field B.
+      if (moment === "before the guest answers") guest.context = "b".repeat(32);
+      await settle();
+      await clock.advance(caretPollFast);
+      assert.deepEqual(guest.requests, ["begin"], "the old text must not be sent again");
+      assert.deepEqual(guest.committed, []);
+      assert.deepEqual(f.texts, [], "the text must not bypass the guest's field validation");
+      assert.deepEqual(f.statuses, [retypePrompt]);
+
+      // New input, from the emoji panel or the Chinese IME, works as before.
+      native("compositionstart");
+      native("compositionend", "🙂");
+      await settle();
+      native("compositionstart");
+      native("compositionupdate", "n");
+      native("compositionupdate", "ni");
+      native("compositionend", "你");
+      await settle();
+      await clock.advance(8);
+      assert.deepEqual(guest.requests.slice(1), ["begin", "commit", "begin", "update", "update", "commit"]);
+      assert.deepEqual(guest.committed, ["🙂", "你"]);
+      assert.deepEqual(f.texts, []);
+      assert.deepEqual(f.statuses, [retypePrompt]);
+    } finally { f.controller.dispose(); }
+  });
+}
+
+for (const moved of [true, false]) {
+  for (const ended of [true, false]) {
+    test(`a begin that times out ${ended ? "after" : "during"} its composition drops the text (${moved ? "page moved focus" : "same field"}) (#1922)`, async () => {
+      const { f, clock, guest, native, settle } = nativeGuestFixture();
+      try {
+        f.win.chrome = { webview: {} };
+        f.win.cageNativeIMEAvailable = true;
+        f.rfb.focus();
+        await clock.advance(0);
+        guest.fence = () => new Promise((_, reject) =>
+          clock.setTimeout(() => reject(new Error("Input fence timed out")), 4000));
+        native("compositionstart");
+        native("compositionupdate", "ni");
+        if (ended) native("compositionend", "你");
+        await settle();
+        if (moved) guest.context = "b".repeat(32);
+        assert.deepEqual(f.statuses, []);
+        await clock.advance(4000);
+        await settle();
+        assert.deepEqual(f.statuses, [retypePrompt]);
+        if (!ended) {
+          native("compositionupdate", "nih");
+          native("compositionend", "你");
+        }
+        await settle();
+        await clock.advance(caretPollFast);
+        assert.deepEqual(guest.requests, [], "neither the begin nor its text may be sent again");
+        assert.deepEqual(guest.committed, []);
+        assert.deepEqual(f.texts, []);
+
+        native("compositionstart");
+        native("compositionupdate", "hao");
+        native("compositionend", "好");
+        await settle();
+        await clock.advance(8);
+        assert.deepEqual(guest.requests, ["begin", "update", "commit"]);
+        assert.deepEqual(guest.committed, ["好"]);
+        assert.deepEqual(f.texts, []);
+        assert.deepEqual(f.statuses, [retypePrompt]);
+      } finally { f.controller.dispose(); }
+    });
+  }
+}
+
+for (const cancellation of ["empty result", "native input released"]) {
+  test(`a composition cancelled before its begin is rejected sends and reports nothing (${cancellation}) (#1922)`, async () => {
+    const { f, clock, guest, native, settle } = nativeGuestFixture();
+    try {
+      f.win.chrome = { webview: {} };
+      f.win.cageNativeIMEAvailable = true;
+      f.rfb.focus();
+      await clock.advance(0);
+      native("compositionstart");
+      native("compositionupdate", "ni");
+      if (cancellation === "empty result") native("compositionend", "");
+      else native("deactivated");
+      guest.context = "b".repeat(32);
+      await settle();
+      await clock.advance(caretPollFast);
+      assert.deepEqual(guest.requests, ["begin"]);
+      assert.deepEqual(guest.committed, []);
+      assert.deepEqual(f.texts, []);
+      assert.deepEqual(f.statuses, [], "there is no text to enter again");
+
+      native("compositionstart");
+      native("compositionend", "你");
+      await settle();
+      await clock.advance(8);
+      assert.deepEqual(guest.requests, ["begin", "begin", "commit"]);
+      assert.deepEqual(guest.committed, ["你"]);
+      assert.deepEqual(f.texts, []);
+      assert.deepEqual(f.statuses, []);
+    } finally { f.controller.dispose(); }
+  });
+}
+
+test("a rejected composition begin sends no further updates and keeps its text in its tab (#1922)", async () => {
+  const { f, clock, guest, native, settle } = nativeGuestFixture();
+  try {
+    f.win.chrome = { webview: {} };
+    f.win.cageNativeIMEAvailable = true;
+    f.rfb.focus();
+    await clock.advance(0);
+    guest.context = "b".repeat(32);
+    native("compositionstart");
+    await settle();
+    for (const text of ["z", "zh", "zho", "zhon"]) native("compositionupdate", text);
+    native("compositionend", "中");
+    await settle();
+    await clock.advance(caretPollFast);
+    assert.deepEqual(guest.requests, ["begin"], "an expired session must not be updated or committed");
+    assert.deepEqual(guest.committed, []);
+    assert.deepEqual(f.texts, []);
+    assert.deepEqual(f.statuses, [retypePrompt]);
+
+    // Entering the text again begins a session for the current context.
+    native("compositionstart");
+    native("compositionend", "中");
+    await settle();
+    await clock.advance(8);
+    assert.deepEqual(guest.committed, ["中"]);
+    assert.deepEqual(f.statuses, [retypePrompt]);
+
+    // A tab switched before the guest answers does not receive the text.
+    guest.context = "c".repeat(32);
+    native("compositionstart");
+    native("compositionend", "🙂");
+    f.setTabId("tab-2");
+    await settle();
+    await clock.advance(8);
+    assert.deepEqual(guest.committed, ["中"]);
+    assert.deepEqual(f.texts, []);
+    assert.deepEqual(f.statuses, [retypePrompt, retypePrompt]);
+  } finally { f.controller.dispose(); }
+});
+
+for (const interruption of ["click", "owner revoked", "key"]) {
+  test(`a rejected emoji commit is dropped after a ${interruption} in the same tab (#1922)`, async () => {
+    const { f, clock, guest, native, settle } = nativeGuestFixture();
+    try {
+      f.win.chrome = { webview: {} };
+      f.win.cageNativeIMEAvailable = true;
+      f.rfb.focus();
+      await clock.advance(0);
+      guest.context = "b".repeat(32);
+      native("compositionstart");
+      native("compositionend", "🙂");
+      // Before the guest rejects the begin, input moves on.
+      if (interruption === "click") { f.armCopy(); guest.context = "c".repeat(32); }
+      if (interruption === "owner revoked") native("deactivated");
+      if (interruption === "key") f.key("keydown", "Enter", "Enter");
+      await settle();
+      await clock.advance(12);
+      assert.deepEqual(f.texts, []);
+      assert.deepEqual(guest.committed, []);
+      assert.deepEqual(guest.requests, ["begin"]);
+      assert.ok(f.statuses.includes(retypePrompt), "the user must learn the text was not entered");
+    } finally { f.controller.dispose(); }
+  });
+}
+
+test("a begin rejected without a replaced editable context is never sent again (#1922)", async () => {
+  const { f, clock, guest, native, settle } = nativeGuestFixture();
+  try {
+    f.win.chrome = { webview: {} };
+    f.win.cageNativeIMEAvailable = true;
+    f.rfb.focus();
+    await clock.advance(0);
+    // A transport failure: the guest still reports the context it was given.
+    guest.fail = "Input fence timed out";
+    native("compositionstart");
+    native("compositionend", "🙂");
+    await settle();
+    await clock.advance(12);
+    assert.deepEqual(guest.requests, ["begin"]);
+    assert.deepEqual(f.statuses, [retypePrompt]);
+
+    // A field that can no longer take text, such as a password field.
+    guest.available = false;
+    native("compositionstart");
+    native("compositionend", "你");
+    await settle();
+    await clock.advance(12);
+    assert.deepEqual(guest.requests, ["begin", "begin"]);
+    assert.deepEqual(guest.committed, []);
+    assert.deepEqual(f.texts, []);
+    assert.deepEqual(f.statuses, [retypePrompt, retypePrompt], "the prompt must not depend on the reported cause");
+  } finally { f.controller.dispose(); }
+});
+
 test("Windows Claude Desktop sends a phrase delivered per ideograph as one insertion", async () => {
   const clock = fakeClock();
   const f = fixture(false, false, { ...clock, claudeDesktop: true });
@@ -847,6 +1205,81 @@ test("releasing native input cancels the active composition before its late end 
   }
 });
 
+test("rapid key releases share a final caret reading without delaying the keys", async () => {
+  const clock = fakeClock();
+  let readings = 0, x = 10;
+  const f = fixture(false, true, {
+    ...clock,
+    surface: { width: 640, height: 480, getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 480 }) },
+    caretRect: async () => {
+      readings++;
+      return { available: true, rect: [x, 20, 1, 24] };
+    },
+  });
+  try {
+    f.rfb.focus();
+    await clock.advance(0);
+    for (let i = 0; i < 8; i++) {
+      assert.equal(f.key("keydown", "Backspace", "Backspace").cancelBubble, false);
+      assert.equal(f.key("keyup", "Backspace", "Backspace").cancelBubble, false);
+      x += 10;
+      await clock.advance(10);
+    }
+    await clock.advance(35);
+    assert.equal(f.target.style.left, "90px");
+    assert.equal(readings, 2, "one initial reading and one after the burst");
+    f.key("keyup", "a", "KeyA");
+    f.controller.deactivate();
+    await clock.advance(35);
+    assert.equal(readings, 2, "leaving a pane cancels its pending key probe");
+  } finally { f.controller.dispose(); }
+});
+
+test("stationary native candidates keep tracking field, position, scale and focus changes", async () => {
+  const clock = fakeClock();
+  let x = 16, available = true, field = "a", readings = 0;
+  const calls = [];
+  const f = fixture(true, true, {
+    ...clock,
+    surface: { width: 640, height: 480, getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 480 }) },
+    caretRect: async () => {
+      readings++;
+      return { available, rect: [x, 20, 1, 24], context: field.repeat(32) };
+    },
+    native: async (action, request) => {
+      if (action === "remoteInput") calls.push(request);
+      return true;
+    },
+  });
+  try {
+    f.win.chrome = { webview: {} };
+    f.win.cageNativeIMEAvailable = true;
+    f.win.devicePixelRatio = 1;
+    f.rfb.focus();
+    await clock.advance(2000);
+    assert.equal(readings, 9, "the input context is still read on schedule");
+    assert.equal(calls.length, 1, "no repeated native moves at an unchanged caret");
+    x = 70;
+    await clock.advance(caretPollFast);
+    assert.equal(calls.at(-1).x, 70);
+    field = "b";
+    await clock.advance(caretPollFast);
+    f.win.devicePixelRatio = 2;
+    await clock.advance(caretPollFast);
+    f.win.dispatchEvent(new Event("resize"));
+    await clock.advance(caretPollFast);
+    assert.deepEqual(calls.map(c => c.operation), ["activate", "caret", "caret", "caret", "caret"]);
+    f.key("keydown", "ArrowRight", "ArrowRight"); // Resume the fast poll after the quiet interval.
+    available = false;
+    await clock.advance(caretPollFast);
+    assert.equal(calls.at(-1).operation, "deactivate");
+    available = true;
+    await clock.advance(caretPollFast);
+    assert.equal(calls.at(-1).operation, "activate");
+    assert.notEqual(calls.at(-1).owner, calls[0].owner);
+  } finally { f.controller.dispose(); }
+});
+
 test("caret readings back off while the viewer is quiet and resume with input", async () => {
   const clock = fakeClock();
   let readings = 0;
@@ -902,10 +1335,15 @@ for (const interruption of ["none", "pointer", "keyboard", "workbench", "window"
     try {
       await clock.advance(0);
       assert.equal(activationCount, 1);
+      // The periodic poll discovers a blur. A key-up probe already scheduled
+      // for the same field can finish before the native focus reply (#1830).
+      await clock.advance(caretPollFast - 20);
+      f.key("keyup", "Backspace", "Backspace");
       available = false;
-      await clock.advance(250);
+      await clock.advance(20);
       // WebView2 selected a workbench button while returning from the native edit control.
       f.doc.activeElement = f.local;
+      await clock.advance(35);
       if (interruption === "pointer") f.doc.dispatchEvent(new Event("pointerdown"));
       if (interruption === "keyboard") f.key("keydown", "Tab", "Tab");
       if (interruption === "workbench") f.win.dispatchEvent(new Event("cage-input-interrupted"));

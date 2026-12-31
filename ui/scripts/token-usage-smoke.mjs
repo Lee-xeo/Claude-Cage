@@ -14,7 +14,7 @@ for(let day=0;day<108;day++) {
 }
 let stored={enabled:true,available:true,cutoff:0,sources:{default:"默认配置（归属未核验）",["a".repeat(24)]:"工作配置"},
   snapshot:{version:1,updated_at:1794787200,timezone:"CST",today:"2026-11-16",pending:false,invalid_records:0,days:rows}};
-let fail=false;
+let fail=false, failPrice=false;
 const operations=[];
 const {browser,page,errors}=await createWorkbench({beforeNavigate:async page=>{
   await page.clock.install();
@@ -23,6 +23,14 @@ const {browser,page,errors}=await createWorkbench({beforeNavigate:async page=>{
     if(body){
       operations.push(body);
       if(body.action==="refresh"&&fail)return route.fulfill({status:502,contentType:"text/plain; charset=utf-8",body:"暂时无法读取 Claude Code 用量，已保存的统计仍然保留"});
+      if(body.action==="price" || body.action==="reset-price") {
+        stored.prices ??= {};
+        if(failPrice) return route.fulfill({status:500,contentType:"text/plain; charset=utf-8",body:"用量统计尚未保存，请重试"});
+        if(JSON.stringify(stored.prices[body.model] ?? null)!==JSON.stringify(body.previous))
+          return route.fulfill({status:409,contentType:"text/plain; charset=utf-8",body:"该模型的单价已更改，请重新打开单价设置"});
+        if(body.action==="price") stored.prices[body.model]=body.price;
+        else delete stored.prices[body.model];
+      }
       if(body.action==="configure")stored.enabled=body.enabled;
       if(body.action==="clear"){stored.snapshot.days=[];stored.cutoff=1794787200;}
     }
@@ -44,14 +52,14 @@ try {
   const breakdownY=await breakdownOffset();
   const model=main.getByRole("combobox",{name:"筛选模型",exact:true});
   await model.click();
-  assert.ok(await breakdownOffset()>breakdownY+30,"inline list must push content below down");
-  assert.equal(await main.getByRole("listbox").evaluate(el=>getComputedStyle(el).position),"relative");
+  assert.ok(Math.abs(await breakdownOffset()-breakdownY)<=1,"a filter popup must leave the table in place");
+  assert.equal(await page.getByRole("listbox").evaluate(el=>getComputedStyle(el).position),"fixed");
   await page.keyboard.press("End");
   await page.keyboard.press("Enter");
   assert.equal(await model.getAttribute("aria-expanded"),"false");
   assert.ok(Math.abs(await breakdownOffset()-breakdownY)<=1,"closing list restores layout");
   await model.click();
-  await main.getByRole("option",{name:"全部模型",exact:true}).click();
+  await page.getByRole("option",{name:"全部模型",exact:true}).click();
   const origin=main.getByRole("combobox",{name:"筛选运行入口",exact:true});
   await main.getByRole("table",{name:"运行入口用量"}).getByRole("button",{name:"只看Claude Desktop · Code",exact:true}).click();
   assert.equal(await origin.textContent(),"Claude Desktop · Code");
@@ -87,9 +95,13 @@ try {
   await day.click();
   await page.keyboard.press("ArrowUp");
   assert.equal(await page.locator(":focus").getAttribute("id"),"token-day-2026-11-15");
+  const dateTicks=()=>main.locator(".token-curve > text").allTextContents();
   for(const [label,curve] of [["每周","每周全部 Token曲线"],["累计总量","累计全部 Token曲线"],["每天","每日全部 Token曲线"]]){
     await main.getByRole("button",{name:label,exact:true}).click();
     await main.getByRole("group",{name:curve,exact:true}).waitFor();
+    const ticks=await dateTicks();
+    assert.equal(ticks[0],label==="每周"?"07/20":"07/31");
+    assert.equal(ticks.at(-1),"11/16");
   }
   if(output) {
     await page.locator(".settings-content").evaluate(el=>el.scrollTop=0);
@@ -151,6 +163,112 @@ try {
   assert.ok(await dailyCurve.isVisible(),"the curve must survive a refresh that removes the hovered point");
   assert.equal(await guide.count(),0);
   assert.equal(await caption.textContent(),"无记录的日期留空；周用量汇总该周已有记录。");
+  // Large compact labels such as 7509.5万 must stay inside the chart after a refresh.
+  stored.snapshot.days=["2026-11-15","2026-11-16"].map((date,i)=>({
+    date, model:"claude-sonnet-4-6", client:"terminal", source:"default", requests:1, input_tokens:75095000-i,
+  }));
+  await page.clock.fastForward(15000);
+  await dailyCurve.getByRole("img",{name:/75,095,000/}).waitFor();
+  assert.deepEqual(await dateTicks(),["11/14","11/15","11/16"]);
+  // The chart's dates still run left to right in a right-to-left interface.
+  for(const direction of ["rtl","ltr"]) {
+    await page.evaluate(dir=>{document.documentElement.dir=dir;},direction);
+    const clipped=await dailyCurve.locator("text").evaluateAll(labels=>
+      labels.filter(label=>{
+        const {x,width}=label.getBBox();
+        return x<0 || x+width>label.ownerSVGElement.viewBox.baseVal.width;
+      }).map(label=>label.textContent));
+    assert.deepEqual(clipped,[],`usage labels extend past the chart in ${direction}`);
+  }
+  // A backfilled date changes the horizontal scale, not the focused record.
+  const focused=dailyCurve.getByRole("img",{name:/^2026-11-15，/});
+  await focused.focus();
+  stored.snapshot.days.unshift({...dayRow,date:"2026-11-14"},{...dayRow,date:"2024-12-31"});
+  await page.clock.fastForward(15000);
+  await dailyCurve.getByRole("img",{name:/^2026-11-14，/}).waitFor();
+  assert.match(await caption.textContent(),/^2026-11-15，/);
+  assert.equal(await guide.getAttribute("x1"),await focused.getAttribute("cx"));
+  const year=main.getByRole("combobox",{name:"统计年份",exact:true});
+  await year.click();
+  await page.getByRole("option",{name:"2024 年",exact:true}).click();
+  assert.equal(await main.locator("button.token-cell").count(),366);
+  assert.deepEqual(await dateTicks(),["12/30","12/31"]);
+  assert.equal(await dailyCurve.getByRole("img").count(),1);
+  await year.click();
+  await page.getByRole("option",{name:"2026 年",exact:true}).click();
+  const sample = {date:"2026-11-15", model:"provider/local", client:"ide", source:"default", requests:1,
+    input_tokens:1e6,output_tokens:1e6,cache_read_input_tokens:1e6,cache_creation_input_tokens:3e6,cache_write_5m:1e6,cache_write_1h:2e6};
+  stored.snapshot.days=[sample,{...sample,date:dayRow.date,client:"terminal",model:"claude-sonnet-4-6"}];
+  await page.clock.fastForward(15000);
+  const dollars=totals.locator("dd").last();
+  await main.getByText(/6,000,000 Token 未计入合计/).click();
+  await main.getByText(/provider\/local · 缺少单价/).waitFor();
+  assert.equal(await dollars.textContent(),"$34.05");
+  const metric=main.getByRole("combobox",{name:"统计口径",exact:true});
+  await metric.press("Enter");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  assert.equal(await metric.textContent(),"费用");
+  await main.locator("#token-day-2026-11-16").hover();
+  await tooltip.waitFor({state:"visible"});
+  assert.match(await tooltip.textContent(),/\$34.05/);
+  await main.getByRole("img",{name:/2026-11-16.*\$34.05/}).focus();
+  assert.match(await caption.textContent(),/\$34.05/);
+  assert.match(await breakdown.textContent(),/未定价/);
+  assert.match(await breakdown.textContent(),/100.0%/);
+  await main.locator("#token-day-2026-11-15").click();
+  assert.match(await main.locator(".token-day-detail").textContent(),/未定价/);
+  const edit=main.getByRole("button",{name:"模型单价",exact:true});
+  await edit.click();
+  const editor=main.locator(".token-price-editor");
+  const id=editor.getByRole("combobox");
+  assert.equal(await id.inputValue(),"provider/local");
+  const offset=async()=>(await main.locator(".token-activity").boundingBox()).y-(await main.boundingBox()).y;
+  const top=await offset();
+  await id.click();
+  assert.equal(await page.getByRole("option",{selected:true}).textContent(),"provider/local");
+  assert.ok(Math.abs(await offset()-top)<1);
+  await page.keyboard.press("Escape");
+  assert.equal(await id.evaluate(el=>el===document.activeElement),true);
+  assert.ok(Math.abs(await offset()-top)<1);
+  const rates=editor.getByRole("spinbutton");
+  for(const [i,value] of [1,2,3,4,5].entries()) await rates.nth(i).fill(String(value));
+  await page.clock.fastForward(15000);
+  assert.equal(await rates.first().inputValue(),"1");
+  if(output)await editor.screenshot({path:output+"/prices.png",animations:"disabled"});
+  await page.setViewportSize({width:375,height:812});
+  assert.ok(await editor.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  if(output)await editor.screenshot({path:output+"/prices-narrow.png",animations:"disabled"});
+  await page.setViewportSize({width:1280,height:850});
+  failPrice=true;
+  const save=editor.getByRole("button",{name:"保存",exact:true});
+  await save.click();
+  await editor.getByRole("alert").waitFor();
+  assert.equal(await dollars.textContent(),"$34.05");
+  assert.equal(await rates.last().inputValue(),"5");
+  failPrice=false;
+  await save.click();
+  await editor.waitFor({state:"hidden"});
+  assert.equal(await dollars.textContent(),"$54.05");
+  assert.deepEqual(stored.prices["provider/local"],{input:1,output:2,read:3,write_5m:4,write_1h:5});
+  assert.doesNotMatch(await breakdown.textContent(),/未定价/);
+  await model.click();
+  await page.getByRole("option",{name:"provider/local",exact:true}).click();
+  assert.equal(await dollars.textContent(),"$20.00");
+  await edit.click();
+  await rates.first().fill("99");
+  stored.prices[sample.model].input=7;
+  await page.clock.fastForward(15000);
+  await save.click();
+  await editor.getByRole("alert").waitFor();
+  assert.equal(stored.prices[sample.model].input,7);
+  assert.equal(await rates.first().inputValue(),"99");
+  await editor.getByRole("button",{name:"取消",exact:true}).click();
+  await edit.click();
+  assert.equal(await rates.first().inputValue(),"7");
+  await editor.getByRole("button",{name:"恢复默认",exact:true}).click();
+  await editor.waitFor({state:"hidden"});
+  assert.equal(await dollars.textContent(),"未定价");
   await main.getByRole("button",{name:"清除统计",exact:true}).click();
   await page.getByRole("dialog").getByRole("button",{name:"取消",exact:true}).click();
   assert.equal(operations.filter(op=>op.action==="clear").length,0);
@@ -159,6 +277,9 @@ try {
   await main.getByText(/^尚无可统计的 Token 记录/).waitFor();
   assert.equal(operations.filter(op=>op.action==="clear").length,1);
   assert.equal(await totals.locator("dd").first().textContent(),"0");
+  assert.equal((await dateTicks())[0],"01/01");
+  assert.equal((await dateTicks()).at(-1),"11/16");
+  assert.equal(await main.locator(".token-curve-dot").count(),0);
   assert.deepEqual(errors,[]);
-  console.log("PASS: heatmap and curves, entrypoint distribution and filtering, matching request totals, model filter, inline keyboard selection, day navigation, 375px/200% layout, pause persistence, retry, removal of a hovered point on refresh, clear/cancel and empty state.");
+  console.log("PASS: heatmap and curves, entrypoint distribution and filtering, matching request totals, five-part USD estimates, missing rates, stale edits, keyboard popup selection, day navigation, 375px/200% layout, pause persistence, retry, removal of a hovered point on refresh, clear/cancel and empty state.");
 }finally{await browser.close();}

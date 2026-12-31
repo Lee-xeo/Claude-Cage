@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef } from "react";
 import { X } from "lucide-react";
 import { useTranslation } from "./interface-language.mjs";
 
-export function Modal({ title, children, onClose, wide = false, footer, anchor }) {
+export function Modal({ title, children, onClose, wide = false, confirmation = false, footer, anchor }) {
   const tr = useTranslation();
   const panel = useRef(),
     closeRef = useRef(onClose);
@@ -48,7 +48,12 @@ export function Modal({ title, children, onClose, wide = false, footer, anchor }
         ':scope > :not(.modal-head) :is(input,textarea,select,button,[tabindex]):not([disabled]):not([tabindex="-1"])',
       ) ||
       current.querySelector("input:not([disabled]),button:not([disabled]),select:not([disabled])");
-    focusTarget?.focus();
+    // Do not scroll past the question to focus an action below the fold.
+    if (focusTarget?.closest(".modal-footer") && current.scrollHeight > current.clientHeight + 1) {
+      current.querySelector(".modal-head h2").focus();
+    } else {
+      focusTarget?.focus();
+    }
     const key = (e) => {
       if (
         [...document.querySelectorAll('[role="dialog"]')].at(-1) !==
@@ -102,13 +107,13 @@ export function Modal({ title, children, onClose, wide = false, footer, anchor }
     >
       <section
         ref={panel}
-        className={`modal ${wide ? "wide" : ""}`}
+        className={`modal${wide ? " wide" : ""}${confirmation ? " modal-confirmation" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={tr(title)}
       >
-        <header className="modal-head">
-          <h2>{tr(title)}</h2>
+        <div className="modal-head">
+          <h2 tabIndex={-1}>{tr(title)}</h2>
           {onClose && (
             <button
               className="icon-button close-modal"
@@ -118,9 +123,9 @@ export function Modal({ title, children, onClose, wide = false, footer, anchor }
               <X size={17} />
             </button>
           )}
-        </header>
+        </div>
         {children}
-        {footer && <footer className="modal-footer">{footer}</footer>}
+        {footer && <div className="modal-footer">{footer}</div>}
       </section>
     </div>
   );

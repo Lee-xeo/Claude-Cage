@@ -32,6 +32,12 @@ func TestNativeCatalogMatchesSourceKeys(t *testing.T) {
 		if len(messages) != len(reference) {
 			t.Errorf("%s has %d native messages, want %d", language, len(messages), len(reference))
 		}
+		// The About panel must name the browser used for account sessions.
+		// A translated value can still name the old browser after its key changes.
+		const credits = "基于 agent-vm、Lima、Firefox ESR、noVNC 与 xterm.js"
+		if line := messages[credits]; !strings.Contains(line, "Firefox ESR") {
+			t.Errorf("%s About credits do not identify Firefox ESR: %q", language, line)
+		}
 		for source, text := range messages {
 			if _, ok := reference[source]; !ok {
 				t.Errorf("%s has an unexpected native message %q", language, source)
@@ -67,6 +73,22 @@ func TestNativeCatalogMatchesSourceKeys(t *testing.T) {
 			}
 		}
 	}
+	// The macOS startup alert also looks up lock errors by localizedDescription.
+	updates, err := os.ReadFile(filepath.Join("..", "..", "desktop", "Updates.swift"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, locks, start := strings.Cut(string(updates), "struct CageUpdateBusy:")
+	locks, _, end := strings.Cut(locks, "enum CageUpdateProcess {")
+	if !start || !end {
+		t.Fatal("cannot find the update lock messages")
+	}
+	lockMessage := regexp.MustCompile(`"([^"\n]*[\p{Han}][^"\n]*)"`)
+	for _, match := range lockMessage.FindAllStringSubmatch(locks, -1) {
+		if _, ok := reference[match[1]]; !ok {
+			t.Errorf("missing macOS update lock message %q", match[1])
+		}
+	}
 }
 
 func TestMatchHostDisplayLanguages(t *testing.T) {
@@ -93,5 +115,16 @@ func TestMatchHostDisplayLanguages(t *testing.T) {
 		if got := Match(tc.preferred); got != tc.want {
 			t.Errorf("Match(%q) = %q, want %q", tc.preferred, got, tc.want)
 		}
+	}
+}
+
+func TestExplicitLanguageDoesNotQueryHost(t *testing.T) {
+	calls := 0
+	system := func() string { calls++; return "zh-CN" }
+	if got := (Preference{Language: "ru"}).Active(system); got != "ru" || calls != 0 {
+		t.Fatalf("explicit language: got %q after %d host queries", got, calls)
+	}
+	if got := (Preference{Language: System}).Active(system); got != "zh-CN" || calls != 1 {
+		t.Fatalf("system language: got %q after %d host queries", got, calls)
 	}
 }

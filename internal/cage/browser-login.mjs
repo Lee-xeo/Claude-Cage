@@ -17,6 +17,13 @@ export function isClaudeSignIn(address, explicitLogin = false) {
   } catch { return false; }
 }
 
+// Account tabs and their history must agree on which URLs carry login data.
+export function isAccountLogin(url) {
+  return !!magicLinkPage(url) || isClaudeSignIn(url, true) ||
+    /^https:\/\/claude\.ai\/api\/challenge_redirect(?:[?#]|$)/.test(url) ||
+    /[?#]/.test(url) && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])[:/]/i.test(url);
+}
+
 // Mail clients can open the link as an ordinary tab, outside a login target.
 export function magicLinkPage(address) {
   if (!/^https:\/\/claude\.(ai|com)\/(?:cai\/)?magic-link\/?(?:[?#]|$)/.test(address)) return "";

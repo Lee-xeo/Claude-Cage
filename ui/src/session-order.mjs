@@ -5,7 +5,11 @@ export const TERMINAL_LIMIT = 12;
 export const liveTerminalCount = tabs => tabs.filter(tab => tab.kind === "terminal" && !tab.closed).length;
 
 // Listed terminal tabs only; history rows and background logins are not terminals.
-const terminalTabs = tabs => tabs.filter(tab => tab.kind === "terminal" && tab.sessionId && !tab.historySession && !tab.background_login);
+export const terminalTabs = tabs => tabs.filter(tab => tab.kind === "terminal" && tab.sessionId && !tab.historySession && !tab.background_login);
+
+// Only host-started PTYs with an explicit disconnect can be recovered.
+export const detachedHostTerminals = tabs =>
+  terminalTabs(tabs).filter(tab => tab.host_started === true && tab.host_input === false && !tab.closed && Number(tab.generation) > 0);
 
 // Counts from GET /api/terminals fields. Older hosts omit host_input, which
 // then counts as not controlled from a host terminal.
@@ -40,9 +44,31 @@ export function terminalResultMatches(targets, ids) {
   return tab => tab.kind === "terminal" && generations.get(tab.sessionId) === Number(tab.generation);
 }
 
-export function unassignedTerminalTabs(tabs, projects, projectGroups = []) {
-  const folders = new Set(projects.flatMap(path => projectGroups.find(group => group.workspace === path)?.folders || [path]));
-  return tabs.filter(tab => tab.kind === "terminal" && !folders.has(tab.workspace));
+// Walk each source once in its original order. A folder can belong to more
+// than one project, but each project must receive a given row only once.
+export function groupProjectSessions(projects, groups, tabs, sessions) {
+  const groupsByPath = new Map(groups.map(group => [group.workspace, group]));
+  const byProject = new Map(), byFolder = new Map(), otherTerminals = [];
+  for (const path of projects) {
+    const folders = groupsByPath.get(path)?.folders || [path];
+    const project = { folders, tabs: [], sessions: [] };
+    byProject.set(path, project);
+    for (const folder of new Set(folders)) {
+      if (!byFolder.has(folder)) byFolder.set(folder, []);
+      byFolder.get(folder).push(project);
+    }
+  }
+  for (const session of sessions) {
+    const owners = byFolder.get(session.workspace);
+    if (owners) for (const project of owners) project.sessions.push(session);
+  }
+  for (const tab of tabs) {
+    if (tab.kind !== "terminal") continue;
+    const owners = byFolder.get(tab.workspace);
+    if (!owners) otherTerminals.push(tab);
+    else for (const project of owners) project.tabs.push(tab);
+  }
+  return { byProject, otherTerminals };
 }
 
 export const SESSION_PREVIEW_LIMIT = 5;
@@ -74,6 +100,7 @@ export function projectSessionRows(tabs, sessions, saved, manualOrder, baseline)
     const session = sessionsByID.get(tab.cli_session_id);
     return { ...tab, claudeAccountNumber: session?.account_id ? session.claudeAccountNumber : tab.claudeAccountNumber,
       sessionActive: Boolean(session?.active),
+      sessionAwaitingApproval: Boolean(session?.active && session.awaiting_approval),
       sessionPaused: Boolean(session?.paused),
       sessionWorktree: session?.worktree || tab.worktree || "",
       sessionRunningElsewhere: Boolean(tab.historySession && session?.running && !session.paused),

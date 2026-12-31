@@ -58,9 +58,10 @@ def parse_display(command):
 
 
 def parse_sent(text):
-    """Connections and bytes sent, from `ss -tinH` for one listening port."""
+    """Established viewers and bytes sent, from `ss -tinH` for one local port."""
     sent = [int(value) for value in re.findall(r"\bbytes_sent:(\d+)", text)]
-    return len(sent), sum(sent)
+    viewers = len(re.findall(r"^ESTAB\s", text, flags=re.MULTILINE))
+    return viewers, sum(sent)
 
 
 def processes():
@@ -86,7 +87,8 @@ def processes():
 def busy_ticks():
     with open("/proc/stat") as file:
         values = [int(value) for value in file.readline().split()[1:]]
-    return sum(values) - values[3] - values[4]  # all but idle and iowait
+    # Guest and guest_nice are already included in user and nice.
+    return sum(values[:8]) - values[3] - values[4]  # all but idle and iowait
 
 
 def memory():

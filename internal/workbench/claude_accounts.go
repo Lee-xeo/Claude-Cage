@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -24,9 +25,12 @@ var errClaudeNeedsLogin = errors.New("所选 Claude 账号需要重新登录")
 // A profile ID selects a guest CLI configuration directory. Only public status
 // fields enter this registry; the official CLI owns authentication in the VM.
 type claudeAccount struct {
+	Rebind *claudeRebindHistory `json:"rebind,omitempty"`
+
 	BrowserInstanceID string `json:"browser_instance_id,omitempty"`
 	BrowserRemoved    bool   `json:"browser_removed,omitempty"`
 	BrowserLabel      string `json:"browser_label,omitempty"`
+	ArchivedCode      bool   `json:"archived_code,omitempty"`
 	BrowserProfile    bool   `json:"browser_profile,omitempty"`
 	DesktopRemoved    bool   `json:"desktop_removed,omitempty"`
 	DesktopInstanceID string `json:"desktop_instance_id,omitempty"`
@@ -82,6 +86,9 @@ type restoredDefaultDesktop struct {
 }
 
 type claudeAccountList struct {
+	DefaultAccount        string                  `json:"default_account"`
+	DefaultFromLogin      bool                    `json:"default_from_login,omitempty"`
+	UnboundBrowser        string                  `json:"unbound_browser,omitempty"`
 	RestoredDefault       *restoredDefaultDesktop `json:"restored_default,omitempty"`
 	DefaultDesktopRemoved bool                    `json:"default_desktop_removed,omitempty"`
 	PendingDesktop        string                  `json:"pending_desktop,omitempty"`
@@ -116,6 +123,7 @@ func (p claudeScheduling) valid() bool {
 }
 
 type claudeAccountManager struct {
+	migrating       atomic.Bool
 	usageProbe      func(context.Context, string, string) (claudeGuestSnapshot, error)
 	usageActive     map[string]*claudeUsageCall
 	panelRunning    bool
@@ -123,12 +131,15 @@ type claudeAccountManager struct {
 	defaultGate     chan struct{}
 	loginNotice     string
 	loginAccount    string
+	replacement     *claudeReplacement
 	recoveredDraft  string
 	recoveredOwner  string
 	defaultChecked  time.Time
 	defaultReading  claudeGuestSnapshot
 	defaultError    error
+	probeBudget     time.Duration // Set before use by slow guest fixtures. Zero uses the normal deadline.
 	probe           func(context.Context, string) (claudeGuestSnapshot, error)
+	rebindLogin     func(context.Context, string, string) (claudeGuestSnapshot, error)
 	recoverLogin    func(context.Context, string, string, string) (claudeGuestSnapshot, error)
 	discardProfile  func(context.Context, string) error
 	mu              sync.Mutex
@@ -179,7 +190,13 @@ func (s *Server) loadClaudeAccounts() (claudeAccountList, error) {
 	if os.IsNotExist(err) {
 		return list, nil
 	}
-	if err != nil || json.Unmarshal(data, &list) != nil || list.Accounts == nil {
+	// Distinguish an old registry from a new, intentionally empty default
+	// after removal of the last account. Never re-import a stale host pin.
+	stored := struct {
+		*claudeAccountList
+		Choice *string `json:"default_account"`
+	}{claudeAccountList: &list}
+	if err != nil || json.Unmarshal(data, &stored) != nil || list.Accounts == nil {
 		return list, errors.New("Claude 账号文件无法读取，请检查配置目录或恢复备份")
 	}
 	list.Scheduling = list.Scheduling.defaults()
@@ -205,7 +222,7 @@ func (s *Server) loadClaudeAccounts() (claudeAccountList, error) {
 			a.BrowserProfile != (a.BrowserInstanceID != "") ||
 			a.BrowserProfile && (!validClaudeID(a.BrowserInstanceID) ||
 				validClaudeID(a.DesktopInstanceID) && a.DesktopInstanceID != a.BrowserInstanceID) {
-			return list, errors.New("账号浏览器配置无效，请从备份恢复")
+			return list, errors.New("浏览器配置无效，请从备份恢复")
 		}
 		// Older quota probes could mark a Desktop-only identity as changed.
 		// Keep any historical readings, but discard the unbound probe status.
@@ -232,9 +249,24 @@ func (s *Server) loadClaudeAccounts() (claudeAccountList, error) {
 	if err := list.validateDesktopBindings(); err != nil {
 		return list, err
 	}
-	// Assign legacy records in their saved order before a caller can reorder them.
-	err = list.prepareCLIAccounts()
-	return list, err
+	// Older registries could discover the first identity before opening its browser.
+	list.claimFirstBrowser()
+	// Resolve command names and display numbers without rewriting the registry.
+	if err = list.prepareCLIAccounts(); err != nil {
+		return list, err
+	}
+	if stored.Choice == nil {
+		if list.DefaultAccount, err = s.legacyCLIChoice(); err != nil {
+			return list, err
+		}
+	} else {
+		list.DefaultAccount = *stored.Choice
+	}
+	if list.DefaultAccount != "" && list.DefaultAccount != "auto" && !validClaudeID(list.DefaultAccount) {
+		return list, errors.New("默认账号设置无效")
+	}
+	list.chooseFirstLogin()
+	return list, nil
 }
 
 func (list *claudeAccountList) assignNumbers() error {
@@ -262,9 +294,13 @@ func (list *claudeAccountList) assignNumbers() error {
 }
 
 func (s *Server) saveClaudeAccounts(list claudeAccountList) error {
+	if s.claudeAccounts.migrating.Load() {
+		return errors.New("正在迁移设备，请完成后再修改账号")
+	}
 	if err := list.prepareCLIAccounts(); err != nil {
 		return err
 	}
+	list.chooseFirstLogin()
 	if err := writePrivate(filepath.Join(s.profile, "claude-accounts.json"), list); err != nil {
 		return errors.New("Claude 账号设置未保存，请检查配置目录权限和磁盘空间")
 	}
@@ -474,7 +510,10 @@ func (a claudeAccount) headroom(now time.Time) (float64, bool) {
 type claudeSelection struct{ ID, GuestID, Subject string }
 
 func (list claudeAccountList) explicitCodeAccount(id string) (claudeSelection, error) {
-	a := list.find(id)
+	return list.find(id).codeSelection()
+}
+
+func (a *claudeAccount) codeSelection() (claudeSelection, error) {
 	if a == nil || a.CodeUnlinked || a.Status != "ready" || !validClaudeID(a.ID) || !validClaudeGuestID(a.guestID()) {
 		return claudeSelection{}, errClaudeNeedsLogin
 	}
@@ -517,6 +556,7 @@ func (s *Server) selectClaudeAccount(requestedID string, login bool, workspace s
 		if err == nil {
 			m.loginNotice = ""
 			m.loginAccount = requestedID
+			m.replacement = nil
 		}
 	}
 	m.mu.Unlock()
@@ -530,11 +570,17 @@ func (s *Server) selectClaudeAccount(requestedID string, login bool, workspace s
 		}
 		return claudeSelection{ID: requestedID, GuestID: guestID}, nil
 	}
+	if requestedID == "" {
+		requestedID = list.DefaultAccount
+	}
 	if requestedID != "" && requestedID != "auto" {
 		return list.explicitCodeAccount(requestedID)
 	}
 	if !slices.ContainsFunc(list.Accounts, func(a claudeAccount) bool { return !a.browserDraft() }) {
 		return empty, nil
+	}
+	if requestedID != "auto" {
+		return empty, errClaudeNeedsLogin
 	}
 	return s.allocateClaudeAccount(list, workspace, s.readClaudeGuestQuotas)
 }

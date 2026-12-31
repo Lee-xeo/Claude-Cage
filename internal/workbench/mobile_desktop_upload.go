@@ -84,7 +84,9 @@ func (s *Server) serveMobileDesktopUpload(w http.ResponseWriter, r *http.Request
 	slot := p.matchPhoneLocked(r)
 	var state *phoneSurfaceState
 	var room context.Context
+	var profile string
 	if slot != nil {
+		profile = slot.peer()
 		state = p.surfaceForSlot(phoneDesktop, slot)
 		room = slot.roomCtx
 	}
@@ -119,7 +121,7 @@ func (s *Server) serveMobileDesktopUpload(w http.ResponseWriter, r *http.Request
 		return
 	}
 	b := state.session
-	if b == nil || b.ctx.Err() != nil || b.id != sessionID {
+	if !b.acceptsInput(sessionID, profile, epoch) {
 		http.Error(w, "Claude Desktop 会话已结束，请重新打开", http.StatusGone)
 		return
 	}
@@ -253,7 +255,7 @@ func (s *Server) serveMobileDesktopUpload(w http.ResponseWriter, r *http.Request
 		}
 		deliverCtx, deliverCancel := context.WithTimeout(ctx, 25*time.Second)
 		defer deliverCancel()
-		if _, err := s.desktopUploadGuestFiles(deliverCtx, http.MethodPost, "/upload?id="+transfer, bytes.NewReader(clean), "image.png"); err != nil {
+		if _, err := s.desktopUploadGuestFiles(deliverCtx, http.MethodPost, guestUploadPath(transfer, "image.png"), bytes.NewReader(clean), "image.png"); err != nil {
 			s.cancelDesktopUploadTransfer(transfer)
 			http.Error(w, "图片未能传给远程桌面，请重试", http.StatusBadGateway)
 			return

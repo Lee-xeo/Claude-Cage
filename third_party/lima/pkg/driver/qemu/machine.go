@@ -4,7 +4,7 @@
 package qemu
 
 func appendQ35Machine(args []string, accel string) []string {
-	machine := "q35,accel=" + accel
+	machine := "q35,accel=" + accel + ",vmport=off"
 	if accel == "whpx" {
 		// QEMU 11 can fail to enable nested virtualization on WHPX even
 		// when Windows reports it as supported (HRESULT 80370302). Use

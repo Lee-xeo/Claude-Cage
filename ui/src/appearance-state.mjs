@@ -115,6 +115,17 @@ function deriveMuted(ink, surface) {
   }
   return mix(ink, surface, 0.08);
 }
+function deriveFocus(accent, ink, surfaces) {
+  const visible = (color) => surfaces.every((surface) => contrastBetween(color, surface) >= 3);
+  if (visible(accent)) return accent;
+  // Keep the focus ring close to the accent. A mixed light/dark custom
+  // palette can have no suitable tint on the way to its text color.
+  for (let step = 1; step <= 20; step++) {
+    const candidate = mix(accent, ink, step / 20);
+    if (visible(candidate)) return candidate;
+  }
+  return accent;
+}
 export function themeVariables(theme, variant) {
   const { surface, ink, accent, contrast } = theme;
   const chrome = mix(surface, ink, 0.025 + contrast * 0.00055);
@@ -127,7 +138,6 @@ export function themeVariables(theme, variant) {
     "--strong": mix(ink, variant === "light" ? "#000000" : "#ffffff", 0.15),
     "--muted": deriveMuted(ink, surface),
     "--accent": accent,
-    "--focus": accent,
     "--input": surface,
     "--line": line,
     "--hover": mix(surface, ink, 0.065),
@@ -151,16 +161,25 @@ export function themeVariables(theme, variant) {
   variables["--sidebar-ink"] = theme.colors?.sidebarInk || ink;
   variables["--toolbar"] = theme.colors?.toolbar || surface;
   variables["--toolbar-ink"] = theme.colors?.toolbarInk || ink;
+  variables["--focus"] ??= deriveFocus(accent, ink, [
+    surface,
+    variables["--chrome"],
+    variables["--input"],
+    variables["--sidebar"],
+    variables["--toolbar"],
+  ]);
   // Shared components also use these aliases.
   variables["--border"] = variables["--line"];
   variables["--surface"] = variables["--paper"];
+  variables["--terminal-bg"] = theme.terminal?.background || surface;
+  variables["--terminal-fg"] = theme.terminal?.foreground || ink;
   return variables;
 }
 export function terminalTheme(theme, variant) {
   const vars = themeVariables(theme, variant);
   return {
-    background: theme.surface,
-    foreground: theme.ink,
+    background: vars["--terminal-bg"],
+    foreground: vars["--terminal-fg"],
     cursor: theme.ink,
     cursorAccent: theme.surface,
     selectionBackground: vars["--selection"],

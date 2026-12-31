@@ -100,11 +100,24 @@ try {
     await page.evaluate(() => document.documentElement.dataset.translucent),
     "false",
   );
-  for (const label of ["浅色主题状态配色预览", "深色主题状态配色预览"]) {
-    const preview = page.getByLabel(label, { exact: true });
-    for (const text of ["成功", "警告", "错误"])
-      await preview.getByText(text, { exact: true }).waitFor();
-    assert.equal(await preview.locator("svg").count(), 3);
+  for (const [variant, label] of [["light", "浅色主题"], ["dark", "深色主题"]]) {
+    const card = page.getByRole("region", { name: label, exact: true });
+    const dots = card.locator(".mini-status-dots em");
+    const states = [["danger", "错误状态"], ["warning", "警告状态"], ["success", "成功状态"]];
+    assert.equal(await dots.count(), states.length);
+    const customize = card.getByRole("button", { name: "自定义", exact: true });
+    await customize.click();
+    await card.getByText("状态提示", { exact: true }).click();
+    for (const [index, [key, name]] of states.entries()) {
+      const expected = presets[variant]["color-vision"].colors[key];
+      const rgb = expected.slice(1).match(/../g).map(channel => parseInt(channel, 16));
+      const dot = dots.nth(index);
+      assert.ok(await dot.isVisible());
+      assert.equal(await dot.evaluate(el => getComputedStyle(el).backgroundColor), `rgb(${rgb.join(", ")})`);
+      const input = card.getByRole("textbox", { name: `${label}的${name}`, exact: true });
+      assert.equal(await input.inputValue(), expected);
+    }
+    await customize.click();
   }
   assert.equal(
     await page.evaluate(() =>
@@ -157,7 +170,7 @@ try {
   );
   assert.ok(sameTheme(state.appearance, snapshot));
   checks.push(
-    "蓝橙状态图标与文字、高对比不透明窗口、跨预设清除旧覆盖、命名保存/导出/刷新读回",
+    "蓝橙状态色预览与对应颜色输入框、高对比不透明窗口、跨预设清除旧覆盖、命名保存/导出/刷新读回",
   );
   await page.setViewportSize({ width: 820, height: 558 });
   await shot("builtin-minimum");
@@ -182,6 +195,9 @@ try {
       getComputedStyle(document.querySelector(".xterm-scrollable-element"))
         .backgroundColor === "rgb(255, 255, 255)",
   );
+  const terminal = page.locator(".terminal-host:not([aria-hidden])");
+  await terminal.waitFor();
+  const ids = state.terminals.map(tab => tab.id);
   const connections = state.terminalConnections;
   await open();
   await select("light", "high-contrast");
@@ -193,13 +209,17 @@ try {
       getComputedStyle(document.querySelector(".xterm-scrollable-element"))
         .backgroundColor === "rgb(18, 27, 36)",
   );
-  assert.equal(state.terminalConnections, connections);
+  // Settings hides the terminal and parks its stream. Returning attaches
+  // once to the same session, as in appearance-smoke.mjs.
+  await terminal.waitFor();
+  assert.deepEqual(state.terminals.map(tab => tab.id), ids);
+  assert.equal(state.terminalConnections, connections + 1);
   await page.setViewportSize({ width: 1280, height: 850 });
   await page.screenshot({
     path: output + "terminal-color-vision.png",
     animations: "disabled",
   });
-  checks.push("820px 无横向溢出；明暗切换实时更新已有终端，连接保持");
+  checks.push("820px 无横向溢出；明暗切换实时更新已有终端，并接回原会话");
   assert.deepEqual(errors, []);
   assert.ok(
     !state.requests.some(

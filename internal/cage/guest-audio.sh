@@ -21,7 +21,9 @@ default-server = unix:/run/audio-output/native
 autospawn = no
 CLIENT
 sudo tee /etc/workbench/audio.pa >/dev/null <<'PULSE'
-load-module module-null-sink sink_name=null rate=48000 channels=2 format=s16le
+# The monitor must get the start of even a very short notification.
+load-module module-null-sink sink_name=null rate=48000 channels=2 format=s16le norewinds=true
+load-module module-suspend-on-idle timeout=2
 load-module module-pipe-source source_name=null_input file=/run/audio-output/input.fifo format=s16le rate=48000 channels=1
 load-module module-native-protocol-unix socket=/run/audio-output/native auth-anonymous=0 auth-cookie-enabled=0 auth-group-enable=1 auth-group=pulse-access
 set-default-sink null

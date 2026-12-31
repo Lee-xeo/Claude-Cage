@@ -225,6 +225,12 @@ async def dns_tcp(reader, writer):
 
 async def main():
     global AUTH_HEADER
+    try:
+        same_netns = os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino
+    except OSError:
+        same_netns = False
+    if same_netns:
+        raise RuntimeError("refusing to bind relay listeners in the primary guest network namespace")
     if STDIN_AUTH:
         token = sys.stdin.buffer.readline().decode("ascii").strip()
         if not token:
@@ -236,8 +242,9 @@ async def main():
         await asyncio.start_unix_server(browser_connect, LOGIN_SOCKET),
         await asyncio.start_server(dns_tcp, "127.0.0.1", 53),
         await asyncio.start_server(tcp, "127.0.0.1", 15301),
-        await asyncio.start_server(host_tools, "127.0.0.1", TOOLS_PORT),
     ]
+    if TOOLS_PORT > 0:
+        servers.append(await asyncio.start_server(host_tools, "127.0.0.1", TOOLS_PORT))
     os.chmod(LOGIN_SOCKET, 0o660)
     ended = asyncio.Event()
 

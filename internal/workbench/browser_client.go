@@ -163,6 +163,15 @@ func (c *browserClient) request(ctx context.Context, token, method, path string,
 			return nil, withAuditClass(usererror.Coded("browser.control.starting", browserOperation(path), "浏览器仍在启动", "请等待启动完成后再操作。", nil), stage, code)
 		}
 
+		// Keep the exact catalog key used by the download list. Never forward
+		// a guest error that could include a path or other private details.
+		const unreadableSource = "文件已移动、删除或暂时无法读取"
+		if method == http.MethodPost && response.StatusCode == http.StatusBadRequest &&
+			(path == "/download-retry" || path == "/download-discard") && result.Error == unreadableSource {
+			diagnostics.Log("warn", "browser", "operation="+route+" reason=download_source_unreadable")
+			return nil, withAuditClass(errors.New(unreadableSource), stage, code)
+		}
+
 		known := map[string]string{
 			"Tab no longer exists": "标签页已关闭。请重新打开网页后再操作。",
 			"Input target changed": "接收内容的页面已切换。请回到原页面并重新点击输入框。",

@@ -1,4 +1,5 @@
 import { isMac, terminalModifier, shortcutKey } from "./platform.mjs";
+import { installTerminalIme } from "./terminal-ime.mjs";
 import { macTerminalEditingInput, terminalZoomAction } from "./workbench-shortcuts.mjs";
 import React, {
   useEffect,
@@ -16,7 +17,7 @@ import { claudeLoginLink, isClaudeLoginLink } from "./terminal-login-link.mjs";
 import { FitAddon } from "@xterm/addon-fit";
 import RFB from "../.generated/novnc/core/rfb.js";
 import { api, writeClipboard, nativeAvailable } from "./api";
-import { runtimeSocketURL } from "./client-context.mjs";
+import { isRemoteClient, runtimeSocketURL } from "./client-context.mjs";
 import { readClipboardContent, transferFiles, hasFiles, imagePayload, prepareClipboardPaste, sendImage } from "./image-transfer";
 import { terminalClipboardText } from "./terminal-clipboard.mjs";
 import { openTerminalStream } from "./terminal-stream.mjs";
@@ -24,8 +25,9 @@ import { sendFiles, shellFilePaths } from "./file-transfer";
 import { installRemoteInput } from "./remote-input";
 import { desktopInputChannel } from "./desktop-input-channel.mjs";
 import { desktopTextInput } from "./desktop-text-input.mjs";
-import { useWindowVisibility } from "./window-visibility";
-import { followDisplaySize, limitDisplayHandshake } from "./remote-display.mjs";
+import { useDisplayRetention, useWindowVisibility } from "./window-visibility";
+import { DisplaySizeWarning } from "./display-size-warning";
+import { workbenchHasFocus, followDisplaySize, limitDisplayHandshake } from "./remote-display.mjs";
 import { guestKeys } from "./guest-keys.mjs";
 import { RefreshCw, Clipboard, ArrowUpRight } from "lucide-react";
 import { PausedSession } from "./paused-session";
@@ -50,18 +52,16 @@ export const RemoteView = forwardRef(function RemoteView(
   const [connection, setConnection] = useState("connecting"),
     [attempt, setAttempt] = useState(0),
     [sizeError, setSizeError] = useState(false);
-  const [warm, setWarm] = useState(false);
-  const retain = retainWhileHidden && windowVisible && connection === "connected";
-  const streamWanted = screenVisible || (retain && warm);
-  useEffect(() => {
-    if (!retain) { setWarm(false); return; }
-    if (screenVisible) { setWarm(true); return; }
-    const timeout = setTimeout(() => setWarm(false), 2000);
-    return () => clearTimeout(timeout);
-  }, [retain, screenVisible]);
+  const retain = useDisplayRetention({
+    desktop, visible, focused, windowVisible, connected: connection === "connected", retainWhileHidden,
+  });
+  const streamWanted = screenVisible || retain;
   useEffect(() => {
     if (!screenVisible || !focused) input.current?.deactivate();
-    if (rfb.current) rfb.current.viewOnly = !screenVisible;
+    if (rfb.current) {
+      rfb.current.viewOnly = !screenVisible;
+      rfb.current.cagePaused = !screenVisible;
+    }
   }, [screenVisible, focused]);
   useEffect(() => { displayResize.current?.update(); }, [zoom]);
   useEffect(() => { input.current?.cancelCopy(); }, [copyScope]);
@@ -79,7 +79,7 @@ export const RemoteView = forwardRef(function RemoteView(
       screenVisible && onFallback(input.current?.text() || "", "可在此使用本机复制、粘贴。"),
   }));
   useEffect(() => {
-    if (!streamWanted) return;
+    if (!streamWanted) { setConnection("connecting"); return; }
     const container = box.current;
     if (!container) return;
     let disposed = false,
@@ -113,6 +113,7 @@ export const RemoteView = forwardRef(function RemoteView(
           runtimeSocketURL(`${desktopPrefix}/vnc`),
           {
             credentials: { password }, cageBrowserDisplay: !desktop,
+            cagePacedUpdates: desktop && !isRemoteClient(),
             // The Linux browser scrolls its page by the distance of a trackpad
             // gesture. A menu or a second pane declines it and gets wheel steps.
             cageWheelSink: !desktop && pixel_wheel === true
@@ -153,7 +154,9 @@ export const RemoteView = forwardRef(function RemoteView(
           );
           const preparePaste = () => {
             const id = current.current.tabId;
+            // A browser paste binds the editor terminal focused at the gesture.
             return prepareClipboardPaste(desktop ? "desktop" : "browser", id, {
+              terminal: !desktop,
               valid: () => !disposed && current.current.visible && current.current.tabId === id,
             });
           };
@@ -232,7 +235,7 @@ export const RemoteView = forwardRef(function RemoteView(
             onStatus: (t) => current.current.onStatus(t),
             onFallback: (...args) => current.current.onFallback(...args),
           });
-          if (current.current.visible && !document.activeElement?.closest(".chrome")) client.focus();
+          if (current.current.visible && !workbenchHasFocus()) client.focus();
         });
         client.addEventListener("disconnect", () => {
           desktopChannel?.dispose();
@@ -268,7 +271,7 @@ export const RemoteView = forwardRef(function RemoteView(
   }, [attempt, streamWanted, desktop]);
   useEffect(() => {
     if (focused && screenVisible && connection === "connected") {
-      const t = setTimeout(() => { if (!document.activeElement?.closest(".chrome")) rfb.current?.focus(); }, 80);
+      const t = setTimeout(() => { if (!workbenchHasFocus()) rfb.current?.focus(); }, 80);
       return () => clearTimeout(t);
     }
   }, [focused, screenVisible, connection]);
@@ -276,10 +279,7 @@ export const RemoteView = forwardRef(function RemoteView(
     <div className={`remote-view ${visible ? "" : "concealed"}`}>
       <div className="remote-canvas" ref={box} />
       {sizeError && connection === "connected" && (
-        <div className="remote-size-warning connection-banner" role="alert">
-          {translate("画面尺寸未能同步，显示比例可能不准确。")}
-          <button onClick={() => displayResize.current?.retry()}>{translate("重试调整")}</button>
-        </div>
+        <DisplaySizeWarning className="remote-size-warning connection-banner" onRetry={() => displayResize.current?.retry()} />
       )}
       {connection !== "connected" && (
         // Once an attempt has failed, retries (automatic or from the button)
@@ -341,6 +341,10 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
   visibleRef.current = visible;
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
+  const focusInput = () => {
+    if (visibleRef.current && !hostInput.current && !paused.current && !sessionClosed.current)
+      instance.current?.focus();
+  };
   useEffect(() => {
     setConnected(false);
     setScreenReady(false);
@@ -365,7 +369,7 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
       if (disposed || !visibleRef.current || !focusedRef.current || !isClaudeLoginLink(uri)) return;
       try {
         const tab = await api(`/terminals/${session.id}/login-link`, { url: uri });
-        if (!disposed && visibleRef.current && focusedRef.current) await onLoginTab?.({ ...tab, url: uri });
+        if (!disposed && visibleRef.current && focusedRef.current) await onLoginTab?.(tab);
       } catch (error) { if (!disposed) onStatus(error.message); }
     };
     const terminal = new Terminal({
@@ -388,6 +392,7 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
     terminal.loadAddon(fitter);
     terminal.loadAddon(new WebLinksAddon(activateLogin, { urlRegex: claudeLoginLink }));
     terminal.open(box.current);
+    const disposeIme = installTerminalIme(terminal);
     instance.current = terminal;
     let startupPending = Boolean(session.cli_session_id && !session.closed);
     let startupVisible = !startupPending;
@@ -397,7 +402,6 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
       startupVisible = true;
       clearTimeout(startupTimer);
       setPreparing(false);
-      if (visibleRef.current && focusedRef.current) terminal.focus();
     };
     revealStartup.current = reveal;
     // A stalled launch or login prompt must remain accessible. The output is
@@ -507,7 +511,6 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
         if (disposed || !visibleRef.current) return;
         setScreenReady(true);
         resize();
-        if (startupVisible && focusedRef.current) terminal.focus();
       },
     });
     socket.current = ws;
@@ -554,6 +557,8 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
       onStatus("正在传递剪贴板内容…");
       void enqueue(async () => {
         const { value, error } = await ready;
+        if (error?.name === "NotAllowedError")
+          throw new Error(translate("浏览器未允许读取剪贴板。图片可直接拖入画面；文本可在这里粘贴。"));
         if (error) throw error;
         if (!pasteAllowed()) throw new Error("终端已切换或断开，请重新粘贴");
         let text = value.text || "";
@@ -619,6 +624,7 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
     };
     host.addEventListener("copy", onCopy, true);
     onControls?.({
+      focus: focusInput,
       edit(action) {
         if (!visibleRef.current || !focusedRef.current || !box.current?.contains(document.activeElement)) return false;
         if (action === "copy") {
@@ -663,7 +669,10 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
       const key = shortcutKey(event);
       const claudeImagePaste = ((session.terminalKind || session.kind) === "claude" || session.cli_session_id) &&
         event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && key === "v";
-      if (claudeImagePaste && nativeAvailable()) {
+      if (claudeImagePaste) {
+        // In a browser Ctrl+V must not reach Claude as a literal ^V. Without
+        // clipboard access, leave the native paste event for onPaste.
+        if (!nativeAvailable() && !navigator.clipboard?.read) return false;
         event.preventDefault();
         receive(readClipboardContent());
         return false;
@@ -717,6 +726,7 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
       ws.close();
       socket.current = null;
       resizeTerminal.current = null;
+      disposeIme?.();
       terminal.dispose();
       instance.current = null;
     };
@@ -726,9 +736,11 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
     if (visible) {
       if (socket.current?.readyState !== WebSocket.OPEN) return;
       resizeTerminal.current?.();
-      if (focused && !preparing) instance.current?.focus();
+      // xterm cannot take focus until React has revealed the host. A control
+      // the user focused while waiting for the screen keeps its keyboard input.
+      if (focused && screenReady && !preparing && document.activeElement === document.body) focusInput();
     }
-  }, [visible, focused, preparing, session.host_input]);
+  }, [visible, focused, preparing, screenReady, session.host_input, session.paused]);
   useEffect(() => {
     if (!instance.current) return;
     instance.current.options.theme = terminalTheme(theme, variant);
@@ -737,7 +749,10 @@ function OpenedTerminalView({ session, visible, focused = true, onStatus, onCont
     resizeTerminal.current?.();
   }, [theme, variant, appearance.codeFontSize]);
   return (
-    <div className={`terminal-view ${visible ? "" : "concealed"}`}>
+    <div className={`terminal-view ${visible ? "" : "concealed"}`} onClick={event => {
+      if (event.target === event.currentTarget || event.target === box.current || event.target === instance.current?.textarea)
+        focusInput();
+    }}>
       {session.workspace_notice && <p className="connection-banner" role="status">{session.workspace_notice}</p>}
       {visible && session.paused && <PausedSession id={session.cli_session_id} request={terminalAccountRequest} onContinued={onContinued} disabled={!connected} />}
       {session.host_input && <p className="connection-banner" role="status">{tr("正在本机终端输入。关闭本机终端后可在这里继续。")}</p>}

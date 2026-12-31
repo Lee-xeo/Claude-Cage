@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -411,11 +413,16 @@ func TestMaintenanceDNSForwarderWithGVisorServerAndEgress(t *testing.T) {
 	p, connects := testProxy(t)
 	c := DefaultConfig()
 	c.ProxyURL, c.DNSURL = p.URL, doh.URL
-	egress, err := NewEgress(c)
+	gate, err := NewEgressGate(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer egress.client.CloseIdleConnections()
+	id, err := gate.BeginMaintenance([]string{"deb.debian.org"}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.EndMaintenance(id)
+	egress := gate.maintenance.resolver
 	egress.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: doh.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs}
 
 	udpConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -433,11 +440,15 @@ func TestMaintenanceDNSForwarderWithGVisorServerAndEgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.SetExchange(egress.ExchangeDNS)
+	srv.SetExchange(gate.ExchangeDNS)
 	go func() { _ = srv.Serve() }()
 	go func() { _ = srv.ServeTCP() }()
 
 	udpClient := &dns.Client{Net: "udp", Timeout: 3 * time.Second}
+	denied := new(dns.Msg).SetQuestion("other.example.", dns.TypeA)
+	if _, err := gate.ExchangeDNS(t.Context(), denied); !errors.Is(err, ErrGateClosed) || connects.Load() != 0 {
+		t.Fatal("non-maintenance query reached resolver", err)
+	}
 	for _, ednsSize := range []uint16{0, 512, 1232} {
 		q := new(dns.Msg).SetQuestion("deb.debian.org.", dns.TypeA)
 		q.SetEdns0(ednsSize, false)
@@ -467,12 +478,20 @@ func TestMaintenanceDNSForwarderWithGVisorServerAndEgress(t *testing.T) {
 		t.Fatal("maintenance DNS forwarder bypassed proxy")
 	}
 
+	target := netip.MustParseAddrPort("151.101.2.132:443")
+	if gate.Status().Mode != GateClosed || !gate.Allows("tcp", target) || gate.Allows("tcp", netip.MustParseAddrPort("151.101.2.132:22")) {
+		t.Fatal("maintenance must only grant web access to the resolved software source")
+	}
 	// When the upstream proxy goes down, the forwarder fails closed with SERVFAIL (RA=true).
 	egress.client.CloseIdleConnections()
 	p.Close()
 	downReply, _, err := udpClient.Exchange(new(dns.Msg).SetQuestion("deb.debian.org.", dns.TypeA), udpConn.LocalAddr().String())
 	if err != nil || downReply.Rcode != dns.RcodeServerFailure || len(downReply.Answer) != 0 || !downReply.RecursionAvailable {
 		t.Fatalf("outage did not fail closed with SERVFAIL: %+v %v", downReply, err)
+	}
+	gate.EndMaintenance(id)
+	if _, err := gate.ExchangeDNS(t.Context(), aaaa); !errors.Is(err, ErrGateClosed) || gate.Allows("tcp", target) {
+		t.Fatal("maintenance access survived revocation", err)
 	}
 }
 
@@ -646,5 +665,58 @@ func TestDNSSlowFreshTunnelKeepsGuestWindow(t *testing.T) {
 	_, err = e.ExchangeDNS(ctx, new(dns.Msg).SetQuestion("slow.example.", dns.TypeA))
 	if err != nil || connects.Load() != 1 {
 		t.Fatalf("slow fresh lookup: %v, CONNECTs=%d", err, connects.Load())
+	}
+}
+
+// A new installer must not inherit the previous one's unfinished DoH tunnel.
+func TestMaintenanceReplacementRevokesPendingDNS(t *testing.T) {
+	started, closed := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) != 1 {
+			t.Error("canceled lookup retried through another lease")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		stallTunnel(w, started, closed)
+	}))
+	defer proxy.Close()
+	cfg := DefaultConfig()
+	cfg.ProxyURL = proxy.URL
+	gate, err := NewEgressGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.EndMaintenance("")
+	begin := func() {
+		t.Helper()
+		if _, err := gate.BeginMaintenance([]string{"deb.debian.org"}, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	begin()
+	result := make(chan error, 1)
+	go func() {
+		_, err := gate.ExchangeDNS(t.Context(), new(dns.Msg).SetQuestion("deb.debian.org.", dns.TypeA))
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("maintenance DNS never started TLS through the proxy")
+	}
+	begin()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrGateClosed) {
+			t.Fatalf("revoked DNS lookup returned %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("revoked DNS lookup still running")
+	}
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("revoked DNS tunnel still open")
 	}
 }

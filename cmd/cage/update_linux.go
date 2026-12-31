@@ -24,7 +24,7 @@ import (
 const linuxPackageCLI = "/usr/lib/claude-cage/cage"
 const linuxUpdateHelper = "/usr/lib/claude-cage/install-update"
 
-func installHostUpdate(ctx context.Context, config string, release appupdate.State, stdin, stdout, stderr *os.File, assumeYes bool) error {
+func installHostUpdate(ctx context.Context, config string, release appupdate.State, stdin, stdout, stderr *os.File, assumeYes bool, text func(string) string) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -32,7 +32,7 @@ func installHostUpdate(ctx context.Context, config string, release appupdate.Sta
 	if err := checkLinuxInstallation(ctx, executable); err != nil {
 		return err
 	}
-	pkg, err := managed.Updater().FetchLinuxPackage(ctx, config, release, hostUpdateProgress(stderr))
+	pkg, err := managed.Updater().FetchLinuxPackage(ctx, config, release, hostUpdateProgress(stderr, text))
 	if err != nil {
 		return err
 	}
@@ -41,8 +41,8 @@ func installHostUpdate(ctx context.Context, config string, release appupdate.Sta
 		return err
 	}
 	defer archive.Close()
-	prompt := fmt.Sprintf("已校验 Cage %s 的系统安装包。安装前请保存任务、停止环境并退出工作台。是否使用 APT 升级？", pkg.LatestVersion)
-	if err := confirmHostUpdate(ctx, stdin, stderr, prompt, assumeYes); err != nil {
+	prompt := fmt.Sprintf(text("已校验 Cage %s 的系统安装包。安装前请保存任务、停止环境并退出工作台。是否使用 APT 升级？"), pkg.LatestVersion)
+	if err := confirmHostUpdate(ctx, stdin, stderr, prompt, assumeYes, text); err != nil {
 		return err
 	}
 	args := []string{linuxUpdateHelper, strings.Replace(pkg.LatestVersion, "-", "~", 1), pkg.SHA256}
@@ -52,7 +52,7 @@ func installHostUpdate(ctx context.Context, config string, release appupdate.Sta
 		}
 		args = append([]string{"/usr/bin/sudo", "--"}, args...)
 	}
-	return execLinuxUpdate(ctx, archive, args)
+	return execLinuxUpdate(ctx, archive, args, text)
 }
 
 func checkLinuxInstallation(ctx context.Context, executable string) error {
@@ -151,7 +151,7 @@ func openLinuxUpdate(ctx context.Context, pkg appupdate.State, expected string) 
 
 // Replacing the CLI lets the existing dpkg guard see every OTHER packaged
 // process, including another user's service. sudo reads passwords from the TTY.
-func execLinuxUpdate(ctx context.Context, archive *os.File, args []string) error {
+func execLinuxUpdate(ctx context.Context, archive *os.File, args []string, text func(string) string) error {
 	saved, err := unix.FcntlInt(os.Stdin.Fd(), unix.F_DUPFD_CLOEXEC, 3)
 	if err != nil {
 		return err
@@ -172,7 +172,7 @@ func execLinuxUpdate(ctx context.Context, archive *os.File, args []string) error
 	}
 	env := []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "TERM=" + os.Getenv("TERM")}
 	if err := unix.Exec(args[0], args, env); err != nil {
-		return fmt.Errorf("无法启动系统软件包安装程序：%w", err)
+		return fmt.Errorf(text("无法启动系统软件包安装程序：%w"), err)
 	}
 	return nil
 }

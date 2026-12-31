@@ -282,12 +282,13 @@ func openStorageLockWithRuntime(ctx context.Context, profile string, exclusive b
 		}
 		return nil, err
 	}
-	if _, err = os.Stat(filepath.Join(profile, storagepath.PendingFile)); errors.Is(err, os.ErrNotExist) {
-		return f, nil
-	}
+	required, err := storagepath.NeedsRecovery(profile)
 	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	if !required {
+		return f, nil
 	}
 	if !exclusive {
 		f.Close()

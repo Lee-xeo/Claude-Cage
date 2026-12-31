@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/mattn/go-runewidth"
 	"golang.org/x/term"
 )
 
@@ -86,9 +87,7 @@ func (w *Window) show(line string) {
 		}
 	}
 	line = strings.ReplaceAll(plain(line), "\t", " ")
-	if r := []rune(line); len(r) > w.width-1 {
-		line = string(r[:w.width-1])
-	}
+	line = runewidth.Truncate(line, w.width-1, "")
 	if len(w.lines) == w.height {
 		w.lines = w.lines[1:]
 	}

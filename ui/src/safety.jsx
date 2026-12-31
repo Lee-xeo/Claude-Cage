@@ -14,7 +14,7 @@ import {
 import { api, writeClipboard } from "./api";
 import { Modal } from "./views";
 import { DeviceChecks } from "./device-checks";
-import { networkLabel, networkState, reportForSharing } from "./safety-state.mjs";
+import { canRepairShare, networkLabel, networkState, reportForSharing } from "./safety-state.mjs";
 import { activeInterfaceLanguage, useTranslation } from "./interface-language.mjs";
 import { localizeBackendMessage } from "./backend-message.mjs";
 
@@ -56,12 +56,31 @@ function InterruptionDetails({ interruption, status, tr }) {
       {tr("最近一次检查结果")}{interruption.last_checked_at && <> · <time dateTime={interruption.last_checked_at}>{formatTime(interruption.last_checked_at)}</time></>}
       <br />{localizeBackendMessage(interruption.last_error, tr)}
     </p>}
+    {interruption.last_probe && <p>
+      {interruption.last_probe_at && <time dateTime={interruption.last_probe_at}>{formatTime(interruption.last_probe_at)} · </time>}
+      {localizeBackendMessage(interruption.last_probe, tr)}
+    </p>}
     {!interruption.reason && !interruption.last_error && status.safety?.gate?.reason &&
       <p>{localizeBackendMessage(status.safety.gate.reason, tr)}</p>}
     {status.job?.running ? <p>{localizeBackendMessage(status.job.message, tr)}</p>
       : interruption.next ? <p>{tr("下次重检：{0}", formatTime(interruption.next))}</p>
         : interruption.recovery_status && <p>{localizeBackendMessage(interruption.recovery_status, tr)}</p>}
   </>;
+}
+
+export function environmentCheck(status, tr, onConfirm) {
+  const canRecheck = Boolean(status?.ready && status.safety?.gate);
+  return {
+    label: canRecheck ? tr("重新检测") : status?.vm_running ? tr("重启并检查") : tr("启动并检查"),
+    run: async () => {
+      if (status.vm_running && !canRecheck && !(await onConfirm({
+        title: status.safety?.gate ? tr("重启并检查") : tr("重启环境并加载检测组件？"),
+        body: tr("当前终端会话将结束。请先保存文件，浏览器登录与项目文件会保留。"),
+        confirm: tr("重启并检查"),
+      }))) return;
+      return api(canRecheck ? "/safety/check" : "/start", {});
+    },
+  };
 }
 
 export function SafetyPanel({
@@ -78,7 +97,8 @@ export function SafetyPanel({
     safety = status.safety || {},
     report = safety.report;
   const busy = Boolean(status.job?.running),
-    online = network.mode === "open";
+    online = network.mode === "open",
+    retryPending = network.mode === "closed" && !status.network_paused && status.network_interruption?.recovery_status;
   const summary = busy ? status.job.message : status.network_error || (network.dnsUnavailable
     ? [tr("设置"), tr("网络与代理"), tr("测试加密 DNS")].join(" → ")
     : online
@@ -88,21 +108,19 @@ export function SafetyPanel({
     report?.checks?.filter((c) => c.critical && c.state === "passed").length ||
     0;
   const total = report?.checks?.filter((c) => c.critical).length || 0;
-  const canRecheck = Boolean(status.ready && safety.gate);
+  const check = environmentCheck(status, tr, onConfirm);
   const run = async () => {
     setError("");
-    if (
-      status.vm_running &&
-      !canRecheck &&
-      !(await onConfirm({
-        title: safety.gate ? "重启并检查" : "重启环境并加载检测组件？",
-        body: "当前终端会话将结束。请先保存文件，浏览器登录与项目文件会保留。",
-        confirm: "重启并检查",
-      }))
-    )
-      return;
     try {
-      await api(canRecheck ? "/safety/check" : "/start", {});
+      await check.run();
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+  const repairShare = async () => {
+    setError("");
+    try {
+      await api("/safety/repair-share", {});
     } catch (e) {
       setError(e.message);
     }
@@ -117,7 +135,8 @@ export function SafetyPanel({
   };
   const copy = async () => {
     try {
-      await writeClipboard(JSON.stringify(reportForSharing(report), null, 2));
+      const shared = reportForSharing(report, text => localizeBackendMessage(text, tr));
+      await writeClipboard(JSON.stringify(shared, null, 2));
       setNotice("已复制报告，不含代理凭据、IP 地址和本机路径");
     } catch {
       setError("无法写入本机剪贴板，请检查浏览器的剪贴板权限。");
@@ -136,9 +155,14 @@ export function SafetyPanel({
           <span className="save-note">
             {busy ? localizeBackendMessage(status.job.message, tr) : tr("外网关闭时，离线终端和文件仍可使用")}
           </span>
-          {(online || network.mode === "checking") && (
+          {(online || network.mode === "checking" || retryPending) && (
             <button onClick={pause}>
               {network.mode === "checking" ? tr("取消检测并关闭外网") : tr("暂停外网")}
+            </button>
+          )}
+          {canRepairShare(status) && (
+            <button disabled={busy} onClick={repairShare}>
+              {tr("在线恢复共享并重检")}
             </button>
           )}
           <button className="primary" disabled={busy} onClick={run}>
@@ -151,11 +175,7 @@ export function SafetyPanel({
               ? tr("检查进行中")
               : online
                 ? tr("暂停外网并重检")
-                : canRecheck
-                  ? tr("重新检测")
-                  : status.vm_running
-                    ? tr("重启并检查")
-                    : tr("启动并检查")}
+                : check.label}
           </button>
         </>
       }

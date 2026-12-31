@@ -31,13 +31,26 @@ func validNotificationMode(mode string) bool {
 }
 
 func LoadNotificationPreferences(profile string) NotificationPreferences {
+	pref, err := readNotificationPreferences(profile)
+	if err != nil {
+		return defaultNotificationPreferences()
+	}
+	return pref
+}
+
+// Background delivery can safely fall back to silence. An editor needs to
+// distinguish a new profile from a file it must not overwrite.
+func readNotificationPreferences(profile string) (NotificationPreferences, error) {
 	pref := defaultNotificationPreferences()
 	data, err := os.ReadFile(filepath.Join(profile, NotificationPreferenceFile))
-	if err != nil {
-		return pref
+	if os.IsNotExist(err) {
+		return pref, nil
 	}
-	if json.Unmarshal(data, &pref) != nil {
-		return defaultNotificationPreferences()
+	if err != nil {
+		return pref, err
+	}
+	if err := json.Unmarshal(data, &pref); err != nil {
+		return defaultNotificationPreferences(), err
 	}
 	if !validNotificationMode(pref.TurnCompletion) {
 		pref.TurnCompletion = "off"
@@ -45,7 +58,7 @@ func LoadNotificationPreferences(profile string) NotificationPreferences {
 	if !validNotificationMode(pref.Approval) {
 		pref.Approval = "off"
 	}
-	return pref
+	return pref, nil
 }
 
 func (s *Endpoint) notificationProfileDir() string {
@@ -55,24 +68,57 @@ func (s *Endpoint) notificationProfileDir() string {
 	return s.Profile
 }
 
+type notificationPatch struct {
+	TurnCompletion *string `json:"turn_completion"`
+	Approval       *string `json:"approval"`
+	Sound          *bool   `json:"sound"`
+}
+
+func (s *Endpoint) saveNotificationPatch(profile string, patch notificationPatch) (NotificationPreferences, error) {
+	// Endpoints are created per request. Serialize only the local file merge
+	// on their shared listener state, never the request or response stream.
+	s.notificationMu.Lock()
+	defer s.notificationMu.Unlock()
+	pref, err := readNotificationPreferences(profile)
+	if err != nil {
+		return pref, err
+	}
+	if patch.TurnCompletion != nil {
+		pref.TurnCompletion = *patch.TurnCompletion
+	}
+	if patch.Approval != nil {
+		pref.Approval = *patch.Approval
+	}
+	if patch.Sound != nil {
+		pref.Sound = *patch.Sound
+	}
+	return pref, WritePrivate(filepath.Join(profile, NotificationPreferenceFile), pref)
+}
+
 func (s *Endpoint) NotificationPreferences(w http.ResponseWriter, r *http.Request) {
 	profile := s.notificationProfileDir()
-	path := filepath.Join(profile, NotificationPreferenceFile)
 	if r.Method == http.MethodPost {
-		pref := LoadNotificationPreferences(profile)
-		if !ReadJSON(w, r, &pref, 2048) {
+		var patch notificationPatch
+		if !ReadJSON(w, r, &patch, 2048) {
 			return
 		}
-		if !validNotificationMode(pref.TurnCompletion) || !validNotificationMode(pref.Approval) {
+		if (patch.TurnCompletion != nil && !validNotificationMode(*patch.TurnCompletion)) ||
+			(patch.Approval != nil && !validNotificationMode(*patch.Approval)) {
 			http.Error(w, "请选择有效的通知方式。", http.StatusBadRequest)
 			return
 		}
-		if err := WritePrivate(path, pref); err != nil {
+		pref, err := s.saveNotificationPatch(profile, patch)
+		if err != nil {
 			http.Error(w, "无法保存通知设置，请重试。", http.StatusInternalServerError)
 			return
 		}
 		JSONReply(w, pref)
 		return
 	}
-	JSONReply(w, LoadNotificationPreferences(profile))
+	pref, err := readNotificationPreferences(profile)
+	if err != nil {
+		http.Error(w, "无法读取通知设置。请检查 notifications.json 文件后重试。", http.StatusInternalServerError)
+		return
+	}
+	JSONReply(w, pref)
 }

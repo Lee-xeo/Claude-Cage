@@ -153,9 +153,12 @@ def target_paths(work_home: Path, browser_home: Path):
         "claude_desktop": [
             (work_home, work_home / ".config" / "Claude"),
             (work_home, work_home / ".cache" / "Claude"),
+            (work_home, work_home / ".cache" / "mesa_shader_cache"),
+            (work_home, work_home / ".cache" / "mesa_shader_cache_db"),
             (work_home, work_home / ".local" / "share" / "Claude"),
             (work_home, work_home / ".local" / "share" / "desktop-profiles"),
             (work_home, work_home / ".local" / "share" / "keyrings"),
+            (work_home, work_home / ".local" / "state" / "desktop-identities"),
         ],
         "editor_state": [
             (work_home, work_home / ".local" / "share" / "code-server"),
@@ -220,7 +223,7 @@ class DeviceResetter:
             entries = sorted(self.recovery_root.iterdir(), key=lambda p: p.name, reverse=True)
         except OSError:
             return batches
-        for entry in entries:
+        for entry in sorted(entries, key=lambda e: len(Path(e["original"]).parts)):
             if not BATCH_RE.match(entry.name) or not entry.is_dir():
                 continue
             manifest_path = entry / "manifest.json"
@@ -336,7 +339,7 @@ class DeviceResetter:
         ]
         subprocess.run(["systemctl", "stop", *services], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def rotate_os_identity(self, hostname: str, machine_id: str, old_mac: str, new_mac: str, old_ext_suffix: str):
+    def rotate_os_identity(self, hostname: str, machine_id: str, old_mac: str, new_mac: str, old_ext_suffix: str, *, keep_ssh=False):
         if hostname:
             if not HOST_RE.match(hostname):
                 raise Refused("invalid_hostname")
@@ -394,6 +397,8 @@ class DeviceResetter:
             if old_ext.exists() and not old_ext.is_symlink():
                 shutil.rmtree(old_ext, ignore_errors=True)
 
+        if keep_ssh:
+            return
         ssh_dir = self.etc_dir / "ssh"
         if ssh_dir.is_dir():
             for key_file in ssh_dir.glob("ssh_host_*"):
@@ -546,7 +551,7 @@ class DeviceResetter:
         had_partial = False
         self.stop_guest_services()
 
-        for entry in entries:
+        for entry in sorted(entries, key=lambda e: len(Path(e["original"]).parts)):
             orig = Path(entry["original"])
             root = self.browser_home if entry.get("root") == "browser" else self.work_home
             stored = batch_dir / entry["stored"]
@@ -604,6 +609,17 @@ def dispatch(resetter: DeviceResetter, request: dict):
     action = request.get("action")
     if action == "inspect":
         return resetter.inspect()
+    if action == "migrate":
+        resetter.rotate_os_identity(request["hostname"], request["machine_id"], request["old_mac"],
+                                    request["new_mac"], "", keep_ssh=True)
+        return {"status": "ok", "os_rotated": True}
+    if action == "verify_migration":
+        matches = (read_text_safe(resetter.etc_dir / "machine-id") == request["machine_id"]
+                   and read_text_safe(resetter.etc_dir / "hostname") == request["hostname"]
+                   and os.uname().nodename == request["hostname"]
+                   and any(read_text_safe(path) == request["new_mac"]
+                           for path in Path("/sys/class/net").glob("*/address")))
+        return {"matches": matches}
     if action == "reset":
         return resetter.reset(request)
     if action == "restore":

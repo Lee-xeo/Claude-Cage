@@ -56,6 +56,18 @@ func servePlugin(kind string) {
 		tool.Meta = mcp.Meta{"ui": map[string]any{"visibility": []any{"app"}}}
 	}
 	mcp.AddTool(server, tool, func(_ context.Context, _ *mcp.CallToolRequest, in input) (*mcp.CallToolResult, output, error) {
+		if kind == "write" && in.Text == "commit" {
+			name := os.Getenv("TEST_WRITE_FILE")
+			if _, err := os.Stat(name); os.IsNotExist(err) {
+				if err := os.WriteFile(name, []byte("once"), 0600); err != nil {
+					panic(err)
+				}
+				os.Exit(3) // No response after the write.
+			}
+			if err := os.WriteFile(name, []byte("twice"), 0600); err != nil {
+				panic(err)
+			}
+		}
 		if kind == "dies" && in.Text == "die" {
 			os.Exit(3)
 		}
@@ -165,15 +177,27 @@ func TestToolsAreOfferedOnlyToWhomTheyAreFor(t *testing.T) {
 	if !slices.Equal(slices.Sorted(slices.Values(page)), []string{"page_action", "repeat_text"}) {
 		t.Fatalf("offered to the page: %v", page)
 	}
-	for _, info := range plugin.ToolList() {
-		if info.PageOnly != (info.Name == "page_action") {
-			t.Fatalf("%s page only: %t", info.Name, info.PageOnly)
-		}
+	if list := plugin.ToolList(); len(list) != 2 || slices.ContainsFunc(list, func(info ToolInfo) bool { return info.Name == "page_action" }) {
+		t.Errorf("plugin details should list only Claude tools: %+v", list)
+	}
+	asked := 0
+	plugin.Approve = func(_ context.Context, req ToolRequest) error {
+		asked++
+		return errors.New("denied")
 	}
 	if result, err := plugin.CallFromView(ctx, "page_action", json.RawMessage(`{"text":"x"}`), time.Minute); err != nil || result.IsError {
 		t.Fatalf("the page's own tool: %v %+v", err, result)
 	}
 	var refused *RefusedError
+	if _, err := plugin.CallFromView(ctx, "repeat_text", json.RawMessage(`{"text":"x"}`), time.Minute); err != nil || asked != 0 {
+		t.Fatalf("page call entered Claude approval: %v, asked %d", err, asked)
+	}
+	if _, err := plugin.CallForModel(ctx, "repeat_text", json.RawMessage(`{"text":"x"}`)); !errors.As(err, &refused) || asked != 1 {
+		t.Fatalf("model call bypassed approval: %v, asked %d", err, asked)
+	}
+	if _, err := plugin.CallFromWorkbench(ctx, "repeat_text", nil); !errors.As(err, &refused) || asked != 2 {
+		t.Fatalf("built-in action bypassed approval: %v, asked %d", err, asked)
+	}
 	if _, err := plugin.CallFromView(ctx, "model_action", json.RawMessage(`{"text":"x"}`), time.Minute); !errors.As(err, &refused) {
 		t.Fatalf("the page called a tool that is the model's alone: %v", err)
 	}
@@ -702,5 +726,41 @@ func TestPluginPromptsAreForwardedAndFallbackGenerated(t *testing.T) {
 	// Runtime prompt output containing a reserved word is rejected.
 	if _, err := session.GetPrompt(ctx, &mcp.GetPromptParams{Name: "leaky_prompt"}); err == nil {
 		t.Fatal("expected leaky_prompt returning reserved wording to be refused")
+	}
+}
+
+func TestProjectPageDoesNotReplayAnInterruptedCall(t *testing.T) {
+	t.Setenv("TEST_PLUGIN", "write")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	name := filepath.Join(dir, "writes")
+	t.Setenv("TEST_WRITE_FILE", name)
+	server := MCPServer{ID: "main", Command: []string{exe, ProjectDirPlaceholder}}
+	manifest := Manifest{Name: "writer", Contributes: &Contributes{MCPServers: []MCPServer{server}}}
+	plugin := &External{Manifest: manifest, Dir: dir, ProjectDir: "first"}
+	if err := plugin.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer plugin.Close()
+	_, err = plugin.CallFromView(t.Context(), "repeat_text", json.RawMessage(`{"text":"commit"}`), time.Minute)
+	if data, readErr := os.ReadFile(name); err == nil || readErr != nil || string(data) != "once" {
+		t.Fatalf("write %q, read %v, call %v", data, readErr, err)
+	}
+	// The next user action should work without reloading the plugin.
+	result, err := plugin.CallFromView(t.Context(), "repeat_text", json.RawMessage(`{"text":"ok"}`), time.Minute)
+	if err != nil || result.IsError {
+		t.Fatalf("next call: %v %+v", err, result)
+	}
+
+	// A closed client cannot have delivered this call. Reopen and run it.
+	if err := plugin.session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	result, err = plugin.CallFromView(t.Context(), "repeat_text", json.RawMessage(`{"text":"again"}`), time.Minute)
+	if err != nil || result.IsError {
+		t.Fatalf("closed before dispatch: %v %+v", err, result)
 	}
 }

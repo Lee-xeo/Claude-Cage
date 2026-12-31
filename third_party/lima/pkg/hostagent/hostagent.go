@@ -432,7 +432,9 @@ func (a *HostAgent) Run(ctx context.Context) (err error) {
 		if hosts == nil {
 			hosts = make(map[string]string)
 		}
-		hosts["host.lima.internal"] = networks.SlirpGateway
+		if a.instConfig.GuestIdentity == nil {
+			hosts["host.lima.internal"] = networks.SlirpGateway
+		}
 		name := limayaml.GuestHostname(a.instConfig, a.instName)
 		hosts[name] = networks.SlirpIPAddress
 		// The guest reaches this server on the host's loopback, past any

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,10 +21,41 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
-func TestDesktopCatalogUsesStableNumbersWithoutStartingGuest(t *testing.T) {
+func TestStandaloneBrowserDesktopCallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Debian session uses Bash and Unix sockets")
+	}
+	s := testServer(t)
+	// A first browser can predate the account that claimed it.
+	owner, browser := strings.Repeat("b", 24), strings.Repeat("a", 24)
+	a := claudeAccount{ID: owner, DesktopInstanceID: "default", BrowserInstanceID: browser, BrowserProfile: true}
+	if err := s.saveClaudeAccounts(claudeAccountList{Accounts: []claudeAccount{a}}); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := s.defaultDesktopScope(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Use the real binding from the launcher in the socket and MIME test.
+	dir := t.TempDir()
+	script := "set -eu\nsudo() { \"$@\"; }\n" + strings.ReplaceAll(scope, "/run/systemd/system/desktop-session.service.d", "desktop-session")
+	write := exec.CommandContext(t.Context(), "bash", "-c", script)
+	write.Dir = dir
+	if out, err := write.CombinedOutput(); err != nil {
+		t.Fatalf("desktop scope: %v\n%s", err, out)
+	}
+	cmd := exec.CommandContext(t.Context(), "python3", "-I", "../cage/desktop-files.test.py",
+		"FileBrokerTests.test_standalone_browser_returns_login_to_the_original_desktop")
+	cmd.Env = append(os.Environ(), "TEST_DESKTOP_SCOPE="+filepath.Join(dir, "desktop-session", "account-scope"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("desktop callback: %v\n%s", err, out)
+	}
+}
+
+func TestDesktopCatalogClosesNumberGapsWithoutReorderingOrStartingGuest(t *testing.T) {
 	s := testServer(t)
 	accounts := []claudeAccount{{ID: strings.Repeat("a", 24), Label: "工作", Number: 9, DesktopDedicatedNetwork: true}, {ID: strings.Repeat("b", 24), Label: "个人", Number: 3}}
-	if err := s.saveClaudeAccounts(claudeAccountList{Accounts: accounts}); err != nil {
+	if err := writePrivate(filepath.Join(s.profile, "claude-accounts.json"), claudeAccountList{Accounts: accounts}); err != nil {
 		t.Fatal(err)
 	}
 	var view struct {
@@ -34,10 +66,10 @@ func TestDesktopCatalogUsesStableNumbersWithoutStartingGuest(t *testing.T) {
 	if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &view) != nil || !view.Supported || len(view.Accounts) != 2 {
 		t.Fatalf("catalog: %d %s", resp.Code, resp.Body.String())
 	}
-	if a := view.Accounts[0]; a.Number != 9 || a.ID != accounts[0].ID || a.Running || a.Dedicated {
+	if a := view.Accounts[0]; a.Number != 1 || a.ID != accounts[0].ID || a.Running || a.Dedicated {
 		t.Fatalf("incorrect account state: %+v", a)
 	}
-	if a := view.Accounts[1]; a.Number != 3 || a.Dedicated {
+	if a := view.Accounts[1]; a.Number != 2 || a.ID != accounts[1].ID || a.Dedicated {
 		t.Fatalf("second entry: %+v", a)
 	}
 }
@@ -96,7 +128,7 @@ func TestDesktopMetadataRenameHTTP(t *testing.T) {
 		t.Fatalf("missing instance rename: %d", w.Code)
 	}
 	var updated desktopEntry
-	if w := request(s, "POST", "/api/desktop-instances/"+instanceID+"/metadata", s.origin, `{"label":" 研发专用桌面 "}`, true); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &updated) != nil || updated.Label != "研发专用桌面" || updated.Number != 2 {
+	if w := request(s, "POST", "/api/desktop-instances/"+instanceID+"/metadata", s.origin, `{"label":" 研发专用桌面 "}`, true); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &updated) != nil || updated.Label != "研发专用桌面" || updated.Number != 1 {
 		t.Fatalf("rename bound desktop: %d %s", w.Code, w.Body.String())
 	}
 	if w := request(s, "POST", "/api/desktop-instances/default/metadata", s.origin, `{"label":"主力桌面"}`, true); w.Code != http.StatusOK {
@@ -254,13 +286,12 @@ func TestDesktopInstanceResizeHTTP(t *testing.T) {
 	}
 }
 
-func TestDesktopBrowserControlsFollowTheRunningDisplay(t *testing.T) {
+func TestDesktopBrowserKeepsLegacyWheelScale(t *testing.T) {
 	for _, scale := range []string{"", " 1.5", " 2"} {
-		old, ok := accountDesktopCredentials([]byte("abcd12341" + scale))
-		next, valid := accountDesktopCredentials([]byte("abcd12341" + scale + " tabs"))
-		if !ok || !valid || old["browser_tabs"] == true || next["browser_tabs"] != true ||
-			old["display_scale"] != next["display_scale"] || old["dynamic_scale"] != next["dynamic_scale"] {
-			t.Fatalf("browser controls or density mismatch for %q", scale)
+		regular, ok := accountDesktopCredentials([]byte("abcd12341" + scale))
+		fine, ready := accountDesktopCredentials([]byte("abcd12341" + scale + " fine"))
+		if !ok || !ready || fine["browser_wheel_divisor"] != cage.BrowserWheelDivisor || regular["browser_wheel_divisor"] != 0 || fine["display_scale"] != regular["display_scale"] || fine["dynamic_scale"] != regular["dynamic_scale"] {
+			t.Fatalf("incorrect wheel or density for %q", scale)
 		}
 	}
 }
@@ -446,7 +477,6 @@ func TestLinuxAccountDesktopScriptWiresPortalAndIsolatedInput(t *testing.T) {
 		"--property=EnvironmentFile=-/etc/workbench/environment",
 		"client_runtime=(/usr/bin/python3 -I /usr/local/bin/client_runtime.py)",
 		`${client_runtime[@]+"${client_runtime[@]}"} claude-desktop`,
-		"browser-language",
 		"unset browser_lang",
 		"dbus-update-activation-environment DISPLAY XAUTHORITY HOME XDG_RUNTIME_DIR TZ LANG LC_ALL",
 		`--lang=${desktop_lang}`,
@@ -687,5 +717,38 @@ func TestAccountDesktopFailureDiagnostics(t *testing.T) {
 	msg := events[len(events)-1].Message
 	if !strings.Contains(msg, "action=stop") || !strings.Contains(strings.ToLower(msg), "bad configuration option") || strings.Contains(msg, s.profile) {
 		t.Fatalf("unusable or unredacted failure %s", msg)
+	}
+}
+
+func TestDesktopSwitchWaitsForOriginalJob(t *testing.T) {
+	s := testServer(t)
+	release := make(chan struct{})
+	job, err := s.submitJob("desktop-instance-start", func() error {
+		<-release
+		return errors.New("activation failed")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/agent/jobs/" + job.ID
+	read := func(query string) Job {
+		t.Helper()
+		w := request(s, "GET", path+query, s.origin, "", true)
+		var state Job
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &state) != nil || state.ID != job.ID {
+			t.Fatalf("switch status: %d %s", w.Code, w.Body.String())
+		}
+		return state
+	}
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	timer := time.AfterFunc(5*time.Second, unblock)
+	defer timer.Stop()
+	if !read("").Running {
+		t.Fatal("plain status request waited for the switch")
+	}
+	timer.Reset(30 * time.Millisecond)
+	if result := read("?wait=1"); result.Running || result.Error == "" {
+		t.Fatalf("wait did not return the failed activation: %+v", result)
 	}
 }

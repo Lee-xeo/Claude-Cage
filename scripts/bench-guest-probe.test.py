@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import mock_open, patch
 
 spec = importlib.util.spec_from_file_location('bench_guest_probe', Path(__file__).with_name('bench-guest-probe.py'))
 probe = importlib.util.module_from_spec(spec)
@@ -41,6 +42,20 @@ class Parsing(unittest.TestCase):
         )
         self.assertEqual(probe.parse_sent(text), (2, 2000))
         self.assertEqual(probe.parse_sent(''), (0, 0))
+
+    def test_connected_viewer_without_sent_bytes_is_counted(self):
+        # An established but idle TCP socket can omit the bytes_sent field.
+        text = (
+            'ESTAB 0 0 127.0.0.1:15900 127.0.0.1:40112\n\t cubic rto:204 bytes_sent:1500\n'
+            'ESTAB 0 0 127.0.0.1:15900 127.0.0.1:40118\n\t cubic rto:204\n'
+        )
+        self.assertEqual(probe.parse_sent(text), (2, 1500))
+
+    def test_busy_cpu_does_not_double_count_guest_ticks(self):
+        # Linux includes guest time in user and guest_nice in nice.
+        line = 'cpu  100 20 30 40 50 60 70 80 90 10\n'
+        with patch('builtins.open', mock_open(read_data=line)):
+            self.assertEqual(probe.busy_ticks(), 360)
 
 
 class Summary(unittest.TestCase):

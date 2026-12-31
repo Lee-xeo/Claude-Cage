@@ -1,12 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Bell, BellOff, CheckCircle2, ExternalLink, LoaderCircle, Send } from "lucide-react";
-import { api, native, nativeAvailable } from "./api";
+import { native, nativeAvailable } from "./api";
 import { InlineSelect } from "./inline-select";
 import { activeInterfaceLanguage, defaultLanguage, useTranslation } from "./interface-language.mjs";
-import {
-  defaultNotificationPreferences,
-  normalizeNotificationPreferences,
-} from "./notifications.mjs";
 import "./notification-settings.css";
 
 function browserPermissionStatus() {
@@ -22,98 +18,89 @@ function browserPermissionStatus() {
   };
 }
 
-export function NotificationSettings({ onUpdated }) {
+export function NotificationSettings({ preferences }) {
   const tr = useTranslation();
-  const [prefs, setPrefs] = useState(defaultNotificationPreferences);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const { prefs, phase, reload, save } = preferences;
   const [testing, setTesting] = useState(false);
+  const [requesting, setRequesting] = useState(false);
   const [systemStatus, setSystemStatus] = useState(null);
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
+  const live = useRef(false);
+  const statusRequest = useRef(0);
+  const latestStatus = useRef(null);
+  const prompting = useRef(false);
+  const busy = phase !== "ready" || testing || requesting;
 
-  const refreshSystemStatus = async () => {
-    if (nativeAvailable()) {
-      try {
-        const result = await native("notificationStatus");
-        setSystemStatus(result);
-        return result;
-      } catch {
-        const fallback = { supported: false, permission: "unsupported", canOpenSettings: false };
-        setSystemStatus(fallback);
-        return fallback;
-      }
+  const refreshSystemStatus = useCallback(async () => {
+    if (!live.current || prompting.current) return;
+    const request = ++statusRequest.current;
+    let status;
+    try {
+      status = nativeAvailable() ? await native("notificationStatus") : browserPermissionStatus();
+    } catch {
+      status = { supported: false, permission: "unsupported", canOpenSettings: false };
     }
-    const browser = browserPermissionStatus();
-    setSystemStatus(browser);
-    return browser;
-  };
-
-  useEffect(() => {
-    const controller = new AbortController();
-    Promise.allSettled([
-      api("/client/notifications", undefined, undefined, {}, { signal: controller.signal }),
-      refreshSystemStatus(),
-    ]).then(([savedResult]) => {
-      if (controller.signal.aborted) return;
-      if (savedResult.status === "fulfilled") {
-        setPrefs(normalizeNotificationPreferences(savedResult.value));
-      } else {
-        setError(savedResult.reason?.message || tr("无法读取通知设置，请重试。"));
-      }
-      setLoading(false);
-    });
-    const onFocus = () => {
-      void refreshSystemStatus();
-    };
-    window.addEventListener("focus", onFocus);
-    window.addEventListener("cage-window-focus", onFocus);
-    return () => {
-      controller.abort();
-      window.removeEventListener("focus", onFocus);
-      window.removeEventListener("cage-window-focus", onFocus);
-    };
+    if (request === statusRequest.current) {
+      latestStatus.current = status;
+      setSystemStatus(status);
+    }
   }, []);
 
-  const persist = async (patch) => {
-    const next = normalizeNotificationPreferences({ ...prefs, ...patch });
-    setPrefs(next);
-    setSaving(true);
+  useEffect(() => {
+    live.current = true;
+    void reload();
+    void refreshSystemStatus();
+    window.addEventListener("focus", refreshSystemStatus);
+    window.addEventListener("cage-window-focus", refreshSystemStatus);
+    return () => {
+      live.current = false;
+      statusRequest.current++;
+      window.removeEventListener("focus", refreshSystemStatus);
+      window.removeEventListener("cage-window-focus", refreshSystemStatus);
+    };
+  }, [reload, refreshSystemStatus]);
+
+  const requestPermission = async () => {
+    if (prompting.current) return;
+    prompting.current = true;
+    statusRequest.current++;
+    setRequesting(true);
     setError("");
     setFeedback("");
     try {
-      const saved = normalizeNotificationPreferences(await api("/client/notifications", next));
-      setPrefs(saved);
-      onUpdated?.(saved);
-      window.dispatchEvent(new CustomEvent("cage-notification-preferences", { detail: saved }));
-      const enablesAny = saved.turn_completion !== "off" || saved.approval !== "off";
-      if (enablesAny && systemStatus?.supported && systemStatus.permission === "not_determined") {
-        await requestPermission();
+      let status;
+      if (nativeAvailable()) {
+        status = await native("requestNotificationPermission");
+      } else if (typeof window.Notification === "function") {
+        await window.Notification.requestPermission();
+        status = browserPermissionStatus();
       }
+      if (!live.current) return;
+      if (status) {
+        latestStatus.current = status;
+        setSystemStatus(status);
+      }
+      return status;
     } catch (e) {
-      setError(e.message || tr("无法保存通知设置，请重试。"));
+      setError(e.message || tr("无法请求系统通知权限。"));
     } finally {
-      setSaving(false);
+      prompting.current = false;
+      setRequesting(false);
     }
   };
 
-  const requestPermission = async () => {
+  const persist = async (patch) => {
     setError("");
     setFeedback("");
-    try {
-      if (nativeAvailable()) {
-        const updated = await native("requestNotificationPermission");
-        setSystemStatus(updated);
-        return updated;
-      }
-      if (typeof window.Notification === "function") {
-        await window.Notification.requestPermission();
-        return refreshSystemStatus();
-      }
-    } catch (e) {
-      setError(e.message || tr("无法请求系统通知权限。"));
+    const saved = await save(patch);
+    if (!saved || !live.current) return;
+    const enabled = ["turn_completion", "approval"].some(key =>
+      key in patch && prefs[key] === "off" && saved[key] !== "off");
+    const status = latestStatus.current;
+    if (enabled && status?.supported && status.permission === "not_determined") {
+      await requestPermission();
     }
-    return systemStatus;
   };
 
   const openSystemSettings = async () => {
@@ -133,7 +120,7 @@ export function NotificationSettings({ onUpdated }) {
       if (nativeAvailable()) {
         // The system permission prompt appears only from this explicit action
         // or from turning notifications on, never from a background event.
-        if (systemStatus?.permission === "not_determined") await requestPermission();
+        if (systemStatus?.permission === "not_determined" && !(await requestPermission())) return;
         const result = await native("showNotification", {
           id: "cage-test-" + Date.now(),
           title: tr("Cage 通知测试"),
@@ -232,7 +219,7 @@ export function NotificationSettings({ onUpdated }) {
           </div>
           <div className="notification-permission-actions">
             {permission === "not_determined" && (
-              <button type="button" className="secondary-button" onClick={requestPermission} disabled={saving}>
+              <button type="button" className="secondary-button" onClick={requestPermission} disabled={busy}>
                 {tr("允许通知")}
               </button>
             )}
@@ -257,7 +244,7 @@ export function NotificationSettings({ onUpdated }) {
           <InlineSelect
             aria-label={tr("回合完成通知")}
             value={prefs.turn_completion}
-            disabled={loading || saving}
+            disabled={busy}
             onValueChange={(value) => persist({ turn_completion: value })}
           >
             {modeOptions.map(([value, label]) => (
@@ -278,7 +265,7 @@ export function NotificationSettings({ onUpdated }) {
           <InlineSelect
             aria-label={tr("等待确认通知")}
             value={prefs.approval}
-            disabled={loading || saving}
+            disabled={busy}
             onValueChange={(value) => persist({ approval: value })}
           >
             {modeOptions.map(([value, label]) => (
@@ -299,7 +286,7 @@ export function NotificationSettings({ onUpdated }) {
           role="switch"
           type="checkbox"
           checked={prefs.sound}
-          disabled={loading || saving || allOff}
+          disabled={busy || allOff}
           onChange={(e) => persist({ sound: e.target.checked })}
         />
       </label>}
@@ -309,7 +296,7 @@ export function NotificationSettings({ onUpdated }) {
           type="button"
           className="secondary-button"
           onClick={sendTestNotification}
-          disabled={loading || testing || permission === "unsupported" || permission === "unavailable"}
+          disabled={busy || permission === "unsupported" || permission === "unavailable"}
         >
           {testing ? <LoaderCircle size={15} className="spin" /> : <Send size={15} />}
           {tr("发送测试通知")}
@@ -317,6 +304,14 @@ export function NotificationSettings({ onUpdated }) {
         {feedback && <span className="footnote" role="status">{feedback}</span>}
       </div>
 
+      {preferences.error && (
+        <div>
+          <p className="error-message" role="alert">{tr(preferences.error)}</p>
+          {phase === "failed" && (
+            <button type="button" className="secondary-button" onClick={reload}>{tr("重试")}</button>
+          )}
+        </div>
+      )}
       {error && (
         <p className="error-message" role="alert">
           {tr(error)}

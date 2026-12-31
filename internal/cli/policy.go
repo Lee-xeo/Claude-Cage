@@ -16,10 +16,10 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/state"
 )
 
-// The network and guarded-files policies are read when a VM boots, by its
-// hostagent, and kept until it stops. Starting a VM records what they were
-// (PolicyOf); a later start that finds the VM running says so when they
-// differ now.
+// A standalone hostagent keeps both policies from boot. Cage replaces the
+// network policy and disables the guarded-files hook in limaembed.Run.
+// Actual changes to the VM's shares are checked separately in start.go.
+const managedNetworkWarning = netguard.FileName + ": Cage-managed VMs ignore the rules in this file, even after a restart."
 
 // quiet is AGENT_VM_QUIET=1: notices that are not about a risk to the host
 // are not printed.
@@ -56,6 +56,11 @@ func policyFingerprint(st state.Dir) string {
 
 // recordPolicy notes the policies the VM was just booted with.
 func (s *start) recordPolicy() {
+	if isCageMode() {
+		// A previous standalone boot's fingerprint no longer describes this VM.
+		os.Remove(s.state.Marker(state.PolicyOf, s.name))
+		return
+	}
 	if err := s.state.Write(state.PolicyOf+s.name, []byte(policyFingerprint(s.state)+"\n")); err != nil {
 		s.warnf("Warning: could not record the network and guarded-files policies VM '%s' booted with: %v", s.name, err)
 	}
@@ -65,6 +70,9 @@ func (s *start) recordPolicy() {
 // than the ones in force now. A VM with no record (booted by an agent-vm
 // that kept none) is not said anything about.
 func (s *start) notePolicyChange() {
+	if isCageMode() {
+		return // Older Cage builds also recorded the standalone fingerprint.
+	}
 	booted := s.state.ReadMarker(state.PolicyOf, s.name)
 	if booted == "" || booted == policyFingerprint(s.state) {
 		return
@@ -73,13 +81,18 @@ func (s *start) notePolicyChange() {
 		s.name, netguard.FileName, guard.FileName)
 }
 
-// warnDomains says, once per start, that the network file's 'domain' lines
-// are experimental.
-func warnDomains(st state.Dir, w io.Writer) {
+// warnNetworkPolicy explains which rules the hostagent will apply.
+func warnNetworkPolicy(st state.Dir, w io.Writer) {
 	if quiet() {
 		return
 	}
-	if pol, err := netguard.Load(string(st)); err == nil && len(pol.Domains) > 0 {
+	pol, err := netguard.Load(string(st))
+	if err != nil || !pol.HasFileRules() {
+		return
+	}
+	if isCageMode() {
+		fmt.Fprintln(w, "Warning:", managedNetworkWarning)
+	} else if len(pol.Domains) > 0 {
 		fmt.Fprintf(w, "Warning: the 'domain' lines in %s are experimental: do not rely on them alone to confine a VM. AGENT_VM_QUIET=1 hides this.\n", st.Path(netguard.FileName))
 	}
 }

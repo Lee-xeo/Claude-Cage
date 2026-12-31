@@ -11,6 +11,7 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
 	"github.com/Lee-xeo/Claude-Cage/internal/controlapi"
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/storagepath"
 )
 
 func (s *Server) localVMStorage() bool {
@@ -115,6 +116,9 @@ func (s *Server) recoverEnvironmentStorage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.launchRequest(w, r, "storage-recovery", func() error {
+		if err := s.loadWorkbenchPreferences(); err != nil {
+			return s.failStorageRecovery(err)
+		}
 		s.setMessage("正在恢复环境存储并检查数据位置…")
 		if err := cage.RecoverStorage(s.operationContext(), s.profile, nil); err != nil {
 			return s.failStorageRecovery(err)
@@ -164,7 +168,7 @@ func (s *Server) environmentStorage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		suggested := ""
-		if !location.Custom && !location.HasEnvironment {
+		if !location.Custom && !location.HasEnvironment && storagepath.CloneRoot(s.profile) == s.profile {
 			initialization, err := s.initializationState()
 			if err != nil {
 				requestError(w, err)

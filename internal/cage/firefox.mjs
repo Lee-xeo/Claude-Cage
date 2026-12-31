@@ -1,8 +1,16 @@
 // Shared Firefox WebDriver BiDi transport. Each display owns its process and profile.
-import { spawn } from "node:child_process";
-import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
-import { join } from "node:path";
+import { execFile, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { stopFailedBrowser } from "./browser-launch.mjs";
+
+// Openbox focus can change without a navigation or a tab command.
+export function watchActiveWindow(changed) {
+  const watch = spawn("xprop", ["-root", "-spy", "_NET_ACTIVE_WINDOW"], { stdio: ["ignore", "pipe", "ignore"] });
+  watch.stdout.on("data", () => changed().catch(() => {}));
+  watch.on("error", () => console.error("Window focus notifications unavailable"));
+  return watch;
+}
 
 const allocated = new Set();
 function allocate() {
@@ -15,17 +23,19 @@ function allocate() {
   throw new Error("Firefox 会话已满");
 }
 
+const runFile = promisify(execFile);
+const profileHelper = fileURLToPath(new URL("./firefox-profile.py", import.meta.url));
+
 export async function prepareFirefox(profile, language, proxyPort, downloadPath) {
-  await mkdir(profile, { recursive: true, mode: 0o700 });
   const prefs = {
-    "intl.accept_languages": [...new Set([language, language.split("-")[0]])].join(","),
-    "intl.locale.requested": language,
     "browser.shell.checkDefaultBrowser": false,
     "browser.aboutwelcome.enabled": false,
     "browser.startup.homepage_override.mstone": "ignore",
     "browser.startup.page": proxyPort ? 0 : 3,
     "browser.sessionstore.resume_from_crash": !proxyPort,
-    "browser.tabs.closeWindowWithLastTab": false,
+    // The desktop controller already replaces the last tab across all
+    // windows. Only the phone's separate session keeps its window alive.
+    "browser.tabs.closeWindowWithLastTab": !proxyPort,
     "browser.tabs.warnOnClose": false,
     "browser.newtabpage.enabled": false,
     "browser.warnOnQuitShortcut": false,
@@ -55,34 +65,10 @@ export async function prepareFirefox(profile, language, proxyPort, downloadPath)
     }),
   };
   if (!proxyPort) {
-    prefs["toolkit.legacyUserProfileCustomizations.stylesheets"] = true;
-    await hideFirefoxBars(profile);
+    // BiDi's simulated focus leaves the old Openbox window on screen.
+    prefs["focusmanager.testmode"] = false;
   }
-  const file = join(profile, "user.js");
-  await writeFile(
-    file + ".next",
-    Object.entries(prefs)
-      .map(([key, value]) => "user_pref(" + JSON.stringify(key) + ", " + JSON.stringify(value) + ");\n")
-      .join(""),
-    { mode: 0o600 },
-  );
-  await rename(file + ".next", file);
-}
-
-// Only profiles displayed with a workbench header use this stylesheet.
-export async function hideFirefoxBars(profile) {
-  const dir = join(profile, "chrome");
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const path = join(dir, "userChrome.css");
-  const rule = "#TabsToolbar, #nav-bar, #PersonalToolbar { visibility: collapse !important; }";
-  const old = await readFile(path, "utf8").catch(error => {
-    if (error.code !== "ENOENT") throw error;
-    return "";
-  });
-  if (!old.includes(rule)) {
-    await writeFile(path + ".next", old + "\n" + rule + "\n", { mode: 0o600 });
-    await rename(path + ".next", path);
-  }
+  await runFile("/usr/bin/python3", ["-I", profileHelper, profile, language, JSON.stringify(prefs)]);
 }
 
 export class Firefox {
@@ -144,6 +130,7 @@ export class Firefox {
           "browsingContext.contextCreated",
           "browsingContext.contextDestroyed",
           "browsingContext.navigationStarted",
+          "browsingContext.navigationFailed",
           "browsingContext.domContentLoaded",
           "browsingContext.load",
           "browsingContext.fragmentNavigated",
@@ -178,7 +165,7 @@ export class Firefox {
     for (const entry of this.pending.values()) entry.reject(new Error("Firefox 已断开"));
     this.pending.clear();
   }
-  request(method, params = {}, timeout = 6000) {
+  request(method, params = {}, timeout = 6000, acceptStart = false) {
     return new Promise((resolve, reject) => {
       if (this.socket?.readyState !== 1) return reject(new Error("Firefox 连接不可用"));
       const id = ++this.sequence;
@@ -191,7 +178,11 @@ export class Firefox {
         this.pending.delete(id);
         fn(value);
       };
-      this.pending.set(id, { resolve: done(resolve), reject: done(reject) });
+      const entry = { resolve: done(resolve), reject: done(reject) };
+      // Firefox ESR can defer a wait:none reply until HTTP headers arrive.
+      // A matching start event already confirms that Firefox took the URL.
+      if (acceptStart) entry.navigation = params;
+      this.pending.set(id, entry);
       this.socket.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -204,7 +195,16 @@ export class Firefox {
       else entry.resolve(result);
       return;
     }
-    if (method === "browsingContext.navigationStarted") this.documents.set(p.context, p.navigation);
+    if (method === "browsingContext.navigationStarted") {
+      this.documents.set(p.context, p.navigation);
+      for (const entry of this.pending.values()) {
+        const nav = entry.navigation;
+        if (nav && nav.context === p.context && (nav.url === undefined || nav.url === p.url)) {
+          entry.resolve({ navigation: p.navigation, url: p.url });
+          break;
+        }
+      }
+    }
     if (method === "browsingContext.contextDestroyed") this.documents.delete(p.context);
     this.onSignal?.(method, p);
     if (method === "browsingContext.contextCreated" && p.parent === null)
@@ -222,6 +222,24 @@ export class Firefox {
       browserContextId: t.userContext === "default" ? undefined : t.userContext,
       windowId: t.clientWindow,
     };
+  }
+  async focusedTab(tabs, activeId) {
+    // X11 can announce the new window before Firefox has focused it.
+    // Only recheck the brief gap with no active window. The caller drops
+    // observations superseded by another focus event or a tab selection.
+    let windowId;
+    for (const delay of [0, 50, 100]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      const { clientWindows } = await this.request("browser.getClientWindows", {});
+      windowId = clientWindows.find(w => w.active)?.clientWindow;
+      if (windowId) break;
+    }
+    if (!windowId || tabs.get(activeId)?.windowId === windowId) return;
+    const candidates = [...tabs.values()].filter(t => t.windowId === windowId);
+    if (candidates.length === 1) return candidates[0].targetId;
+    for (const tab of candidates) {
+      if (await this.evaluate(tab.targetId, 'document.visibilityState === "visible"', 1800)) return tab.targetId;
+    }
   }
   async tree() {
     return (await this.request("browsingContext.getTree", { maxDepth: 0 })).contexts.map((t) =>
@@ -242,9 +260,11 @@ export class Firefox {
     return result.result.value === undefined ? undefined : JSON.parse(result.result.value);
   }
   async info(tab) {
+    // A navigation can commit after getTree. Read the title and URL from
+    // the same document so login redaction applies to the right title.
     const meta = await this.evaluate(
       tab.targetId,
-      '({title:document.title,visible:document.visibilityState==="visible",back:window.navigation?.canGoBack,forward:window.navigation?.canGoForward})',
+      '({url:document.URL,title:document.title,visible:document.visibilityState==="visible",back:window.navigation?.canGoBack,forward:window.navigation?.canGoForward})',
       1800,
     ).catch(() => ({}));
     return { ...tab, ...meta };
@@ -318,9 +338,9 @@ export class Firefox {
           userContexts: p.browserContextId ? [p.browserContextId] : undefined,
         });
       case "Page.navigate":
-        return call("browsingContext.navigate", { context, url: p.url, wait: "none" });
+        return this.request("browsingContext.navigate", { context, url: p.url, wait: "none" }, timeout, p.acceptStart);
       case "Page.reload":
-        return call("browsingContext.reload", { context, wait: "none" });
+        return this.request("browsingContext.reload", { context, wait: "none" }, timeout, p.acceptStart);
       case "Page.getNavigationHistory": {
         const { back, forward, url } = await this.evaluate(
           context,

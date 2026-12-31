@@ -14,8 +14,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -128,7 +130,8 @@ type ToolRequest struct {
 	Plugin    string
 	Tool      string
 	Arguments string
-	// FromView says the plugin's own page made the call, not the model.
+	// FromView is used by built-in workbench actions that require approval.
+	// A plugin's own page never submits an approval request.
 	FromView bool
 }
 
@@ -237,15 +240,16 @@ func ExpandCommand(command []string, projectDir string) ([]string, error) {
 }
 
 // External is a plugin run as a child program. Its tools are offered under
-// their own names once they pass CheckWording; every call first goes
+// their own names once they pass CheckWording. Every model call goes
 // through Approve, if set.
 type External struct {
 	Manifest Manifest
 	Dir      string
 	// ProjectDir is substituted for ${PROJECT_DIR} in host plugin arguments.
-	ProjectDir   string
-	CheckProject func(string) error
-	Approve      func(context.Context, ToolRequest) error
+	ProjectDir    string
+	CheckProject  func(string) error
+	ProtectedDirs func() []string
+	Approve       func(context.Context, ToolRequest) error
 	// Env, if set, gives the variables added for the plugin's program on
 	// this computer, read again each time it starts.
 	Env func(context.Context) ([]string, error)
@@ -259,7 +263,32 @@ type External struct {
 	tools   []*mcp.Tool
 	prompts []*mcp.Prompt
 	// restarting serializes Restart, which starts the program outside mu.
-	restarting sync.Mutex
+	restarting      sync.Mutex
+	changingProject bool // under mu, while Restart has no active session
+}
+
+// Distinguish a client that was already closed from a lost response.
+// Both can report the same RPC error. Once a write has started even a
+// failed Write cannot guarantee that the plugin did not act.
+type dispatchKey struct{}
+type projectTransport struct{ *mcp.CommandTransport }
+type projectConnection struct{ mcp.Connection }
+
+func (t projectTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.CommandTransport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return projectConnection{conn}, nil
+}
+
+func (c projectConnection) Write(ctx context.Context, msg jsonrpc.Message) error {
+	if req, ok := msg.(*jsonrpc.Request); ok && req.Method == "tools/call" {
+		if dispatched, ok := ctx.Value(dispatchKey{}).(*atomic.Bool); ok {
+			dispatched.Store(true)
+		}
+	}
+	return c.Connection.Write(ctx, msg)
 }
 
 // Start runs the program and reads its tools and prompts. It fails, leaving
@@ -302,6 +331,7 @@ func (e *External) Restart(ctx context.Context, projectDir func() string) error 
 	defer e.restarting.Unlock()
 	e.mu.Lock()
 	old := e.session
+	e.changingProject = true
 	e.session = nil
 	if projectDir != nil {
 		e.ProjectDir = projectDir()
@@ -314,6 +344,7 @@ func (e *External) Restart(ctx context.Context, projectDir func() string) error 
 	session, tools, prompts, err := e.open(ctx, dir)
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.changingProject = false
 	if err != nil {
 		e.tools, e.prompts = nil, nil
 		return err
@@ -396,7 +427,12 @@ func (e *External) open(ctx context.Context, projectDir string) (*mcp.ClientSess
 	client := mcp.NewClient(&mcp.Implementation{Name: "computer", Version: "1"}, nil)
 	connect, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	session, err := client.Connect(connect, &mcp.CommandTransport{Command: cmd, TerminateDuration: 2 * time.Second}, nil)
+	commandTransport := &mcp.CommandTransport{Command: cmd, TerminateDuration: 2 * time.Second}
+	var transport mcp.Transport = commandTransport
+	if e.UsesProjectDir() {
+		transport = projectTransport{commandTransport}
+	}
+	session, err := client.Connect(connect, transport, nil)
 	if err != nil {
 		if bareProgram != "" && (errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist)) {
 			return nil, nil, nil, &MissingProgramError{Plugin: e.Manifest.Name, Program: bareProgram, Err: err}
@@ -477,13 +513,13 @@ func toolFor(tool *mcp.Tool, who string) bool {
 	return slices.Contains(list, any(who))
 }
 
-// ToolList describes the plugin's tools, once started.
+// ToolList describes the tools shown in plugin details and remote sharing.
+// Private page operations are only discoverable via PageTools.
 func (e *External) ToolList() []ToolInfo {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	list := make([]ToolInfo, len(e.tools))
-	for i, tool := range e.tools {
-		list[i] = ToolInfo{Name: tool.Name, Description: tool.Description, PageOnly: !toolFor(tool, forModel)}
+	tools := e.ModelTools()
+	list := make([]ToolInfo, len(tools))
+	for i, tool := range tools {
+		list[i] = ToolInfo{Name: tool.Name, Description: tool.Description}
 	}
 	return list
 }
@@ -610,43 +646,57 @@ func (e *External) PageTools() []*mcp.Tool {
 	return tools
 }
 
+// ErrProjectRestarting means the call did not reach a process.
+var ErrProjectRestarting = errors.New("the extension is changing projects")
+
+// ErrProjectCallInterrupted means the previous process might have acted.
+var ErrProjectCallInterrupted = errors.New("the project service changed during the tool call")
+
 // ErrCallTimedOut is a tool that did not answer within the time it was given.
 var ErrCallTimedOut = errors.New("the tool did not answer in time")
 
-// CallFromView calls one of the plugin's tools for the plugin's own page.
-// It goes through the same approval as a call from the model. A call not
-// let through fails with a RefusedError. The tool has wait to answer once
-// the call is let through, or it fails with ErrCallTimedOut; the time the
-// user takes to decide does not count.
+// CallFromView runs a bound extension page's operation without consulting
+// or changing Claude's grants. The workbench authenticates the caller and
+// checks the binding before entering this path.
 func (e *External) CallFromView(ctx context.Context, name string, arguments json.RawMessage, wait time.Duration) (*mcp.CallToolResult, error) {
-	if !slices.ContainsFunc(e.PageTools(), func(tool *mcp.Tool) bool { return tool.Name == name }) {
-		return nil, &RefusedError{fmt.Errorf("plugin %s, tool %s: %w", e.Manifest.Name, name, ErrNotForPage)}
+	if e.UsesProjectDir() {
+		// Track this call only. A connection may serve several pages and
+		// model calls concurrently.
+		ctx = context.WithValue(ctx, dispatchKey{}, new(atomic.Bool))
 	}
-	return e.callWithin(ctx, name, arguments, true, wait)
+	if wait <= 0 {
+		return e.run(ctx, name, arguments, true)
+	}
+	limited, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	result, err := e.run(limited, name, arguments, true)
+	if err != nil && limited.Err() != nil && ctx.Err() == nil {
+		return nil, ErrCallTimedOut
+	}
+	return result, err
+}
+
+// CallFromWorkbench retains the revocable grant for built-in actions
+// such as managing Tailscale, which do not come from an extension page.
+func (e *External) CallFromWorkbench(ctx context.Context, name string, arguments json.RawMessage) (*mcp.CallToolResult, error) {
+	return e.call(ctx, name, arguments, true)
 }
 
 func (e *External) call(ctx context.Context, name string, arguments json.RawMessage, fromView bool) (*mcp.CallToolResult, error) {
-	return e.callWithin(ctx, name, arguments, fromView, 0)
-}
-
-func (e *External) callWithin(ctx context.Context, name string, arguments json.RawMessage, fromView bool, wait time.Duration) (*mcp.CallToolResult, error) {
 	if e.Approve != nil {
 		if err := e.Approve(ctx, ToolRequest{Plugin: e.Manifest.Name, Tool: name, Arguments: string(arguments), FromView: fromView}); err != nil {
 			return nil, &RefusedError{err}
 		}
 	}
-	if wait > 0 {
-		outer := ctx
-		limited, cancel := context.WithTimeout(ctx, wait)
-		defer cancel()
-		ctx = limited
-		result, err := e.run(ctx, name, arguments, fromView)
-		if err != nil && limited.Err() != nil && outer.Err() == nil {
-			return nil, ErrCallTimedOut
+	res, err := e.run(ctx, name, arguments, fromView)
+	if !fromView && err == nil && res != nil {
+		var protected []string
+		if e.ProtectedDirs != nil {
+			protected = e.ProtectedDirs()
 		}
-		return result, err
+		sanitizeCallToolResult(res, protected)
 	}
-	return e.run(ctx, name, arguments, fromView)
+	return res, err
 }
 
 // run calls the tool, starting the plugin's program again once if it is gone.
@@ -655,9 +705,11 @@ func (e *External) run(ctx context.Context, name string, arguments json.RawMessa
 	if len(arguments) > 0 {
 		params.Arguments = arguments
 	}
-	e.mu.Lock()
-	session, project := e.session, e.ProjectDir
-	e.mu.Unlock()
+	dispatched, projectPage := ctx.Value(dispatchKey{}).(*atomic.Bool)
+	session, project, err := e.toolSession(name, fromView, projectPage)
+	if err != nil {
+		return nil, err
+	}
 	if session == nil {
 		return nil, errors.New("the extension is not running")
 	}
@@ -671,6 +723,14 @@ func (e *External) run(ctx context.Context, name string, arguments json.RawMessa
 	// The program may have exited; run it again once. Its tools must be the
 	// ones already offered, or the call is not what was approved.
 	e.mu.Lock()
+	// A guest restart or reopening the same folder need not change ProjectDir.
+	if projectPage && (e.changingProject || e.session != nil && e.session != session) {
+		e.mu.Unlock()
+		if !dispatched.Load() {
+			return nil, ErrProjectRestarting
+		}
+		return nil, fmt.Errorf("%w: %w", ErrProjectCallInterrupted, err)
+	}
 	if e.session == session {
 		_ = session.Close()
 		e.session = nil
@@ -686,15 +746,50 @@ func (e *External) run(ctx context.Context, name string, arguments json.RawMessa
 			return nil, errors.New("the extension changed its tools while running")
 		}
 	}
-	session, project = e.session, e.ProjectDir
+	recovered := e.session
 	e.mu.Unlock()
+	// For a project page, recover the process for the next action but
+	// never repeat a request that could have changed the previous project.
+	if projectPage && dispatched.Load() {
+		return nil, err
+	}
+	session, project, checkErr := e.toolSession(name, fromView, projectPage)
+	if checkErr != nil {
+		return nil, checkErr
+	}
 	if session == nil {
 		return nil, err
+	}
+	if projectPage && session != recovered {
+		return nil, ErrProjectRestarting
 	}
 	if err := e.checkModelProject(project, fromView); err != nil {
 		return nil, err
 	}
 	return session.CallTool(ctx, params)
+}
+
+// Bind visibility to the session that receives the call, including after
+// a restart. A replacement server may expose a different audience.
+func (e *External) toolSession(name string, fromView, projectPage bool) (*mcp.ClientSession, string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	audience := forModel
+	if fromView {
+		audience = forPage
+	}
+	for _, tool := range e.tools {
+		if tool.Name == name && toolFor(tool, audience) {
+			if projectPage && e.changingProject {
+				return nil, "", ErrProjectRestarting
+			}
+			return e.session, e.ProjectDir, nil
+		}
+	}
+	if fromView {
+		return nil, "", &RefusedError{fmt.Errorf("plugin %s, tool %s: %w", e.Manifest.Name, name, ErrNotForPage)}
+	}
+	return nil, "", &RefusedError{fmt.Errorf("tool %s is not offered", name)}
 }
 
 // getPrompt fetches a prompt declared by the plugin's own server, restarting
@@ -809,9 +904,10 @@ type LoadOptions struct {
 	Version string
 	// ProjectDir is the active project folder on this computer, substituted for
 	// ${PROJECT_DIR} in host plugin arguments.
-	ProjectDir   string
-	CheckProject func(string) error
-	Approve      func(context.Context, ToolRequest) error
+	ProjectDir    string
+	CheckProject  func(string) error
+	ProtectedDirs func() []string
+	Approve       func(context.Context, ToolRequest) error
 	// Env gives the variables from the user's settings for a plugin that
 	// runs on this computer; see External.Env.
 	Env func(ctx context.Context, manifest Manifest) ([]string, error)
@@ -819,8 +915,8 @@ type LoadOptions struct {
 	// manifest and where its files are here. Nil where there is nowhere to
 	// run one.
 	Guest func(ctx context.Context, manifest Manifest, dir string) (*exec.Cmd, error)
-	// GuestOnly leaves the plugins that run on this computer unstarted.
-	GuestOnly bool
+	// Include, when set, selects which servers to start before running any code.
+	Include func(Manifest) bool
 }
 
 // LoadPlugins starts every plugin found in the subdirectories of dir that
@@ -865,10 +961,10 @@ func LoadPlugins(ctx context.Context, dir string, options LoadOptions) ([]*Exter
 		if manifest.Unavailable(version, options.Guest != nil) != "" || len(manifest.serverCommand()) == 0 {
 			continue
 		}
-		if options.GuestOnly && manifest.Kind != KindGuest {
+		if options.Include != nil && !options.Include(manifest) {
 			continue
 		}
-		plugin := &External{Manifest: manifest, Dir: path, ProjectDir: options.ProjectDir, CheckProject: options.CheckProject, Approve: approve}
+		plugin := &External{Manifest: manifest, Dir: path, ProjectDir: options.ProjectDir, CheckProject: options.CheckProject, ProtectedDirs: options.ProtectedDirs, Approve: approve}
 		if manifest.Kind == KindGuest {
 			plugin.Spawn = func(ctx context.Context) (*exec.Cmd, error) { return options.Guest(ctx, manifest, path) }
 		} else if options.Env != nil {
@@ -941,4 +1037,18 @@ func withEnv(env, extra []string) []string {
 func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
+}
+
+// PythonHelper uses the same interpreter discovery and environment as a host
+// plugin's MCP server, including the Windows Python launcher.
+func PythonHelper(ctx context.Context, dir, file, action, executable string) (*exec.Cmd, error) {
+	env := withEnv(userEnv(), []string{"WORKBENCH_EXECUTABLE=" + executable})
+	program, prefix, err := resolveHostCommand(ctx, "python3", env)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, program, append(prefix, "-I", "-B", file, action)...)
+	cmd.Dir, cmd.Env = dir, env
+	hideWindow(cmd)
+	return cmd, nil
 }

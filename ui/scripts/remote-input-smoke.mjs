@@ -20,11 +20,12 @@ try {
   );
   await page.goto(origin + "/remote-input-smoke");
   await page.evaluate(async () => {
-    const [{ default: RFB }, { default: Keyboard }, { installRemoteInput }] =
+    const [{ default: RFB }, { default: Keyboard }, { installRemoteInput }, { guestKeys }] =
       await Promise.all([
         import("/.generated/novnc/core/rfb.js"),
         import("/.generated/novnc/core/input/keyboard.js"),
         import("/src/remote-input.js"),
+        import("/src/guest-keys.mjs"),
       ]);
     const container = document.querySelector("#remote");
     const rfb = new EventTarget();
@@ -101,6 +102,18 @@ try {
       compositions: [],
       input: install(),
       install,
+      installWindowsDesktop() {
+        Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
+        rfb.sendKey = guestKeys(rfb.sendKey.bind(rfb), { hostRepeat: true }).sendKey;
+        window.cageNativeIMEAvailable = false;
+        this.syncs = 0;
+        Object.assign(options, {
+          mode: () => "native", claudeDesktop: true, caretRect: undefined,
+          clipboardActive: () => true, syncClipboard: async () => { this.syncs++; },
+        });
+        this.input = install();
+        rfb.focus();
+      },
       installComposition() {
         this.input.dispose();
         options.tabId = () => "tab-1";
@@ -115,8 +128,12 @@ try {
         this.input = install();
         rfb.focus();
       },
-      installNative() {
+      installNative({ windows = false } = {}) {
         this.input.dispose();
+        if (windows) {
+          Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
+          options.mode = () => "native";
+        }
         this.compositions.length = 0;
         this.nativeRequests = [];
         window.cageNativeIMEAvailable = true;
@@ -472,6 +489,34 @@ try {
   assert.deepEqual((await page.evaluate(() => probe.compositions)).map(({mode})=>mode), ["begin","update","commit"]);
   assert.deepEqual(await texts(), ["？"], "native direct punctuation is committed exactly once");
   assert.deepEqual((await keys()).map(({sym})=>sym), [63,63], "native ASCII punctuation keeps the key path without needing a DOM default action");
+  // Win32 sends physical codes without a DOM location. The host can consume
+  // Win+Space and its releases while the native editor keeps focus (#1830).
+  await page.evaluate(() => probe.installNative({ windows: true }));
+  await page.waitForFunction(() => probe.nativeRequests.some(value => value.operation === "activate"));
+  for (const [code, sym] of [["MetaLeft", 0xffeb], ["MetaRight", 0xffec]]) {
+    await clear();
+    await page.evaluate(code => {
+      const owner = probe.nativeRequests.find(value => value.operation === "activate").owner;
+      const emit = detail => window.dispatchEvent(new CustomEvent("cage-native-input", { detail: { owner, ...detail } }));
+      emit({ kind: "keydown", key: "Meta", code, metaKey: true });
+      for (const kind of ["keydown", "keyup"]) emit({ kind, key: "Backspace", code: "Backspace", metaKey: false });
+    }, code);
+    assert.deepEqual(await keys(), [
+      { sym, down: 1 }, { sym, down: 0 }, { sym: 0xff08, down: 1 }, { sym: 0xff08, down: 0 },
+    ], code + " must release the correct native key before Backspace");
+  }
+  for (const [code, key, sym] of [
+    ["ShiftRight", "Shift", 0xffe2], ["ControlRight", "Control", 0xffe4],
+    ["AltRight", "Alt", 0xffea], ["NumpadEnter", "Enter", 0xff8d], ["ArrowRight", "ArrowRight", 0xff53],
+  ]) {
+    await clear();
+    await page.evaluate(({ code, key }) => {
+      const owner = probe.nativeRequests.find(value => value.operation === "activate").owner;
+      for (const kind of ["keydown", "keyup"])
+        window.dispatchEvent(new CustomEvent("cage-native-input", { detail: { owner, kind, key, code } }));
+    }, { code, key });
+    assert.deepEqual(await keys(), [{ sym, down: 1 }, { sym, down: 0 }], code + " must keep its native location");
+  }
   await page.getByLabel("本机地址栏").focus();
   await page.waitForFunction(() => probe.nativeRequests.some(value => value.operation === "deactivate"));
   await clear();
@@ -489,6 +534,73 @@ try {
     "CANVAS",
   );
   assert.deepEqual(await keys(), []);
+  await page.evaluate(() => probe.installWindowsDesktop());
+  // Desktop receives Cyrillic key values with Latin physical codes (#1829).
+  for (const [key, code, sym] of [["с", "KeyC", 0x63], ["м", "KeyV", 0x76], ["ф", "KeyA", 0x61], ["я", "KeyZ", 0x7a]]) {
+    await page.keyboard.down("Control");
+    await target.evaluate((node, { key, code }) => {
+      for (const type of ["keydown", "keyup"])
+        node.dispatchEvent(new KeyboardEvent(type, { bubbles: true, cancelable: true, ctrlKey: true, key, code }));
+    }, { key, code });
+    await page.keyboard.up("Control");
+    const events = await keys();
+    assert.deepEqual(events.filter(k => k.sym !== 0xffe3), [{ sym, down: 1 }, { sym, down: 0 }]);
+    assert.equal(events[0].sym, 0xffe3);
+    assert.deepEqual(events.at(-1), { sym: 0xffe3, down: 0 });
+    await clear();
+  }
+  assert.equal(await page.evaluate(() => probe.syncs), 1);
+  // The layout picker can consume Space and the Windows key release without
+  // blurring the page. The next key carries the actual modifier state (#1830).
+  for (const side of ["MetaLeft", "MetaRight"]) {
+    await target.evaluate((node, code) => {
+      node.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Meta", code,
+        location: code === "MetaLeft" ? 1 : 2, metaKey: true }));
+    }, side);
+    const [win] = await keys();
+    assert.equal(win.down, 1);
+    await target.evaluate(node => {
+      for (const type of ["keydown", "keyup"])
+        node.dispatchEvent(new KeyboardEvent(type, { bubbles: true, key: "ArrowLeft", code: "ArrowLeft", metaKey: true }));
+    });
+    assert.deepEqual(await keys(), [
+      win, { sym: 0xff51, down: 1 }, { sym: 0xff51, down: 0 },
+    ], side + " must stay held for a real shortcut");
+    await clear();
+    await page.keyboard.press("Backspace");
+    assert.deepEqual(await keys(), [
+      { sym: win.sym, down: 0 }, { sym: 0xff08, down: 1 }, { sym: 0xff08, down: 0 },
+    ], side + " must be released before plain Backspace");
+    await clear();
+  }
+  // A key released over the address bar never returns to the noVNC target.
+  for (const leave of ["address", "deactivate"]) {
+    await target.focus();
+    await page.keyboard.down("Shift");
+    await page.keyboard.down("KeyZ");
+    if (leave === "address") await page.getByLabel("本机地址栏").focus();
+    else await page.evaluate(() => probe.input.deactivate());
+    const held = await keys();
+    assert.deepEqual(held.filter(k => k.sym === 0x5a).map(k => k.down), [1, 0], leave);
+    assert.deepEqual(held.filter(k => k.sym === 0xffe1).map(k => k.down), [1, 0], leave);
+    await page.keyboard.up("KeyZ");
+    await page.keyboard.up("Shift");
+    assert.deepEqual(await keys(), held, "late releases must not release a key twice");
+    await clear();
+  }
+  await target.focus();
+  for (const [code, sym] of [["ShiftLeft", 0xffe1], ["ShiftRight", 0xffe2]]) {
+    await target.evaluate((node, code) => {
+      node.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Shift", code,
+        location: code === "ShiftLeft" ? 1 : 2, shiftKey: true }));
+    }, code);
+    await page.keyboard.press("z");
+    assert.deepEqual(await keys(), [
+      { sym, down: 1 }, { sym, down: 0 }, { sym: 0x7a, down: 1 }, { sym: 0x7a, down: 0 },
+    ], code + " lost keyup must not affect the next unshifted letter");
+    await clear();
+  }
+  await page.evaluate(() => probe.input.dispose());
   assert.deepEqual(errors, []);
   console.log(
     JSON.stringify(
@@ -498,7 +610,9 @@ try {
       "real noVNC keyboard and RFB encoding",
       "left and right Option word editing, selection, held chords and interrupted paste",
           "modifier release on blur, native deactivation, hide and queued transfer failure",
+          "Desktop Cyrillic copy, paste, select all, undo and a lost Windows key release",
           "Shift+Enter and native modifier recovery",
+          "lost Shift keyup and remote keys released on focus changes",
           "English input",
           "fullwidth question mark and punctuation",
           "English question mark and modifier release",

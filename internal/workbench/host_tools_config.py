@@ -33,6 +33,9 @@ def desktop_config_dirs(home):
     if default.is_dir():
         dirs.append(default)
     desktops = home / ".local/share/desktop-profiles"
+    for d in sorted(desktops.glob("*/home/.config/Claude")):
+        if d.is_dir():
+            dirs.append(d)
     dirs += [d for d in sorted(desktops.glob("*/data")) if d.is_dir()]
     return dirs
 
@@ -470,29 +473,58 @@ def cleanup_legacy_settings(home):
         return False
 
 
+LEGACY_TCP_URL = "http://127.0.0.1:18962/"
+
+
+def is_our_entry(current, entry, local_args):
+    if not isinstance(current, dict):
+        return False
+    if entry.get("url") and current.get("url") == entry["url"]:
+        return True
+    if current.get("url") == LEGACY_TCP_URL:
+        return True
+    if current.get("args") == local_args:
+        return True
+    return False
+
+
 def configure(home, name, entry, relay, host_mode=False):
-    for file in profile_files(home):
-        add_server(file, name, entry, lambda current: isinstance(current, dict) and current.get("url") == entry["url"])
-    desktops = desktop_config_dirs(home)
     program, endpoint = relay_files(home, name)
     local = {"command": "/usr/bin/python3", "args": [str(program), str(endpoint)]}
-    if desktops:
+    use_socket = bool(entry.get("socket"))
+    desktops = desktop_config_dirs(home)
+    if use_socket or desktops:
         write_private(program, relay)
-        write_private(endpoint, json.dumps({"url": entry["url"], "headers": entry.get("headers", {})}))
-        for desktop in desktops:
-            add_server(desktop / "claude_desktop_config.json", name, local, lambda current: isinstance(current, dict) and current.get("args") == local["args"])
-    sync_host_mode(home, name, entry, host_mode, local)
+        ep_data = {"headers": entry.get("headers", {})}
+        if use_socket:
+            raw_socket = entry["socket"]
+            if raw_socket.startswith("$HOME/"):
+                ep_data["socket"] = str(home / raw_socket[len("$HOME/"):])
+            elif raw_socket.startswith("~/"):
+                ep_data["socket"] = str(home / raw_socket[2:])
+            else:
+                ep_data["socket"] = os.path.expanduser(os.path.expandvars(raw_socket))
+        else:
+            ep_data["url"] = entry["url"]
+        write_private(endpoint, json.dumps(ep_data))
+    code_entry = local if use_socket else entry
+    for file in profile_files(home):
+        add_server(file, name, code_entry, lambda current: is_our_entry(current, entry, local["args"]))
+    for desktop in desktops:
+        add_server(desktop / "claude_desktop_config.json", name, local, lambda current: is_our_entry(current, entry, local["args"]))
+    sync_host_mode(home, name, code_entry, host_mode, local)
 
 
 def unconfigure(home, name, entry):
     """Takes back what configure wrote, leaving the user's own servers."""
-    for file in profile_files(home):
-        remove_server(file, name, lambda current: isinstance(current, dict) and current.get("url") == entry["url"])
-    restored = sync_host_mode(home, name, entry, False)
     program, endpoint = relay_files(home, name)
     args = [str(program), str(endpoint)]
+    code_entry = {"command": "/usr/bin/python3", "args": args} if entry.get("socket") else entry
+    for file in profile_files(home):
+        remove_server(file, name, lambda current: is_our_entry(current, entry, args))
+    restored = sync_host_mode(home, name, code_entry, False)
     for desktop in desktop_config_dirs(home):
-        remove_server(desktop / "claude_desktop_config.json", name, lambda current: isinstance(current, dict) and current.get("args") == args)
+        remove_server(desktop / "claude_desktop_config.json", name, lambda current: is_our_entry(current, entry, args))
     # The endpoint file holds the token; the relay program has no other user.
     for file in (endpoint, program):
         try:

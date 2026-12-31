@@ -1,6 +1,7 @@
 // Isolated fixture data only; no request reaches the Cage service or a real account.
 import assert from "node:assert/strict";
-import { createWorkbench } from "./workbench-fixture.mjs";
+import { readFile } from "node:fs/promises";
+import { chooseInline, createWorkbench } from "./workbench-fixture.mjs";
 
 const profile = {
   number: 12, id: "account-12", label: "Personal alias", name: "private-command",
@@ -112,6 +113,7 @@ try {
   await toggle.click();
   await page.getByRole("article", { name: "#12", exact: true }).waitFor();
   await verifyHidden();
+  assert.ok(await panel.getByRole("button", { name: "更换账号", exact: true }).isDisabled());
   assert.equal(await editor.count(), 0);
   await toggle.click();
   await card.waitFor();
@@ -164,6 +166,27 @@ try {
   assertHidden(await page.locator("body").innerHTML(), ["Private browser"], "browser sidebar and shortcut hint");
   await setHiddenElsewhere(false);
   await page.getByRole("button", { name: "打开 claude.ai · #03 Private browser", exact: true }).waitFor();
+
+  // Change language in General without reloading the account or Desktop lists.
+  const ru = JSON.parse(await readFile(new URL("../src/locales/ru.json", import.meta.url), "utf8"));
+  await page.route("**/api/client/language", route => {
+    const { language } = route.request().postDataJSON();
+    return route.fulfill({ json: { language, active: language } });
+  });
+  await setHiddenElsewhere(true);
+  await page.locator(".workspace-sidebar").getByRole("button", { name: "设置", exact: true }).click();
+  await chooseInline(page.getByRole("combobox", { name: "界面语言", exact: true }), "ru");
+  await page.getByRole("button", { name: ru["返回工作台"], exact: true }).click();
+  assert.deepEqual({
+    desktops: await desktopNav.locator(".account-desktop-label").allTextContents(),
+    browser: await page.getByRole("button", { name: /claude\.ai · #03/ }).getAttribute("aria-label"),
+    detection: await panel.getByRole("alert").allTextContents(),
+  }, {
+    desktops: ["#01 " + ru["Claude 账号"], "#02 " + ru["Claude 账号"]],
+    browser: ru["打开 claude.ai"] + " · #03 " + ru["Claude 账号"],
+    detection: [detectionError.replace(detected.email, ru["普通终端账号"])],
+  });
+  assertHidden(await page.locator("body").innerHTML(), [profile.email, detected.email, "Private desk one", "Private browser"], "translated accounts");
 
   // The panel was opened twice, once before and once after the reload.
   assert.equal(panelReads.length, 2, "each panel opening reads the registry once");

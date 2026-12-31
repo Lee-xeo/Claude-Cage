@@ -8,10 +8,20 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/exitpolicy"
 	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 )
 
+type staticExitStage uint8
+
+const (
+	_ staticExitStage = iota // Normal retries go directly to the full check.
+	waitForBoundIP
+	boundIPObserved
+)
+
 type networkRecovery struct {
+	staticExit           staticExitStage
 	RunID, Configuration string
 	PauseVersion         uint64
 	Epoch                uint64
@@ -28,6 +38,7 @@ type networkRecovery struct {
 	pressureHost  bool
 	// pressureBackoff is set when a full recheck fails while memory pressure
 	// is current. The next attempt may run before Next once that pressure clears.
+	// Host pressure beside a calm guest keeps the regular retry time instead.
 	pressureBackoff bool
 }
 
@@ -36,6 +47,14 @@ type networkRecovery struct {
 // signal that stays set for hours, as the Windows free-memory ratio does with
 // a running VM, then delays the recheck instead of preventing it.
 const networkRecoveryPressureLimit = 5 * time.Minute
+
+// hostPressureOnly reports host pressure while the latest probe found the guest
+// calm. The full check runs in the guest, so this alone does not postpone it.
+// ReadResourceStatus bounds the age of UpdatedAt. A failed probe refreshes only
+// UpdatedAt, so equal times mean the guest sample is from that latest probe.
+func hostPressureOnly(r cage.ResourceStatus) bool {
+	return r.HostPressure && !r.Pressure && r.Guest != nil && !r.ObservedAt.IsZero() && r.ObservedAt.Equal(r.UpdatedAt)
+}
 
 // Called with s.mu held. Reuse the ordinary network status text on every
 // platform; no independent timer or cached permission is introduced.
@@ -68,6 +87,9 @@ func (s *Server) networkRecoveryStatusLocked(now time.Time) (string, *time.Time,
 	if r.coreUnavailable {
 		return "自动重检正在等待内置代理就绪", nil, ""
 	}
+	if r.staticExit == waitForBoundIP {
+		return "等待绑定的静态 IP 恢复", &r.Next, "static_ip"
+	}
 	if r.pressureLogged || r.pressureBackoff {
 		message, wait := memoryWaitReason(r.pressureGuest, r.pressureHost)
 		return message, nil, wait
@@ -92,18 +114,91 @@ func memoryWaitReason(guest, host bool) (string, string) {
 	}
 }
 
+func recoveryDelay(attempts int) time.Duration {
+	return time.Duration(min(300, 15<<min(attempts, 5))) * time.Second
+}
+
 func (s *Server) scheduleNetworkRecovery(state cage.GateStatus) {
+	s.scheduleRecovery(state, state.Reason == exitpolicy.StaticIPMismatch)
+}
+
+func (s *Server) scheduleRecovery(state cage.GateStatus, staticMismatch bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.networkPaused || s.closing || state.Mode != cage.GateClosed || state.Report == nil {
 		return
 	}
-	s.recovery = networkRecovery{RunID: state.RunID, Configuration: state.Configuration, Epoch: state.Epoch, PauseVersion: s.safety.pauseVersion, Next: time.Now().Add(15 * time.Second)}
+	s.recovery = networkRecovery{RunID: state.RunID, Configuration: state.Configuration, Epoch: state.Epoch, PauseVersion: s.safety.pauseVersion, Next: time.Now().Add(recoveryDelay(0))}
+	if staticMismatch {
+		s.recovery.staticExit = waitForBoundIP
+		s.recovery.Next = time.Now().Add(recoveryDelay(1))
+		diagnostics.Log("warn", "network", "static exit changed; waiting for the bound address before a full check")
+		return
+	}
 	diagnostics.Log("warn", "network", "temporary monitoring failure; full recheck scheduled: "+state.Reason)
 }
 
 func recoveryMatches(r networkRecovery, state cage.GateStatus, configuration string, paused bool, generation uint64) bool {
 	return r.RunID != "" && !paused && generation == r.PauseVersion && state.RunID == r.RunID && state.Configuration == r.Configuration && configuration == r.Configuration && state.Epoch == r.Epoch && state.Mode == cage.GateClosed
+}
+
+// Reuse the safety monitor's serialized, cancellable probe. Until the bound
+// address returns there is no foreground job, permission or guest traffic.
+func (s *Server) probeBoundExit(ctx context.Context, client *cage.GateClient, state cage.GateStatus, probe func(context.Context, cage.Config) (string, error)) {
+	s.mu.Lock()
+	r := s.recovery
+	paused, generation := s.networkPaused, s.safety.pauseVersion
+	blocked := !s.ready || s.networkMonitorBlockedLocked()
+	s.mu.Unlock()
+	if blocked || r.staticExit != waitForBoundIP || r.coreUnavailable || time.Now().Before(r.Next) {
+		return
+	}
+	cfg, err := loadConfig(s.configPath)
+	policy := cfg.ExitPolicy.Normalized()
+	if err != nil || policy.Mode != "static" || policy.IP == "" || !recoveryMatches(r, state, cfg.Fingerprint(), paused, generation) {
+		s.mu.Lock()
+		if s.recovery == r {
+			s.recovery = networkRecovery{}
+		}
+		s.mu.Unlock()
+		return
+	}
+	ip, err := probe(ctx, cfg)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+	observationErr := client.CheckObservation(ctx, state)
+	// The proxy, manual pause or a replacement check can change while the
+	// host request is in flight. Never transfer a hit to a different route.
+	current, readErr := loadConfig(s.configPath)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recovery != r || !s.ready || s.networkMonitorBlockedLocked() {
+		return
+	}
+	if errors.Is(observationErr, cage.ErrObservationSuperseded) || readErr != nil || !recoveryMatches(r, state, current.Fingerprint(), s.networkPaused, s.safety.pauseVersion) {
+		s.recovery = networkRecovery{}
+		return
+	}
+	now := time.Now()
+	result := "暂时无法检测出口 IP，外网保持关闭"
+	if err == nil && observationErr == nil && ctx.Err() == nil {
+		s.safety.ExitIP = ip
+		result = exitpolicy.StaticIPMismatch
+		if ip == policy.IP {
+			result = "检测出口与绑定的静态 IP 一致"
+			s.recovery.staticExit = boundIPObserved
+			s.recovery.Next = now
+		}
+	}
+	if s.recovery.staticExit == waitForBoundIP {
+		s.recovery.Attempts++
+		s.recovery.Next = now.Add(recoveryDelay(s.recovery.Attempts + 1))
+	}
+	if s.safety.interruption == nil {
+		s.safety.interruption = &networkInterruption{runID: r.RunID, configuration: r.Configuration}
+	}
+	s.safety.interruption.LastProbeAt, s.safety.interruption.LastProbe = &now, result
 }
 
 // Called with s.op held. Admission uses the ordinary job queue and never changes
@@ -129,6 +224,9 @@ func (s *Server) recoverNetwork() {
 	case jobRunning:
 		timing.result = "job_running"
 		return
+	case r.staticExit == waitForBoundIP:
+		timing.result = "waiting_static_exit"
+		return
 	case r.coreUnavailable:
 		timing.result = "proxy_not_ready"
 		return
@@ -150,7 +248,11 @@ func (s *Server) recoverNetwork() {
 	// by the same tick.
 	resources, err := cage.ReadResourceStatus(s.instanceDir())
 	guestPressure := resources.Pressure && time.Since(resources.ObservedAt) <= 10*time.Second
-	if !advanced && err == nil && (guestPressure || resources.HostPressure) {
+	hostOnly := err == nil && hostPressureOnly(resources)
+	if hostOnly {
+		diagnostics.Log("info", "network", "automatic recheck due; host memory pressure alone does not postpone it "+formatResourcePressure(resources, nil))
+	}
+	if !advanced && !hostOnly && err == nil && (guestPressure || resources.HostPressure) {
 		s.mu.Lock()
 		current := s.recovery == r
 		logWait, waited := false, time.Duration(0)
@@ -256,10 +358,11 @@ func (s *Server) finishNetworkRecovery(expected networkRecovery, err error) erro
 			cancel()
 		}
 	}
-	guestPressure, hostPressure := false, false
+	guestPressure, hostPressure, hostOnly := false, false, false
 	if resources, readErr := cage.ReadResourceStatus(s.instanceDir()); readErr == nil {
 		guestPressure = resources.Pressure && time.Since(resources.ObservedAt) <= 10*time.Second
 		hostPressure = resources.HostPressure
+		hostOnly = hostPressureOnly(resources)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -278,13 +381,18 @@ func (s *Server) finishNetworkRecovery(expected networkRecovery, err error) erro
 		s.recovery.Epoch = current.Epoch
 	}
 	s.recovery.Attempts++
-	delay := time.Duration(min(300, 15<<min(s.recovery.Attempts, 5))) * time.Second
+	delay := recoveryDelay(s.recovery.Attempts)
+	if expected.staticExit == boundIPObserved {
+		s.recovery.staticExit = waitForBoundIP
+	}
 	now := time.Now()
 	s.recovery.Next = now.Add(delay)
 	s.recovery.pressureLogged = false
 	s.recovery.pressureSince = time.Time{}
-	s.recovery.pressureBackoff = guestPressure || hostPressure
-	if s.recovery.pressureBackoff {
+	s.recovery.pressureBackoff = (guestPressure || hostPressure) && !hostOnly
+	// Count from this failure for host pressure alone as well: guest pressure
+	// that starts during the backoff must not add another full wait.
+	if guestPressure || hostPressure {
 		s.recovery.pressureSince = now
 	}
 	s.recovery.pressureGuest = guestPressure

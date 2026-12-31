@@ -283,6 +283,10 @@ func limitedBody(resp *http.Response, limit int64) ([]byte, error) {
 }
 
 func findRelease(ctx context.Context, client *http.Client, current string) (*candidate, error) {
+	return findReleaseFor(ctx, client, current, runtime.GOOS, runtime.GOARCH)
+}
+
+func findReleaseFor(ctx context.Context, client *http.Client, current, platform, arch string) (*candidate, error) {
 	resp, err := request(ctx, client, releasesURL)
 	if err != nil {
 		return nil, err
@@ -295,7 +299,7 @@ func findRelease(ctx context.Context, client *http.Client, current string) (*can
 	if json.Unmarshal(b, &releases) != nil {
 		return nil, errors.New("更新源返回了无效的版本信息")
 	}
-	return catalog.Select(releases, current, runtime.GOOS, runtime.GOARCH)
+	return catalog.Select(releases, current, platform, arch)
 }
 
 func releaseDigest(ctx context.Context, client *http.Client, c candidate) (string, error) {
@@ -455,6 +459,11 @@ func download(ctx context.Context, client *http.Client, a asset, digest, path st
 		}
 		last = err
 	}
+	// A complete partial file skips the network loop, so it never reaches
+	// the cancellation check there. Keep its bytes for the next attempt.
+	if ctx.Err() != nil {
+		return errors.New("更新下载已取消")
+	}
 	if offset != a.Size || hex.EncodeToString(hash.Sum(nil)) != digest {
 		discard = true
 		return errors.New("发行包 SHA-256 校验失败，请重新下载")
@@ -464,6 +473,10 @@ func download(ctx context.Context, client *http.Client, a asset, digest, path st
 	}
 	if err := f.Close(); err != nil {
 		return errors.New("无法保存更新文件")
+	}
+	// Sync and Close may take time. Check again before publishing the file.
+	if ctx.Err() != nil {
+		return errors.New("更新下载已取消")
 	}
 	if err := os.Rename(partial, path); err != nil {
 		return errors.New("无法保存更新文件")

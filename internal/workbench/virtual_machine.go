@@ -19,6 +19,17 @@ func workloadEnv() []string                    { return vm.Environ() }
 func checkVirGLHost() error                    { return vm.CheckVirGLHost() }
 func checkVenusHost(ctx context.Context) error { return vm.CheckVenusHost(ctx) }
 
+func detectHostGPU(ctx context.Context) hostGPUStatus {
+	cap := vm.DetectHostGPU(ctx)
+	return hostGPUStatus{
+		Supported:       cap.Supported,
+		Backend:         cap.Backend,
+		Display:         cap.Display,
+		VulkanSupported: cap.VulkanSupported,
+		Reason:          cap.Reason,
+	}
+}
+
 // withEnvironmentLima runs fn with the Lima home and state directory that
 // cmd/cage uses for this profile. With moved storage (the packaged Windows
 // default CageData included) state is a directory junction: a plain
@@ -95,6 +106,11 @@ func (s *Server) writeHostnameMetadata(ctx context.Context, instance string, pro
 	}
 	next := *profile
 	next.Hostname = profileHostname
+	if profile.Migration != nil {
+		migration := *profile.Migration
+		migration.Hardware.Hostname = profileHostname
+		next.Migration = &migration
+	}
 	if err := guestprofile.Replace(s.profile, &next); err != nil {
 		return fmt.Errorf("写入设备配置失败: %w", err)
 	}

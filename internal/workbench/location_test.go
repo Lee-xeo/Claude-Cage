@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -394,7 +395,45 @@ func isolatedLocationProxy(t *testing.T, configPath, core string, cfg cage.Confi
 
 // ipinfo.io receives the exit IP only after the user opts in; the default
 // keeps the five providers the release has always used.
-func TestLocationIPInfoFallbackFollowsPreference(t *testing.T) {
+func TestSavedLocationConsentReachesBothLookupPaths(t *testing.T) {
+	s := testServer(t)
+	cfg, err := cage.Load(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		choice string
+		want   bool
+	}{
+		{"true", true},
+		{"", true}, // a client that predates this preference
+		{"false", false},
+	} {
+		data, err := json.Marshal(settingsView(cfg, Preferences{Keyboard: "mac", LocationIPInfoFallback: true}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.choice != "" {
+			data = append(data[:len(data)-1], `,"location_ip2location_fallback":`+tc.choice+"}"...)
+		}
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/settings", strings.NewReader(string(data)))
+		r.Header.Set("Content-Type", "application/json")
+		next, ok := s.proposed(w, r)
+		if !ok {
+			t.Fatal(w.Body.String())
+		}
+		if err := s.apply(next, false); err != nil {
+			t.Fatal(err)
+		}
+		want := exitpolicy.LookupOptions{IPInfoFallback: true, IP2LocationFallback: tc.want}
+		if live, saved := locationOptions(s.preferences), cage.LocationLookupOptions(s.configPath); live != want || saved != want {
+			t.Fatalf("choice %q: workbench %+v, saved %+v, want %+v", tc.choice, live, saved, want)
+		}
+	}
+}
+
+func TestLocationFallbacksFollowIndependentPreferences(t *testing.T) {
 	defaults := []string{"ipwho.is:443", "api.ip.sb:443", "ipwhois.app:443", "get.geojs.io:443", "ipapi.co:443"}
 	for _, tc := range []struct {
 		name  string
@@ -403,10 +442,15 @@ func TestLocationIPInfoFallbackFollowsPreference(t *testing.T) {
 	}{
 		{"default off", Preferences{}, defaults},
 		{"opted in", Preferences{LocationIPInfoFallback: true}, append(append([]string{}, defaults...), "ipinfo.io:443")},
+		{"IP2Location only", Preferences{LocationIP2LocationFallback: true}, append(append([]string{}, defaults...), "api.ip2location.io:443")},
+		{"both", Preferences{LocationIPInfoFallback: true, LocationIP2LocationFallback: true}, append(append([]string{}, defaults...), "ipinfo.io:443", "api.ip2location.io:443")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			targets := make(chan string, 8)
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodConnect {
+					t.Error("location provider not reached over a proxy tunnel")
+				}
 				targets <- r.Host
 				w.WriteHeader(http.StatusBadGateway)
 			}))
@@ -425,5 +469,143 @@ func TestLocationIPInfoFallbackFollowsPreference(t *testing.T) {
 				t.Fatalf("location targets = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// A successful settings preview must not become evidence for granting network
+// access. It can, however, explain a later disagreement for the same address.
+func TestExitCheckExplainsLocationDisagreement(t *testing.T) {
+	s := testServer(t)
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ExitPolicy = cage.ExitPolicy{Mode: "dynamic", Scope: "country", CountryCode: "SG"}
+	draft := settingsView(cfg, s.preferences)
+	s.preferences.EgressInterface = "unavailable"
+	start, probe := startPreflightProxy, probeEnvironmentLocation
+	t.Cleanup(func() { startPreflightProxy, probeEnvironmentLocation = start, probe })
+	startPreflightProxy = func(context.Context, string, managedproxy.Store, string) (*managedproxy.PreflightProxy, error) {
+		return &managedproxy.PreflightProxy{Endpoint: "socks5://127.0.0.1:9988"}, nil
+	}
+	ip := "8.8.8.8"
+	lookup := func(primary bool) Location {
+		client := &http.Client{Transport: browserTransport(func(r *http.Request) (*http.Response, error) {
+			if primary {
+				return locationResponse(200, `{"success":true,"ip":"8.8.8.8","country_code":"SG","country":"Singapore","timezone":{"id":"Asia/Singapore"}}`), nil
+			}
+			if r.URL.Host == "ipwho.is" {
+				return locationResponse(503, ""), nil
+			}
+			return locationResponse(200, backupLocationJSON), nil
+		})}
+		loc, err := lookupLocation(t.Context(), client, net.ParseIP(ip), exitpolicy.LookupOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loc
+	}
+	preview := lookup(true)
+	preview.CheckedAt = time.Now().Add(-10 * time.Minute)
+	probeEnvironmentLocation = func(context.Context, cage.Config, Preferences) (Location, error) { return preview, nil }
+	body, _ := json.Marshal(draft)
+	w := request(s, "POST", "/api/settings/probe", s.origin, string(body), true)
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"source":"ipwho.is"`) {
+		t.Errorf("missing location provider without ASN: %s", w.Body.String())
+	}
+	if s.location != nil || len(s.locations) != 0 {
+		t.Fatal("draft changed the live location cache")
+	}
+	live := lookup(false)
+	s.locations = map[string]Location{ip: live}
+	for range 2 {
+		state, message := s.checkExitPolicy(t.Context(), cfg, ip)
+		if state != cage.CheckFailed || strings.Contains(message, ip) {
+			t.Fatalf("unexpected decision: %s %s", state, message)
+		}
+		for _, want := range []string{"同一出口 IP", "ipwho.is", "SG", "IP.SB", "US", preview.CheckedAt.Format("15:04:05"), live.CheckedAt.Format("15:04:05")} {
+			if !strings.Contains(message, want) {
+				t.Fatalf("missing %q in %q", want, message)
+			}
+		}
+	}
+	// The network check may use an earlier, still valid cached lookup.
+	live.CheckedAt = preview.CheckedAt.Add(-time.Minute)
+	s.locations[ip] = live
+	if state, msg := s.checkExitPolicy(t.Context(), cfg, ip); state != cage.CheckFailed || !strings.Contains(msg, "IP.SB") {
+		t.Fatalf("cached sample: %s %s", state, msg)
+	}
+	cfg.ExitPolicy.CountryCode = "US"
+	if state, msg := s.checkExitPolicy(t.Context(), cfg, ip); state != cage.CheckPassed || strings.Contains(msg, "ipwho.is") {
+		t.Fatalf("preview changed the approved decision: %s %s", state, msg)
+	}
+	cfg.ExitPolicy.CountryCode = "SG"
+	live.IP = "1.1.1.1"
+	s.locations[live.IP] = live
+	if state, msg := s.checkExitPolicy(t.Context(), cfg, live.IP); state != cage.CheckFailed || strings.Contains(msg, "ipwho.is") {
+		t.Fatalf("unrelated sample: %s %s", state, msg)
+	}
+}
+
+func TestSettingsProbeKeepsConfirmedTimezoneWithoutChangingGrant(t *testing.T) {
+	s, gate := grantedToolUpdateServer(t)
+	s.setJobForTest(Job{})
+	cfg, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := gate.Status()
+	prevPhysical, prevProbe := physicalProxyInterface, probeEnvironmentLocation
+	t.Cleanup(func() { physicalProxyInterface, probeEnvironmentLocation = prevPhysical, prevProbe })
+	physicalProxyInterface = func(context.Context) (string, error) { return "en0", nil }
+	calls := 0
+	live := Location{IP: "8.8.8.8", CountryCode: "US", Timezone: cfg.Timezone, Source: "ipwho.is"}
+	probeEnvironmentLocation = func(context.Context, cage.Config, Preferences) (Location, error) {
+		calls++
+		live.CheckedAt = time.Now()
+		return live, nil
+	}
+	preferences := s.preferences
+	preferences.AutoTimezone = true
+	body, err := json.Marshal(settingsView(cfg, preferences))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(wantRetained string) {
+		t.Helper()
+		w := request(s, "POST", "/api/settings/probe", s.origin, string(body), true)
+		var response struct {
+			Timezone string `json:"timezone"`
+			Retained string `json:"retained_timezone"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil ||
+			response.Timezone != live.Timezone || response.Retained != wantRetained {
+			t.Fatalf("probe %d: got %d %s, want observed %q and retained %q", calls, w.Code, w.Body, live.Timezone, wantRetained)
+		}
+		var suggestion Location
+		if err := json.Unmarshal(w.Body.Bytes(), &suggestion); err != nil {
+			t.Fatal(err)
+		}
+		draft := cfg
+		draft.Timezone = live.Timezone // a client might already have copied the new suggestion
+		if got := autoRegionSettings(draft, preferences, suggestion); got.Timezone != cfg.Timezone {
+			t.Fatalf("automatic timezone jumped from %s to %s", cfg.Timezone, got.Timezone)
+		}
+		if got := autoRegionSettings(draft, Preferences{}, suggestion); got != draft {
+			t.Fatal("a manual timezone must not change")
+		}
+	}
+	check("")
+	live.Timezone, live.Source = "America/New_York", "IP.SB"
+	check(cfg.Timezone)
+	check(cfg.Timezone)
+	live.Timezone = cfg.Timezone
+	check("")
+	after := gate.Status()
+	if calls != 4 || after.Mode != before.Mode || after.Epoch != before.Epoch || !after.Until.Equal(before.Until) {
+		t.Fatalf("zone conflict changed the grant or triggered extra requests: %d calls, %s -> %s", calls, before.Mode, after.Mode)
 	}
 }

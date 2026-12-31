@@ -64,6 +64,9 @@ const saveKey = async (reset = false) => {
       const key = document.querySelector('textarea[aria-label="恢复密钥"]').value;
       if (request.action === "saveRecoveryKey") {
         if (request.key !== key) throw new Error("保存内容不完整");
+        if (window.recoverySaveMode === "pending") {
+          return new Promise(resolve => { window.finishRecoverySave = resolve; });
+        }
         if (window.recoverySaveMode === "fail") throw new Error("模拟保存位置不可写");
         return window.recoverySaveMode === "save";
       }
@@ -76,13 +79,22 @@ const saveKey = async (reset = false) => {
   });
   const saveNative = region.getByRole("button", { name: "下载密钥文件", exact: true });
   await saveNative.click();
-  assert.equal(await region.getByText("恢复密钥文件已保存，请妥善保管。", { exact: true }).count(), 0);
+  await region.getByRole("status").filter({ hasText: "操作已取消" }).waitFor();
   await page.evaluate(() => { window.recoverySaveMode = "fail"; });
   await saveNative.click();
   await region.getByRole("status").filter({ hasText: "未能保存文件" }).waitFor();
   await page.evaluate(() => { window.recoverySaveMode = "save"; });
   await saveNative.click();
   await region.getByRole("status").filter({ hasText: "恢复密钥文件已保存" }).waitFor();
+  // A canceled retry must replace the previous success and allow another attempt.
+  await page.evaluate(() => { window.recoverySaveMode = "pending"; });
+  await saveNative.click();
+  await region.getByRole("status").filter({ hasText: "保存中…" }).waitFor();
+  assert.equal(await saveNative.isDisabled(), true);
+  await page.evaluate(() => { window.finishRecoverySave(false); delete window.finishRecoverySave; });
+  await region.getByRole("status").filter({ hasText: "操作已取消" }).waitFor();
+  assert.equal(await saveNative.isEnabled(), true);
+  assert.equal(await proceed.isDisabled(), true);
   await region.getByRole("button", { name: "复制恢复密钥", exact: true }).click();
   await region.getByRole("status").filter({ hasText: "恢复密钥已复制" }).waitFor();
   await page.evaluate(() => { delete window.cageNativeBridge; delete window.recoverySaveMode; });

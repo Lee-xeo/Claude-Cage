@@ -1,6 +1,14 @@
+import { localizeProjectDetail, projectMessageKeys } from "./project-messages.mjs";
 import { translate } from "./message-catalog.mjs";
+import { localizeNetworkCheck, networkCheckKeys } from "./network-check-messages.mjs";
+import { localizeNativeUpdate, nativeUpdateKeys } from "./native-update-messages.mjs";
+import { localizeOperationMessage, localizeOperationName, operationMessageKeys } from "./operation-messages.mjs";
+import { localizeReportFailure, reportFailureKeys } from "./report-failures.mjs";
+import { localizeSafetyMessage, safetyMessageKeys } from "./safety-messages.mjs";
 
 const JOB_NAMES = new Set([
+  "修改主机名",
+  "重建本机虚拟机",
   "启动环境",
   "停止环境",
   "准备环境",
@@ -16,29 +24,66 @@ const JOB_NAMES = new Set([
   "更新环境组件",
   "更新环境工具",
   "安装 Claude Desktop",
+  "更新 Claude Desktop",
   "打开 Claude Desktop",
   "关闭 Claude Desktop",
+  "安装应用",
+  "更新应用",
+  "卸载应用",
+  "打开应用",
+  "关闭应用",
+  "迁移设备",
   "重置环境与换机",
   "恢复旧环境",
   "本次操作",
 ]);
 
+// Only these account diagnostics can carry a host process exit code.
+const accountProbeFailures = new Set([
+  "无法读取账号状态，请确认环境已启动并同步环境组件",
+  "无法隔离读取账号状态：客机命名空间或 sudo 权限受限，请检查客机 unshare/user namespace 权限",
+  "准备终端或启动官方 Claude CLI 失败，请检查目录权限并同步环境组件后重试",
+  "客机账号组件缺失或不可执行，请同步环境组件后重试",
+  "无法连接客机以读取账号状态，请确认环境已启动",
+]);
+
 // The controller sends this placeholder when replaying a sign-in terminal.
 export const signInHistoryHint = "邮箱验证码请填回原登录网页。只有 Claude Code 授权码才填入终端。";
+export const terminalLimitMessage = "最多同时运行 {0} 个终端，请先关闭或归档不用的会话";
 
-const desktopProgressMessages = [
+const componentUpdateStates = [
+  "正在更新环境组件，外网暂时关闭",
+  "组件清单缺失或更新中断，正在恢复环境组件，外网保持关闭",
+];
+
+const progressTemplates = [
   [/^正在下载并安装 (.+)，可在操作详情查看进度…$/, "正在下载并安装 {0}，可在操作详情查看进度…"],
   [/^正在把 (.+) 更新到官方最新版本，可在操作详情查看进度…$/, "正在把 {0} 更新到官方最新版本，可在操作详情查看进度…"],
   [/^正在打开 (.+)…$/, "正在打开 {0}…"],
   [/^正在关闭 (.+)…$/, "正在关闭 {0}…"],
   [/^正在卸载 (.+)…$/, "正在卸载 {0}…"],
+  [/^正在把旧 Ubuntu 环境原样移到 (.+) …$/, "正在把旧 Ubuntu 环境原样移到 {0} …"],
+  [/^正在准备 (.+) 安装材料$/, "正在准备 {0} 安装材料"],
+  [/^正在准备 (.+) 官方系统镜像…$/, "正在准备 {0} 官方系统镜像…"],
+  [/^正在准备 (.+) 镜像$/, "正在准备 {0} 镜像"],
+  [/^正在迁移环境数据 · ([\d.]+) \/ ([\d.]+) GiB$/, "正在迁移环境数据 · {0} / {1} GiB"],
 ];
 
 const deviceValueMessages = [
   ["实际值：", "实际值：{0}"],
   ["检测到软件渲染：", "检测到软件渲染：{0}"],
-  ["虚拟 GPU 驱动：", "虚拟 GPU 驱动：{0}"],
+  ["已观测到 Claude Desktop 运行状态及版本 ", "已观测到 Claude Desktop 运行状态及版本 {0}"],
 ];
+
+// evaluateDevice may wrap a driver name with several diagnostics in this
+// order. Peel each prefix at most once and keep the actual renderer opaque.
+const rendererPrefixes = [
+  "未观测到请求的 VirGL 渲染器：",
+  "驱动报告未能确认所选 API：",
+  "所选软件后端与实际渲染器不一致：",
+  "虚拟 GPU 驱动：",
+];
+const canvasReadback = "已完成已知颜色回读，字体样本校验值为 {0}；不要求不同设备必须产生不同值。";
 
 const memorySnapshot = "本次瞬时采样：可用物理内存 {0}，系统提交余量（提交上限减已提交量）{1}";
 
@@ -72,7 +117,23 @@ export const browserControlFailureCodes = [
 export const backendMessageKeys = [
   ...browserSSHFailureCodes,
   ...browserControlFailureCodes,
+  ...projectMessageKeys,
+  "app.version.certificate",
+  "app.version.forbidden",
+  "app.version.timeout",
+  "app.version.interrupted",
+  "app.version.invalid",
+  "app.version.failed",
+  "app.download.forbidden",
+  "下载桌面应用安装包",
   // A running VM whose base share unmounted. Restart is not implied.
+  "基础共享已脱挂：客机看不到宿主刚写入的共享探针，期间写入会落在环境自己的磁盘上",
+  "可在线恢复基础共享并重新检测，现有终端会保留",
+  "基础共享路径已变化，请核对原目录后重试",
+  "基础共享连接仍在运行，请检查挂载状态后重试",
+  "无法确认客机共享目录为空且未被占用，请先检查并导出目录中的文件，再重试",
+  "无法建立基础共享连接，请检查环境控制通道",
+  "基础共享连接已结束，请检查目录和挂载状态",
   "share.unmounted",
   "容器文件共享连接失败",
   "请重试启动。若仍失败，请管理员检查服务器的 FUSE 挂载和 AppArmor 拒绝记录。",
@@ -80,6 +141,31 @@ export const backendMessageKeys = [
   "客机磁盘空间不足，无法保存浏览器主页。请在设置的“环境与恢复”中查看客机磁盘用量并清理 APT 安装包缓存，再重新检测。",
   "无法读取客机磁盘用量",
   "安装包缓存未能清理，请确认 APT 空闲后重新盘点",
+  // Cache inventory, protected locations, cleanup and restoration.
+  "相关客户端正在运行，缓存已保留；正常退出后可重新盘点。",
+  "无法完整核对运行进程，缓存已保留。",
+  "目录包含链接、挂载点或特殊文件，已保留。",
+  "目录权限或归属无法确认，已保留。",
+  "文件数量超过本次盘点上限，已保留。",
+  "缓存已变化，请重新盘点。",
+  "原位置已生成新数据，恢复不会覆盖它；原恢复副本已保留。",
+  "移动未完成，原文件和恢复批次均已保留，请重新盘点。",
+  "目录内发现登录、会话、项目或持久磁盘标记，已保留。",
+  "全局账户配置",
+  "网站登录与会话存储",
+  "账户、会话与自定义设置",
+  "可再生成缓存；清理会保留恢复副本。",
+  "仅查看缓存元数据与受保护位置的存在状态，不读取凭据、Cookie 值或会话正文。系统凭据库、项目内容和持久磁盘不参与扫描。",
+  "已移入恢复批次，登录和工作资料保留。",
+  "已恢复缓存。",
+  "缓存选择不属于当前可清理清单，请重新盘点",
+  "缓存操作请求无效",
+  "缓存维护正在进行，请稍后重试",
+  "请先启动当前环境；缓存维护只处理该环境内的数据",
+  "恢复批次无效",
+  "缓存操作未返回完整结果，请重新盘点；原数据与恢复副本均保留",
+  "缓存状态已变化或无法完整核对，请重新盘点；已有数据与恢复副本均保留",
+  "缓存盘点返回无效结果",
   "清理预览已失效，请重新盘点并选择缓存",
   "正在执行自动完整重检，通过后恢复联网",
   "自动重检正在等待当前操作完成",
@@ -89,6 +175,10 @@ export const backendMessageKeys = [
   "自动重检正在等待客机内存压力缓解，缓解后会继续检查",
   "自动重检正在等待主机内存压力缓解，缓解后会继续检查",
   "自动重检正在等待客机和主机内存压力缓解，缓解后会继续检查",
+  "等待绑定的静态 IP 恢复",
+  "检测出口已偏离绑定的静态 IP",
+  "暂时无法检测出口 IP，外网保持关闭",
+  "检测出口与绑定的静态 IP 一致",
   "等待客机内存缓解",
   "等待主机内存缓解",
   "等待客机和主机内存缓解",
@@ -96,10 +186,12 @@ export const backendMessageKeys = [
   "浏览器检查未通过",
   "自动重检正在等待后台调度",
   "账号出口不可用，请检查节点或确认切换出口。",
-  "账号浏览器未能打开，请检查 Firefox 和环境网络。",
-  "账号浏览器未能打开页面，请确认配置已打开。",
-  "请先关闭账号浏览器和 Desktop。",
-  "登录身份与账号浏览器不匹配，请使用对应账号重新授权。",
+  "浏览器未能打开，请检查 Firefox 和环境网络。",
+  "浏览器未能打开页面，请确认配置已打开。",
+  "请先关闭浏览器和 Desktop。",
+  "账号状态已变化，请重试",
+  "此账号已绑定其他卡片，请在原卡片重新授权。",
+  "登录身份与浏览器不匹配，请使用对应账号重新授权。",
   "启动 Linux 基础环境",
   "准备 Linux 环境",
   "准备 Debian 12 镜像",
@@ -116,20 +208,135 @@ export const backendMessageKeys = [
   "环境存储目录已不存在，请选择一个还在的本地文件夹后再启动",
   "该账号命令名已被使用，请选择其他名称",
   "账号命令名须以字母或数字开头，最多 64 个字符，可含 -、_ 和 .。不能使用纯数字、内部 ID 或保留命令。",
-  ...desktopProgressMessages.map(([, key]) => key),
   "Claude 账号登录",
   signInHistoryHint,
+  // Terminal creation, Git worktrees and sign-in links.
+  terminalLimitMessage,
+  "后台正在退出，请重新打开 Cage。",
+  "环境正在执行其他操作",
+  "环境尚未就绪或正在重启",
+  "无法创建终端连接",
+  "独立工作树名称只能包含字母、数字、- 和 _，以字母或数字开头，最多 64 个字符，且不能全为数字",
+  "只有新建的 Claude Code 终端可以使用独立工作树",
+  "独立工作树需要使用官方 claude 启动命令",
+  "独立工作树需要在 Git 仓库根目录打开的项目中使用，当前项目不是 Git 仓库根目录",
+  "未记录这段会话的独立工作树位置，已停止打开以免在主工作区继续。请刷新会话列表后重试",
+  "此项目已有同名工作树终端，请为新终端选择另一个名称",
+  "请选择 Claude 官方授权链接",
+  "登录终端已关闭，请重新发起登录",
+  "请先启动工作环境",
   "授权回调未通过，请从原窗口重新授权。",
+  "Claude Code 已退出，原终端仍在运行。请在电脑上检查登录状态，关闭该终端后再连接。",
+  "请先在电脑上为此账号授权 Claude Code，再打开会话。",
   "Claude Code 换取凭据失败，请重新授权。",
   "无法连接 Claude 授权服务，请检查账号网络。",
   "Claude 拒绝了本次授权。",
   "本次登录未完成。",
   "未能确认 Claude 登录状态，请重新检查账号",
+  // Terminal options, identity checks and quota discovery.
+  ...accountProbeFailures,
+  "登录终端已关闭",
+  "请先结束此账号的登录或运行中的终端，再更改登录身份",
+  "后台授权只能用于 Claude 登录",
+  "只有 Claude Code 会话可选择自动接续",
+  "手选账号与自动接续需要使用官方 claude 启动命令",
+  "账号交接尚未完成，请先重试或取消交接",
+  "此会话已归档或删除，请先从已归档会话恢复",
+  "主机启动命令与原会话不一致，请恢复原配置后重试",
+  "终端类型无效",
+  "普通终端不能指定 Claude 账号",
+  "Claude 账号 ID 无效",
+  "请先结束该账号正在执行的 CLI 任务，再重新登录",
+  "请先完成此账号正在进行的登录",
+  "Claude 账号状态已变化，请重试",
+  "CCS 使用自己的配置，不能指定 Cage 账号",
+  "Claude 账号身份无效",
+  "终端数量过多",
+  "浏览器控制服务尚未安装",
+  "{0}（退出码 {1}）",
+  "读取账号状态超时，请确认环境已启动并检查 Claude Code",
+  "无法读取 Claude 订阅状态，请确认官方 Claude Code CLI 可正常运行后重试",
+  "无法读取账号状态，请确认环境已启动并检查 Claude Code",
+  "已按 Claude 确认的身份归档",
+  "账号来源或身份已变化，未记录此次额度",
+  "账号来源或身份已变化，请刷新面板",
+  "当前账号池需要直接使用 claude 启动命令",
+  "移动会话支持 claude 或 ccs 配置名，请在主机检查 Claude 启动命令",
+  "正在检查其他账号的额度，请稍后重试",
+  "请先同步环境组件后再查询额度",
+  "请先启动 Cage 环境后再查询额度",
+  "网络已暂停，恢复连接后可查询订阅额度",
+  "默认登录身份已经变化，请刷新账号面板",
+  "未找到要检查的账号",
+  "尚未检测到此账号的有效订阅登录",
+  "Cage 已锁定，请先解锁",
+  "默认登录检查未完成，请重试",
+  "暂时无法读取环境的默认登录，请确认 Claude Code 和环境组件可用后重试",
+  "环境中的登录身份已经变化，请刷新后确认要加入的账号",
+  "默认登录状态已变化，请刷新后重试",
+  "登录身份尚未归档",
+  "请同步环境组件后再检测普通终端的登录",
+  // Environment updates and the shared app updater (internal/appupdate).
+  "环境组件需要更新，请先保存浏览器和编辑器中的修改。工作台终端与磁盘保留，编辑器内终端可能结束。",
+  "环境组件清单缺失或上次更新中断，请重新启动环境以重建组件清单；恢复期间外网保持关闭。",
+  "环境版本暂时无法读取，请恢复连接后重试。",
+  "工作台正在退出，请稍后重试工具更新。",
+  ...componentUpdateStates,
+  "{0}；失败时可以重试。",
+  ...nativeUpdateKeys,
+  "更新操作无效",
+  "无法创建私有更新目录",
+  "更新目录必须是私有普通目录",
+  "无法创建更新下载任务",
+  "更新下载任务必须是私有普通目录",
+  "更新地址不属于 Cage 的受信发布源",
+  "更新请求无效",
+  "当前构建提交未被源码仓库收录，无法核对提交关系",
+  "更新信息超过允许大小",
+  "更新信息下载中断或超过允许大小",
+  "校验清单不属于同一发行版本",
+  "发行包大小无效或超过 2 GiB",
+  "上一次下载的安装包仍在使用，请稍后重试",
+  "无法创建私有更新文件",
+  "无法保护更新文件",
+  "更新源返回了错误的续传位置",
+  "发行包大小与发布信息不一致",
+  "无法保存更新文件",
+  "此平台尚无 Cage 应用内更新发行包",
+  "当前应用版本无效，无法安全比较更新",
+  "发行包缺少有效的 SHA-256 摘要",
+  "发行包 SHA-256 摘要无效",
+  "发行包缺少校验信息",
+  "发行包校验清单无效或重复",
+  "发行包与校验清单的 SHA-256 不一致",
+  "更新源返回了无效的信息",
+  "源码更新源未返回有效提交",
+  "源码更新源未返回有效的提交关系",
+  "更新源返回了无效的版本信息",
+  "连接应用更新源",
+  "请检查主机网络与系统代理；主机连接失败时还会尝试 Cage 所选代理。恢复网络后可重新检测更新。",
+  "更新源返回 HTTP {0}，请稍后重试",
+  "更新源请求受限，请稍后重试",
+  "更新源拒绝访问（HTTP 403），请检查所选代理或稍后重试",
+  "更新源找不到请求的版本或安装包（HTTP 404）。请稍后检查更新；需要手动安装时，请核对 Cage 发布页面中的对应平台文件。",
+  "主机网络无法连接更新源，Cage 代理也不可用：{0}",
+  "Cage 所选代理尚未配置",
+  "Cage 所选代理尚未应用",
+  "Cage 所选代理未运行",
+  "更新代理配置无效",
+  "发行包下载中断或实际大小不匹配",
+  "更新下载长时间没有收到数据，已保留已下载的部分，可稍后继续",
+  "发行包 SHA-256 校验失败，请重新下载",
+  "更新下载已取消",
   // Manual update notices returned by the desktop launcher.
   "Linux 版本使用系统安装包更新。请保存工作、停止环境并退出 Cage，再安装新版 .deb；用户数据会保留。",
   "轻量客户端使用独立安装包更新。退出客户端后更换程序；连接配置会保留，云端任务继续运行。",
   // Windows app update stopped by a PowerShell language-mode policy.
   "系统的 WDAC 或 AppLocker 策略把 Windows PowerShell 限制为受限语言模式（ConstrainedLanguage），无法安装更新，原应用已保留。请联系设备管理员调整策略后重试。",
+  ...safetyMessageKeys,
+  ...networkCheckKeys,
+  ...reportFailureKeys,
+  ...operationMessageKeys,
   // Isolation report check titles.
   "环境外出站约束",
   "终端检测通道",
@@ -142,6 +349,8 @@ export const backendMessageKeys = [
   "UDP 出站约束",
   "IPv6 出站约束",
   "出口符合已保存规则",
+  "检测出口超出允许的国家或地区",
+  "同一出口 IP 的定位结果不同（设置检测 {0}，联网检查 {1}）",
   "第三方 IP 信誉",
   "地区语言建议",
   // Proxy diagnostics summary.
@@ -152,6 +361,31 @@ export const backendMessageKeys = [
   "中转自动切换：已启用（最终出口保持固定）",
   "内置核心未就绪；不会直连回退",
   // Device diagnostics.
+  ...rendererPrefixes.map(prefix => prefix + "{0}"),
+  canvasReadback,
+  "客机尚未提供完整、有效的本地观测数据；请更新组件后重测。",
+  "实际浏览器主版本或系统平台不一致；请恢复浏览器的原生身份设置。",
+  "已提供的浏览器主版本与系统平台信息一致。此项不验证浏览器安装来源。",
+  "浏览器未提供可核对的 Chromium 品牌版本。",
+  "当前文档未暴露 Client Hints，不能据此判定版本一致。",
+  "WebGL 未创建上下文，与已保存的关闭选项一致。",
+  "已保存关闭 WebGL，但实际文档仍可创建上下文；请重新启动浏览器并检查组件。",
+  "着色器编译、链接及 4×4 像素回读符合参考颜色。此结果不证明物理 GPU 直通。",
+  "着色器或像素回读不符合预期，请检查所选后端和驱动。",
+  "WebGL 不可用或像素读取受限，未完成渲染正确性验证。",
+  "未观测到渲染器，不能声称已启用硬件加速。",
+  "已保存阻止 Canvas 读取，但实际文档仍可回读像素；请重新启动浏览器并检查组件。",
+  "图像读取受限，与已保存选项一致。",
+  "已知颜色回读不符合预期。",
+  "当前无法读取 Canvas 像素，未推断实际图像特征。",
+  "文档未获设备标签权限；检测不会申请麦克风权限，也不会把空标签判为通过。",
+  "请在已信任的工作台中检测客机",
+  "检测对象无效",
+  "请先启动客机",
+  "环境操作进行中，请稍后检测",
+  "应用未运行，无法观测进程状态。",
+  "官方应用没有受支持的本地渲染自检接口；未读取登录资料、注入代码或开启调试端口，未用浏览器结果代替应用内观测。",
+  "本地诊断文档未完成，请确认浏览器及客机组件可用后重测。",
   ...deviceValueMessages.map(([, key]) => key),
   "浏览器观测",
   "浏览器 UA 与 Client Hints",
@@ -182,6 +416,7 @@ export const backendMessageKeys = [
   // Proxy import, validation & skipped-node reasons
   "配置为空或超过 8 MiB",
   "无法读取订阅内容：需要 Clash/Mihomo YAML、分享链接列表或其 Base64 编码",
+  "暂不支持直接导入含 outbounds 的原生 JSON。粘贴 v2rayN 导出的节点分享链接（每行一个），或导入 Clash/Mihomo YAML。",
   "配置需要包含 1–3000 个 proxies 节点；仅含远程 provider 的配置请改为导入节点订阅链接",
   "节点名称为空或过长",
   "节点名称重复，无法确定代理链引用",
@@ -226,6 +461,7 @@ export const backendMessageKeys = [
   "VLESS 分享链接的安全层暂不支持；请改用 Clash/Mihomo YAML",
   "VMess 分享链接不是 v2rayN 格式；请改用 Clash/Mihomo YAML",
   "VMess 分享链接的安全层暂不支持；请改用 Clash/Mihomo YAML",
+  "Quantumult X 节点参数无效或暂不支持，请改用 Clash/Mihomo YAML",
   "Shadowrocket 分享链接含有暂不支持的参数；请改用 Clash/Mihomo YAML",
   "Shadowsocks 分享链接的 obfs 模式无效",
   "Shadowsocks 分享链接的插件暂不支持；请改用 Clash/Mihomo YAML",
@@ -236,6 +472,16 @@ export const backendMessageKeys = [
   "订阅的节点 DNS 最多支持 4 个 HTTPS DoH 地址",
   "订阅的第 {0} 个节点 DNS 需要远程 HTTPS DoH 地址，不支持用户名、密码或 # 路由参数",
   "订阅的第 {0} 个节点 DNS 端口无效",
+  "节点 DNS 最多支持 4 个 HTTPS DoH 地址",
+  "第 {0} 行节点 DNS 需要远程 HTTPS DoH 地址，不支持用户名、密码或除 #DIRECT 外的 # 参数",
+  "第 {0} 行节点 DNS 不能使用本机或内网地址",
+  "第 {0} 行节点 DNS 端口无效",
+  "当前来源没有可保留的节点 DNS 地址，请改用手动指定",
+  "请填写至少 1 个远程 HTTPS DoH 地址",
+  "仅 proxy.edit 支持设置来源的节点 DNS",
+  "设置 node_dns 时需要将 node_dns_mode 设为 custom",
+  "node_dns_mode 为 source 或 keep_current 时不能同时提供 node_dns",
+  "node_dns_mode 只能选择 source、custom 或 keep_current",
   "多个来源对同一节点域名指定了不同 DNS，无法隔离解析；请统一这些来源的节点 DNS 或移除冲突来源，原配置已保留",
   "使用订阅节点 DNS 时，节点服务器必须是具体域名或 IP，不能包含通配符或匹配规则",
   // Proxy fetch, store, core, delay & workbench errors
@@ -305,6 +551,7 @@ export const backendMessageKeys = [
   "节点已应用，正在重新检查环境出口…",
   "节点已应用；启动 Cage 环境后完成联网检查",
   "代理节点已保存，外网尚未恢复；请重新检查联网条件：{0}",
+  "设置已保存，外网尚未恢复；请重新检查联网条件：{0}",
   "随附的 Mihomo 核心未通过配置校验，请核对节点协议和参数；可在设置的“日志与诊断”中导出诊断包查看校验记录；原配置已保留",
   "代理核心未能完成配置校验，请重试或查看“日志与诊断”。",
   "Cage 代理端口已被占用，请更换独立端口",
@@ -398,18 +645,13 @@ export const backendMessageKeys = [
   "已取消：已被{0}替换",
   "设置已保存，后续操作已被{0}取消",
   "设置已保存，{0}",
-  "准备环境",
-  "应用设置",
-  "迁移环境目录",
-  "恢复配置",
-  "恢复联网",
-  "应用代理节点",
-  "恢复代理连接",
-  "安装 Claude Desktop",
-  "打开 Claude Desktop",
-  "关闭 Claude Desktop",
-  "重置环境与换机",
-  "本次操作",
+  ...JOB_NAMES,
+  "无法读取容器配置，尚未确认环境已停止",
+  "请恢复原有容器配置后重试。",
+  "无法确认环境已停止：环境进程状态异常（例如虚拟机管理进程已退出而虚拟机仍在运行）",
+  "Cage 已保留环境。请重试停止；仍失败时在设置中导出诊断包，不要删除环境目录。",
+  "打开“操作详情”查看最后的错误；仍无法判断时，在设置中导出诊断包，并附上出错时正在执行的操作。",
+  "打开“操作详情”查看失败记录；仍无法处理时，在设置中导出诊断包，并附上出错时正在执行的操作。",
   "{0}失败：{1}。{2}",
   "{0}失败：{1}。",
   "请检查宿主机到镜像站的网络连接，或稍后继续安装。",
@@ -452,6 +694,194 @@ export const backendMessageKeys = [
   "未找到官方 Claude Code CLI，可能是后台自动更新中断。请在“版本与组件”中点击“更新环境工具”重新安装；会话历史已保留",
   "至少保留一个 Desktop 实例，不能删除最后一个",
   "默认 Desktop 已删除，请从实例列表打开其他 Desktop",
+  // Job progress and SSH connection messages.
+  "正在安全关闭 Firefox",
+  "正在重启 Cage 环境",
+  "正在恢复原主机名配置",
+  "正在启动并检查环境…",
+  "正在测试加密 DNS…",
+  "正在检查代理出口和环境隔离…",
+  "需要支持虚拟化的 macOS 14 或更高版本，请使用普通账户连接。",
+  "请检查远程 Mac 上的 Cage 程序、配置文件路径和访问权限。",
+  "远程 Mac 的应用程序目录需要至少 2 GiB 可用空间。",
+  "安装位置已变化或正在安装，请重新连接。",
+  "Mac 安装包校验失败，请重新下载官方版本。",
+  "Cage 已安装，但后台启动失败。请检查远程 Mac 的配置和程序版本。",
+  "无法准备远程 Mac 工作台，请检查 SSH 连接和安装权限。",
+  "无法获取 Mac 正式版，请检查本机到 GitHub 的连接。",
+  "无法下载或校验 Mac 安装包，请检查本机网络和磁盘空间。",
+  "正在停止旧 Ubuntu 环境…",
+  "正在更新本机设备配置…",
+  "正在重启并核对设备信息…",
+  "正在读取当前环境身份并生成新硬件与系统指纹…",
+  "正在客机内停止客户端、轮换系统标识并清理所选数据…",
+  "正在停止环境以应用新硬件身份…",
+  "正在以全新身份重新启动环境…",
+  "正在准备新机配置与安全归档…",
+  "正在停止当前环境…",
+  "正在脱离失效的环境存储并准备重建…",
+  "新机构建未完成，正在自动回滚原环境…",
+  "正在从本地缓存镜像重建全新客机，可能需要数分钟…",
+  "新机已验证就绪，正在彻底清理旧环境归档…",
+  "新容器重建未完成，正在自动回滚原容器…",
+  "正在基于固定基础镜像创建全新容器环境…",
+  "正在停止当前环境以回滚旧环境归档…",
+  "正在启动恢复后的容器环境…",
+  "正在启动恢复后的旧环境…",
+  "正在重启浏览器与编辑器组件，工作台终端保持运行…",
+  "正在恢复环境组件并重建清单，工作台终端保持运行…",
+  "正在更新 Firefox、编辑器和开发工具，工作台终端与磁盘保持运行…",
+  "正在重新检查环境与出口，通过后自动恢复联网…",
+  "正在重启环境以加载 VM 外网络门槛…",
+  "正在验证代理出口…",
+  "正在应用出口所在地的时区与语言建议…",
+  "代理出口无法通过检查，正在启动离线环境…",
+  "首次准备 Linux 环境与开发工具，可能需要数分钟…",
+  "正在启动本机环境",
+  "正在启动本机环境与共享文件…",
+  "正在停止 Cage 环境…",
+  "正在验证新出口，现有环境保持运行…",
+  "正在连接项目文件夹…",
+  "正在重新连接客机…",
+  "出口检测暂时超时，正在重试一次；外网保持关闭…",
+  "正在首次绑定此出口节点的 IP 或地区…",
+  "正在验证离线约束、共享文件与系统配置…",
+  "正在通过固定检测通道检查代理与 DNS…",
+  "正在读取隔离浏览器的实际配置…",
+  "正在演练代理失败；现有代理进程保持运行…",
+  "正在核对静态 IP 或动态地区范围…",
+  "正在下载 Debian 13 镜像",
+  "正在启动 Linux 基础环境",
+  "正在校验 Debian 镜像",
+  "正在安装 Linux 基础软件包",
+  "正在安装 Python",
+  "正在安装 Firefox 浏览器",
+  "正在安装 Node.js 24",
+  "正在安装 GitHub CLI",
+  "正在安装 mise",
+  "正在安装 Claude Code",
+  "正在安装网页编辑器 code-server",
+  "正在配置桌面服务",
+  "正在恢复环境存储并检查数据位置…",
+  "环境存储已恢复，可以启动环境",
+  "正在检查环境存储…",
+  "正在安装 Tailscale，已有终端和浏览器保持运行…",
+  "指定的 SSH agent 套接字不存在或无法访问，请确认对应程序正在运行",
+  "指定的 SSH agent 路径不是 Unix 套接字",
+  "指定的 SSH agent 套接字不属于当前用户",
+  "指定的 SSH agent 套接字允许其他用户写入，请将权限改为仅自己可读写",
+  "云端 Cage 协议与客户端不兼容，请更新到兼容版本",
+  "云端 Cage 身份响应无效",
+  "云端服务必须使用明确的本机回环地址",
+  "云端服务端口无效",
+  "云端 Cage 连接票据无效",
+  "云端 Windows 视图凭据无效",
+  "云端能力声明无效",
+  "无法连接指定的 SSH agent 套接字，请确认对应程序正在运行",
+  "无法连接本机 SSH agent，请启动 agent 或选择密钥文件",
+  "SSH agent 通信失败，无法读取密钥列表",
+  "SSH agent 中没有可用密钥。请在 agent 中添加密钥，或在主机设置中指定密码管理器的 agent 套接字",
+  "指定的 SSH agent 中没有可用密钥",
+  "SSH 密钥不存在或文件权限不安全",
+  "无法读取 SSH 密钥文件",
+  "SSH 密钥文件无效或过大",
+  "此 SSH 密钥需要口令",
+  "SSH 密钥或口令无效",
+  "无法连接 SSH 主机，请检查地址、端口和网络",
+  "请核对并确认 SSH 主机密钥指纹后重新连接",
+  "SSH 主机密钥已变化，请核对主机身份后更新指纹",
+  "SSH 认证未完成，请检查用户名和密钥",
+  "SSH 认证超时",
+  "云端 Cage 未返回有效连接信息",
+  "云端 Cage 返回了多余连接信息",
+  "云端系统与保存的主机类型不一致，请检查远程主机设置",
+  "拒绝访问云端声明之外的服务",
+  "云端服务重定向已拒绝",
+  "无法建立云端 Cage 会话",
+  "云端 Cage 未接受连接票据",
+  "远程连接已取消",
+  "远程连接已断开",
+  "远程请求中断，请检查连接；已提交的操作不会自动重发",
+  "云端会话已失效，请重新连接并核对云端任务",
+  "需要 Linux x86_64 或 ARM64 服务器，请使用普通 SSH 用户登录",
+  "服务器缺少 rootless 容器所需的用户映射、工具、FUSE、TUN 或 cgroup v2",
+  "SSH 用户的 systemd 用户服务不可用",
+  "自动部署需要由字母、数字、点、短横线、下划线和斜杠组成的绝对配置路径",
+  "目标目录或服务已属于其他配置。请选择空的配置目录，或填写已安装的 Cage 程序路径",
+  "找不到指定的 Cage 程序。首次自动部署请将程序路径设为 cage",
+  "此服务器正在部署 Cage，请稍后重新连接",
+  "配置目录所在磁盘需要至少 7 GiB 可用空间",
+  "部署包传输校验失败，请重新部署",
+  "服务器的独立容器引擎启动失败，请检查用户服务日志和 cgroup 委派",
+  "服务器无法加载或校验工作环境镜像，请检查磁盘空间",
+  "服务器准备工作环境失败，可查看配置目录中的 cloud-host/setup.log 后重试",
+  "下载容器引擎失败，请检查服务器的网络后重试",
+  "服务器无法获取固定版本的 Debian 基础镜像，请检查云端网络后重试",
+  "服务器安装工具失败。详细日志位于配置目录的 cloud-host/build 下",
+  "云端 Cage 用户服务启动失败，请检查服务器用户服务日志",
+  "服务器的 systemd 用户服务未委派 cpu、memory、pids 控制器。请管理员为 user@<UID>.service 添加 drop-in（如 /etc/systemd/system/user@.service.d/delegate.conf，写入 [Service] 与 Delegate=cpu memory pids），执行 systemctl daemon-reload 后重新登录或重启该用户管理器，再重新部署",
+  "云端部署包与服务器 CPU 架构不匹配，请使用匹配该服务器架构的部署包",
+  "上次部署已生成镜像或配置。请使用原安装包继续部署，或为新安装包选择空的配置目录",
+  "SSH 用户的 D-Bus 会话总线不可用。Debian 或 Ubuntu 请检查 dbus-user-session 是否已安装，重新登录后再试。若启用了 linger，请管理员在保存任务后重启该用户的 systemd 用户服务",
+  "服务器找不到 iptables 或 ip 命令。请检查 iptables 和 iproute2 是否已安装",
+  "云端 Cage 未就绪，请检查服务器上的 Cage 程序、配置路径和用户服务",
+  "目标服务器为 Linux ARM64，此客户端未随附 ARM64 云端部署包；请使用包含 ARM64 部署包的构建，或按云端部署说明手动部署",
+  "此客户端缺少云端部署包，请安装包含部署包的 Cage",
+  "Windows Cage 服务尚未就绪，请检查已部署的服务和配置路径；不能在此主机运行 Linux 部署包",
+  "此主机尚未部署 Cage。部署将在 SSH 用户的目录中安装 Cage 和独立容器环境。",
+  "无法读取云端部署包校验值，请检查 Cage 安装",
+  "无法读取云端部署包，请检查 Cage 安装",
+  "云端部署包无效，请检查 Cage 安装",
+  "云端服务已请求启动，但连接入口尚未就绪，请检查用户服务日志后重连",
+  "已有主机列表合计超过 100 项，请整理后重试；原配置已保留",
+  "本机控制服务会话无效",
+  "本机服务地址已改变",
+  "本机服务重定向已拒绝",
+  "远程连接服务已关闭",
+  "请先断开当前连接，再连接其他主机",
+  "正在连接远程主机",
+  "远程连接未完成",
+  "远程连接已中断，请重新连接并核对云端任务",
+  "连接已断开或切换，请重新连接后重试",
+  "连接已切换，未断开其他连接",
+  "无法确定本机用户目录",
+  "无法读取 workbench.json。请检查文件权限后重试。",
+  "workbench.json 格式无效。请修复文件或从备份恢复后重试。",
+  "SSH 配置必须是不超过 1 MiB 的普通文件",
+  "SSH 配置过大或不是有效的 UTF-8 文本",
+  "SSH 配置引号未闭合",
+  "SSH 配置指令格式无效",
+  "暂不支持包含 Include 或 Match 的 SSH 配置，请手动添加主机；不会执行配置中的命令",
+  "单个 Host 段的匹配规则过多",
+  "SSH 主机别名或匹配规则过长",
+  "SSH 配置最多导入 100 个主机别名",
+  "SSH 配置指令过多",
+  "SSH 配置行过长或无法读取",
+  "导入只接受未保存的 SSH agent 主机",
+  "无法读取本机 SSH 配置，请确认文件存在且可读",
+  "SSH 配置需要位于本机磁盘",
+  "远程主机系统需要选择 Linux、macOS 或 Windows",
+  "主机标识无效",
+  "请填写有效的主机名称",
+  "请填写主机名或 IP 地址",
+  "SSH 用户名或端口无效",
+  "请选择 SSH 密钥文件或本机 SSH agent",
+  "SSH 密钥文件需要使用本机绝对路径",
+  "SSH agent 套接字需要使用本机绝对路径，且不超过系统长度上限",
+  "云端 Cage 程序需要使用绝对路径或 cage",
+  "云端配置文件需要使用绝对路径",
+  "SSH 主机密钥指纹无效",
+  "远程主机配置权限不安全",
+  "无法读取远程主机配置",
+  "远程主机配置过大或无法读取",
+  "远程主机配置损坏，现有文件未修改",
+  "远程主机配置内容无效",
+  "无法创建私有远程主机配置目录",
+  "无法保存远程主机配置",
+  "远程主机配置未能保存，现有文件保持不变",
+  "远程主机配置已不存在",
+  "最多保存 100 台远程主机",
+  ...progressTemplates.map(([, key]) => key),
 ];
 
 function unquoteGo(raw) {
@@ -465,6 +895,17 @@ function unquoteGo(raw) {
 function translateTemplate(localize, template, ...values) {
   if (localize(template) === template) return null;
   return localize(template, ...values);
+}
+
+function localizeRenderer(value, localize, start = 0) {
+  for (let i = start; i < rendererPrefixes.length; i++) {
+    const prefix = rendererPrefixes[i];
+    if (value.startsWith(prefix)) {
+      const detail = localizeRenderer(value.slice(prefix.length), localize, i + 1);
+      return translateTemplate(localize, prefix + "{0}", detail) ?? value;
+    }
+  }
+  return value;
 }
 
 function localizeSkippedDetail(item, localize) {
@@ -482,8 +923,37 @@ export function localizeBackendMessage(message, localize = translate) {
   if (typeof message !== "string" || !message) return message || "";
   const trimmed = message.trim();
   if (!trimmed) return message;
+  const project = localizeProjectDetail(trimmed, localize);
+  if (project !== null) return project;
   const direct = localize(trimmed);
   if (direct !== trimmed) return direct;
+
+  const operation = localizeOperationMessage(trimmed, localize, localizeBackendMessage);
+  if (operation !== null) return operation;
+  const nativeUpdate = localizeNativeUpdate(trimmed, localize);
+  if (nativeUpdate !== null) return nativeUpdate;
+  const updateHTTP = trimmed.match(/^更新源返回 HTTP (\d{3})，请稍后重试$/);
+  if (updateHTTP) return translateTemplate(localize, "更新源返回 HTTP {0}，请稍后重试", updateHTTP[1]) ?? trimmed;
+  const updateRoute = trimmed.match(/^主机网络无法连接更新源，Cage 代理也不可用：(.+)$/);
+  if (updateRoute) return translateTemplate(localize, "主机网络无法连接更新源，Cage 代理也不可用：{0}", localize(updateRoute[1])) ?? trimmed;
+  const retryUpdate = trimmed.match(/^(.+)；失败时可以重试。$/);
+  if (retryUpdate && componentUpdateStates.includes(retryUpdate[1])) {
+    return translateTemplate(localize, "{0}；失败时可以重试。", localize(retryUpdate[1])) ?? trimmed;
+  }
+  if (trimmed === "请先启动 Cage 环境。") return translateTemplate(localize, "请先启动 Cage 环境") ?? trimmed;
+
+  const safety = localizeSafetyMessage(trimmed, localize);
+  if (safety !== null) return safety;
+  const networkCheck = localizeNetworkCheck(trimmed, localize, localizeBackendMessage);
+  if (networkCheck !== null) return networkCheck;
+  const reportFailure = localizeReportFailure(trimmed, localize, localizeBackendMessage);
+  if (reportFailure !== null) return reportFailure;
+
+  const disagreement = trimmed.match(/^(.+?)。同一出口 IP 的定位结果不同（设置检测 (.+?)，联网检查 (.+)）$/);
+  if (disagreement) {
+    const detail = translateTemplate(localize, "同一出口 IP 的定位结果不同（设置检测 {0}，联网检查 {1}）", disagreement[2], disagreement[3]);
+    return detail ? [localize(disagreement[1]), detail].join(" · ") : trimmed;
+  }
 
   let egress;
   if ((egress = trimmed.match(/^所选出口网卡（(.+)）不存在，外网保持关闭。请在设置中重新选择或改回自动；Cage 不会改用其他网卡$/))) {
@@ -502,10 +972,19 @@ export function localizeBackendMessage(message, localize = translate) {
     return translateTemplate(localize, "设置已保存，但代理核心未能按所选出口网卡重新绑定，外网保持关闭：{0}", localizeBackendMessage(egress[1], localize)) ?? trimmed;
   }
 
-  for (const [pattern, key] of desktopProgressMessages) {
+  for (const [pattern, key] of progressTemplates) {
     const match = trimmed.match(pattern);
-    if (match) return translateTemplate(localize, key, match[1]) ?? trimmed;
+    if (match) return translateTemplate(localize, key, ...match.slice(1)) ?? trimmed;
   }
+  if (trimmed.startsWith("已完成已知颜色回读")) {
+    const checksum = trimmed.match(/^已完成已知颜色回读，字体样本校验值为 ((?:[0-9a-f]{8})?)；不要求不同设备必须产生不同值。$/);
+    if (checksum) return translateTemplate(localize, canvasReadback, checksum[1] || localize("未观测")) ?? trimmed;
+  }
+  if (trimmed === "已观测到 Claude Desktop 运行状态及版本") {
+    return translateTemplate(localize, "已观测到 Claude Desktop 运行状态及版本 {0}", localize("未观测")) ?? trimmed;
+  }
+  const renderer = localizeRenderer(trimmed, localize);
+  if (renderer !== trimmed) return renderer;
   for (const [prefix, key] of deviceValueMessages) {
     if (trimmed.startsWith(prefix)) return translateTemplate(localize, key, trimmed.slice(prefix.length)) ?? trimmed;
   }
@@ -516,6 +995,9 @@ export function localizeBackendMessage(message, localize = translate) {
     return localizeBackendMessage(reason, localize) + " " + localize(retryStopped);
   }
   let m;
+  if ((m = trimmed.match(/^最多同时运行 (\d+) 个终端，请先关闭或归档不用的会话$/))) {
+    return translateTemplate(localize, terminalLimitMessage, m[1]) ?? trimmed;
+  }
   if ((m = trimmed.match(/^(Windows (?:可用物理内存|系统提交余量)不足 3 GiB)（本次瞬时采样：可用物理内存 ([\d.]+ GiB|未知)，系统提交余量（提交上限减已提交量）([\d.]+ GiB|未知)）(?:。(.+))?$/))) {
     const detail = translateTemplate(localize, memorySnapshot, localize(m[2]), localize(m[3]));
     const hint = m[4] ? " " + localize(m[4]) : "";
@@ -550,6 +1032,9 @@ export function localizeBackendMessage(message, localize = translate) {
   }
   if ((m = trimmed.match(/^代理节点已保存，外网尚未恢复；请重新检查联网条件：([\s\S]+)$/))) {
     return translateTemplate(localize, "代理节点已保存，外网尚未恢复；请重新检查联网条件：{0}", localizeBackendMessage(m[1], localize)) ?? trimmed;
+  }
+  if ((m = trimmed.match(/^设置已保存，外网尚未恢复；请重新检查联网条件：([\s\S]+)$/))) {
+    return translateTemplate(localize, "设置已保存，外网尚未恢复；请重新检查联网条件：{0}", localizeBackendMessage(m[1], localize)) ?? trimmed;
   }
   if ((m = trimmed.match(/^订阅服务器返回 HTTP (\d+)$/))) {
     return translateTemplate(localize, "订阅服务器返回 HTTP {0}", m[1]) ?? trimmed;
@@ -592,6 +1077,15 @@ export function localizeBackendMessage(message, localize = translate) {
   }
   if ((m = trimmed.match(/^订阅的第 (\d+) 个节点 DNS 端口无效$/))) {
     return translateTemplate(localize, "订阅的第 {0} 个节点 DNS 端口无效", m[1]) ?? trimmed;
+  }
+  if ((m = trimmed.match(/^第 (\d+) 行节点 DNS 需要远程 HTTPS DoH 地址，不支持用户名、密码或除 #DIRECT 外的 # 参数$/))) {
+    return translateTemplate(localize, "第 {0} 行节点 DNS 需要远程 HTTPS DoH 地址，不支持用户名、密码或除 #DIRECT 外的 # 参数", m[1]) ?? trimmed;
+  }
+  if ((m = trimmed.match(/^第 (\d+) 行节点 DNS 不能使用本机或内网地址$/))) {
+    return translateTemplate(localize, "第 {0} 行节点 DNS 不能使用本机或内网地址", m[1]) ?? trimmed;
+  }
+  if ((m = trimmed.match(/^第 (\d+) 行节点 DNS 端口无效$/))) {
+    return translateTemplate(localize, "第 {0} 行节点 DNS 端口无效", m[1]) ?? trimmed;
   }
   if ((m = trimmed.match(/^([\s\S]+)。请在原软件中把节点 DNS（dns\.proxy-server-nameserver）改为远程 HTTPS DoH 地址后重新导出，或在 Cage 中手动添加节点$/))) {
     return translateTemplate(
@@ -641,15 +1135,18 @@ export function localizeBackendMessage(message, localize = translate) {
   if ((m = trimmed.match(/^设置已保存，([\s\S]+)$/))) {
     return translateTemplate(localize, "设置已保存，{0}", localizeBackendMessage(m[1], localize)) ?? trimmed;
   }
+  if ((m = trimmed.match(/^(.+)（退出码 (\d+)）$/)) && accountProbeFailures.has(m[1])) {
+    return translateTemplate(localize, "{0}（退出码 {1}）", localize(m[1]), m[2]) ?? trimmed;
+  }
   if ((m = trimmed.match(/^程序提前结束（退出码 (-?\d+)），未返回可识别的原因$/))) {
     return translateTemplate(localize, "程序提前结束（退出码 {0}），未返回可识别的原因", m[1]) ?? trimmed;
   }
   if ((m = trimmed.match(/^(.+)失败$/)) && JOB_NAMES.has(m[1])) {
     return translateTemplate(localize, "{0}失败", localize(m[1])) ?? trimmed;
   }
-  if ((m = trimmed.match(/^([^：。]+)失败：([^。]+)。([\s\S]*)$/))) {
+  if ((m = trimmed.match(/^((?:准备 |操作 ).+?|[^：。]+)失败：([^。]+)。([\s\S]*)$/))) {
     const [, action, reason, next] = m;
-    const translatedAction = localize(action);
+    const translatedAction = localizeOperationName(action, localize);
     const translatedReason = localizeBackendMessage(reason, localize);
     const translatedNext = next ? localizeBackendMessage(next, localize) : "";
     if (translatedAction !== action || translatedReason !== reason || (next && translatedNext !== next)) {

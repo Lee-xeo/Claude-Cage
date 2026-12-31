@@ -280,7 +280,10 @@ export function connectDisplay(stage, update, id, start, tool, initialURL, optio
     if (!queuedScroll || writing || !frame || paused || !alive || !visible) return;
     const next = queuedScroll;
     if (!sameSurface(next.expected, frame)) { cancelScroll(); return; }
-    const dx = clamp(next.dx, -3200, 3200), dy = clamp(next.dy, -3200, 3200);
+    // Desktop maps each 50px step to a wheel notch and the host emits at
+    // most 20 notches per action. Keep excess motion in the existing queue.
+    const limit = desktop ? DESKTOP_SCROLL_STEP * 20 : 3200;
+    const dx = clamp(next.dx, -limit, limit), dy = clamp(next.dy, -limit, limit);
     next.dx -= dx; next.dy -= dy;
     if (!next.dx && !next.dy) queuedScroll = null;
     void send({type:"scroll", x:next.x, y:next.y, dx, dy}, frame);

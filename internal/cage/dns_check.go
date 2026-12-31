@@ -65,7 +65,7 @@ func CheckSetupDNSTransport(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	defer func() { e.dnsClient().CloseIdleConnections() }()
+	defer e.closeIdleDNSConnections()
 	q := new(dns.Msg).SetQuestion(dns.Fqdn(DefaultDNSCheckTarget), dns.TypeA)
 	_, err = e.ExchangeDNS(ctx, q)
 	return err

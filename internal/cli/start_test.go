@@ -718,7 +718,7 @@ func TestCageRunNamesUnmountedShareWithoutRestarting(t *testing.T) {
 	if strings.Contains("\n"+se.fake.CallLog(), "\nstop ") {
 		t.Fatalf("cage run stopped the VM: %s", se.fake.CallLog())
 	}
-	for _, part := range []string{"基础共享已脱挂", "仍在运行", "不会自动重启", "cage run --repair", "share.unmounted"} {
+	for _, part := range []string{"基础共享已脱挂", "仍在运行", "不会自动重启", "cage agent call network.repair-share --wait 5m", "cage run --repair", "share.unmounted"} {
 		if !strings.Contains(se.out(), part) {
 			t.Fatalf("missing %q: %s", part, se.out())
 		}
@@ -888,6 +888,7 @@ func TestStartScratchAsk(t *testing.T) {
 // A network file the hostagent would stop on stops the start here, named;
 // setup too; doctor says it.
 func TestStartPolicyFiles(t *testing.T) {
+	t.Setenv("AGENT_VM_QUIET", "")
 	se := newStartEnv(t)
 	se.base()
 	os.WriteFile(se.state.Path("network"), []byte("allow 10.0.0.0/8\nallow nowhere\n"), 0o644)
@@ -905,10 +906,59 @@ func TestStartPolicyFiles(t *testing.T) {
 	if se.run("run", "true") != 0 {
 		t.Errorf("good network file: %s", se.out())
 	}
+	if err := se.state.Write("network", []byte("domain example.test\n")); err != nil {
+		t.Fatal(err)
+	}
+	if se.run("run", "true") != 0 || !strings.Contains(se.out(), "agent-vm stop") || !strings.Contains(se.out(), "experimental") {
+		t.Errorf("changed standalone policy: %s", se.out())
+	}
 	t.Setenv("AGENT_VM_UNSAFE_OPEN_NETWORK", "1")
 	se.run("doctor")
 	if !strings.Contains(se.stdout.String(), "  warn  network isolation off") {
 		t.Errorf("doctor, open: %s", se.stdout.String())
+	}
+}
+
+// Cage checks network syntax on boot but replaces the rules in its hostagent (#2039).
+func TestCageNetworkRuleDiagnostics(t *testing.T) {
+	se := newStartEnv(t)
+	se.base()
+	cfg, err := json.Marshal(cage.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := se.state.Write("config.json", cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(cage.ConfigEnv, se.state.Path("config.json"))
+	t.Setenv("AGENT_VM_QUIET", "")
+	if err := se.state.Write("network", []byte("allow localhost:9222\n")); err != nil {
+		t.Fatal(err)
+	}
+	se.run("doctor")
+	const ignored = "Cage-managed VMs ignore"
+	if !strings.Contains(se.stdout.String(), ignored) || strings.Contains(se.stdout.String(), "network: present") {
+		t.Errorf("doctor: %s", se.out())
+	}
+	if se.run("run", "true") != 0 || !strings.Contains(se.stderr.String(), ignored) {
+		t.Errorf("cold start: %s", se.out())
+	}
+	// A running VM can still have the combined policy marker from an older build.
+	if err := se.state.Write(state.PolicyOf+vmname.Name(se.proj), []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := se.state.Write("network", []byte("domain example.test\n")); err != nil {
+		t.Fatal(err)
+	}
+	if se.run("run", "true") != 0 || !strings.Contains(se.stderr.String(), ignored) ||
+		strings.Contains(se.out(), "experimental") || strings.Contains(se.out(), "agent-vm stop") {
+		t.Errorf("changed rules: %s", se.out())
+	}
+	if err := os.Remove(se.state.Path("network")); err != nil {
+		t.Fatal(err)
+	}
+	if se.run("run", "true") != 0 || strings.Contains(se.out(), ignored) || strings.Contains(se.out(), "agent-vm stop") {
+		t.Errorf("removed rules: %s", se.out())
 	}
 }
 

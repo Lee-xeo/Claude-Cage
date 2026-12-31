@@ -74,12 +74,7 @@ export function resolveWorkbenchShortcut(
     return event.shiftKey ? { type: "show-favorites" } : { type: "open-project" };
   }
   if (key === "t" && !event.shiftKey) return { type: "new-page" };
-  if (key === "d" && !event.shiftKey) return { type: "add-favorite" };
-  if ((isMac && key === "y" && !event.shiftKey) || (!isMac && key === "h" && !event.shiftKey)) {
-    return { type: "show-history" };
-  }
   if (key === "enter" && event.shiftKey) return { type: "new-terminal" };
-  if (key === "l" && !event.shiftKey) return { type: "focus-address" };
   if (key === "w" && !event.shiftKey && hasCurrentTab && !desktopOpen) {
     return { type: "close-tab" };
   }

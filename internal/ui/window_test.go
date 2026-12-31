@@ -61,3 +61,20 @@ func TestWindow(t *testing.T) {
 		t.Errorf("no terminal: %q", out.String())
 	}
 }
+
+func TestWindowTruncatesWideTextToTerminalColumns(t *testing.T) {
+	var out, log bytes.Buffer
+	w := &Window{out: &out, log: &log, tty: true, width: 10, height: 3}
+	input := "正在下载系统镜像\nA中文BCDEF\n"
+	if _, err := w.Write([]byte(input)); err != nil {
+		t.Fatal(err)
+	}
+	// Leave one free display cell so an output line cannot wrap and invalidate
+	// the number of screen rows used to clear/redraw the progress window.
+	if got := strings.Join(w.lines, "|"); got != "正在下载|A中文BCDE" {
+		t.Fatalf("progress lines exceed their display width: %q", got)
+	}
+	if log.String() != input {
+		t.Fatalf("raw log was truncated: %q", log.String())
+	}
+}

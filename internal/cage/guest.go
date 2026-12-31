@@ -33,6 +33,12 @@ func clientRuntimeScript() string {
 	return "sudo install -d -m 0755 /usr/local/libexec\nsudo tee /usr/local/bin/client_runtime.py >/dev/null <<'CLIENT_RUNTIME'\n" + ClientRuntimeHelper + "\nCLIENT_RUNTIME\nsudo chmod 0644 /usr/local/bin/client_runtime.py\n"
 }
 
+//go:embed terminal-cli.py
+var terminalCLI string
+
+//go:embed terminal-profile.sh
+var terminalProfile string
+
 func claudeAccountScript() string {
 	return clientRuntimeScript() +
 		"sudo tee /usr/local/libexec/claude-account >/dev/null <<'CAGE_CLAUDE_ACCOUNT'\n" + claudeAccountHelper + "\nCAGE_CLAUDE_ACCOUNT\nsudo chmod 0755 /usr/local/libexec/claude-account\n" +
@@ -42,6 +48,15 @@ sudo tee /usr/local/libexec/claude-wrapper/claude >/dev/null <<'CAGE_CLAUDE_SHIM
 exec /usr/local/libexec/claude-account run "$ACCOUNT_PROFILE_ID" "$@"
 CAGE_CLAUDE_SHIM
 sudo chmod 0755 /usr/local/libexec/claude-wrapper/claude
+sudo install -d -m 0755 /usr/local/libexec/terminal-tools
+sudo tee /usr/local/libexec/terminal-tools/dispatch >/dev/null <<'TERMINAL_CLI'
+` + terminalCLI + `
+TERMINAL_CLI
+sudo chmod 0755 /usr/local/libexec/terminal-tools/dispatch
+sudo ln -sfn dispatch /usr/local/libexec/terminal-tools/claude
+sudo tee /usr/local/libexec/terminal-tools/profile >/dev/null <<'TERMINAL_PROFILE'
+` + terminalProfile + `
+TERMINAL_PROFILE
 `
 }
 
@@ -51,8 +66,12 @@ var guestAudio string
 //go:embed guest-audio-input.py
 var guestAudioInput string
 
-func guestAudioInputScript() string {
-	return "sudo tee /usr/local/libexec/audio-input >/dev/null <<'CAGE_AUDIO_INPUT'\n" + guestAudioInput + "\nCAGE_AUDIO_INPUT\nsudo chmod 0755 /usr/local/libexec/audio-input\n"
+//go:embed guest-audio-monitor.py
+var guestAudioMonitor string
+
+func guestAudioScripts() string {
+	return "sudo tee /usr/local/libexec/audio-input >/dev/null <<'CAGE_AUDIO_INPUT'\n" + guestAudioInput + "\nCAGE_AUDIO_INPUT\nsudo chmod 0755 /usr/local/libexec/audio-input\n" +
+		"sudo tee /usr/local/libexec/audio-monitor >/dev/null <<'AUDIO_MONITOR'\n" + guestAudioMonitor + "\nAUDIO_MONITOR\nsudo chmod 0644 /usr/local/libexec/audio-monitor\n"
 }
 
 //go:embed guest-memory.sh
@@ -67,11 +86,16 @@ var clipboardJS string
 //go:embed browser-vault.mjs
 var browserVault string
 
+//go:embed firefox-profile.py
+var firefoxProfile string
+
 //go:embed firefox.mjs
 var firefox string
 
 func firefoxSupportScript() string {
-	return "\nsudo tee /usr/local/lib/browser-launch.mjs >/dev/null <<'CAGE_BROWSER_LAUNCH'\n" + browserLaunch + "\nCAGE_BROWSER_LAUNCH\n" +
+	return "\nsudo tee /usr/local/lib/browser-wheel.mjs >/dev/null <<'CAGE_BROWSER_WHEEL'\n" + browserWheel + "\nCAGE_BROWSER_WHEEL\n" +
+		"sudo tee /usr/local/lib/browser-launch.mjs >/dev/null <<'CAGE_BROWSER_LAUNCH'\n" + browserLaunch + "\nCAGE_BROWSER_LAUNCH\n" +
+		"sudo tee /usr/local/lib/firefox-profile.py >/dev/null <<'FIREFOX_PROFILE'\n" + firefoxProfile + "\nFIREFOX_PROFILE\n" +
 		"sudo tee /usr/local/lib/firefox.mjs >/dev/null <<'CAGE_BROWSER_LAUNCH'\n" + firefox + "\nCAGE_BROWSER_LAUNCH\n"
 }
 
@@ -86,6 +110,9 @@ var browserVisibility string
 
 //go:embed browser-wheel.mjs
 var browserWheel string
+
+//go:embed browser-editor-terminal.mjs
+var browserEditorTerminal string
 
 //go:embed display-density.mjs
 var displayDensity string
@@ -196,7 +223,7 @@ func phoneBrowserScript() string {
 
 func browserServices() string {
 	// Earlier versions installed an unused Tailscale stdio client here.
-	return "sudo rm -f /usr/local/lib/tailnet-client.mjs\n" + deviceObservationScript() + "sudo tee /usr/local/lib/wait-services.py >/dev/null <<'CAGE_WAIT_SERVICES'\n" + guestWaitServices + "\nCAGE_WAIT_SERVICES\n" + "sudo tee /usr/local/lib/browser-homepage.mjs >/dev/null <<'CAGE_BROWSER_HOMEPAGE'\n" + browserHomepage + "\nCAGE_BROWSER_HOMEPAGE\nsudo tee /usr/local/lib/browser-visibility.mjs >/dev/null <<'CAGE_BROWSER_VISIBILITY'\n" + browserVisibility + "\nCAGE_BROWSER_VISIBILITY\nsudo tee /usr/local/lib/browser-wheel.mjs >/dev/null <<'CAGE_BROWSER_WHEEL'\n" + browserWheel + "\nCAGE_BROWSER_WHEEL\nsudo tee /usr/local/lib/display-density.mjs >/dev/null <<'CAGE_DISPLAY_DENSITY'\n" + displayDensity + "\nCAGE_DISPLAY_DENSITY\n" + displayGovernorScript() + PhoneDesktopProvisionScript() + phoneBrowserScript() + "\nsudo tee /usr/local/lib/browser-history.mjs >/dev/null <<'CAGE_BROWSER_HISTORY'\n" + browserHistory + "\nCAGE_BROWSER_HISTORY\n" + "\nsudo tee /usr/local/lib/browser-cookies.mjs >/dev/null <<'CAGE_BROWSER_COOKIES'\n" + browserCookies + "\nCAGE_BROWSER_COOKIES\n" + "\nsudo tee /usr/local/lib/browser-vault.mjs >/dev/null <<'CAGE_BROWSER_VAULT'\n" + browserVault + "\nCAGE_BROWSER_VAULT\n" + guestMemory + "\n" + GuestDiskGrowScript + "\n" + guestDiagnostics() + guestAudioInputScript() + guestAudio + "\n" + guestOpenScript() + browserClipboardScript() + imageInputScript() + "\nsudo tee /usr/local/lib/browser-uploads.mjs >/dev/null <<'CAGE_BROWSER_UPLOADS'\n" + browserUploads + "\nCAGE_BROWSER_UPLOADS\n" + guestServices +
+	return "sudo rm -f /usr/local/lib/tailnet-client.mjs\n" + deviceObservationScript() + "sudo tee /usr/local/lib/wait-services.py >/dev/null <<'CAGE_WAIT_SERVICES'\n" + guestWaitServices + "\nCAGE_WAIT_SERVICES\n" + "sudo tee /usr/local/lib/browser-homepage.mjs >/dev/null <<'CAGE_BROWSER_HOMEPAGE'\n" + browserHomepage + "\nCAGE_BROWSER_HOMEPAGE\nsudo tee /usr/local/lib/browser-visibility.mjs >/dev/null <<'CAGE_BROWSER_VISIBILITY'\n" + browserVisibility + "\nCAGE_BROWSER_VISIBILITY\nsudo tee /usr/local/lib/browser-editor-terminal.mjs >/dev/null <<'CAGE_EDITOR_TERMINAL'\n" + browserEditorTerminal + "\nCAGE_EDITOR_TERMINAL\nsudo tee /usr/local/lib/display-density.mjs >/dev/null <<'CAGE_DISPLAY_DENSITY'\n" + displayDensity + "\nCAGE_DISPLAY_DENSITY\n" + displayGovernorScript() + PhoneDesktopProvisionScript() + phoneBrowserScript() + "\nsudo tee /usr/local/lib/browser-cookies.mjs >/dev/null <<'CAGE_BROWSER_COOKIES'\n" + browserCookies + "\nCAGE_BROWSER_COOKIES\n" + "\nsudo tee /usr/local/lib/browser-vault.mjs >/dev/null <<'CAGE_BROWSER_VAULT'\n" + browserVault + "\nCAGE_BROWSER_VAULT\n" + guestMemory + "\n" + GuestDiskGrowScript + "\n" + guestDiagnostics() + guestAudioScripts() + guestAudio + "\n" + guestOpenScript() + browserClipboardScript() + imageInputScript() + "\nsudo tee /usr/local/lib/browser-uploads.mjs >/dev/null <<'CAGE_BROWSER_UPLOADS'\n" + browserUploads + "\nCAGE_BROWSER_UPLOADS\n" + guestServices +
 		"\nsudo tee /usr/local/lib/browser-downloads.mjs >/dev/null <<'CAGE_BROWSER_DOWNLOADS'\n" + browserDownloads + "\nCAGE_BROWSER_DOWNLOADS\n" + "\nsudo tee /usr/local/libexec/editor-migrate >/dev/null <<'CAGE_EDITOR_MIGRATE'\n" + editorMigrate + "\nCAGE_EDITOR_MIGRATE\nsudo chmod 0755 /usr/local/libexec/editor-migrate\n" + "\nsudo tee /usr/local/libexec/apply-theme >/dev/null <<'CAGE_APPLY_THEME'\n" + GuestThemeScript + "\nCAGE_APPLY_THEME\nsudo chmod 0755 /usr/local/libexec/apply-theme\n" + "\nif [ -f /usr/local/libexec/claude-desktop-session ]; then sudo tee /usr/local/libexec/claude-desktop-session >/dev/null <<'CAGE_CLAUDE_SESSION'\n" + claudeDesktopSession + "\nCAGE_CLAUDE_SESSION\nsudo chmod 0755 /usr/local/libexec/claude-desktop-session\nfi\n" + "\nsudo tee /usr/local/lib/browser-audit.mjs >/dev/null <<'CAGE_BROWSER_AUDIT'\n" + browserAudit + "\nCAGE_BROWSER_AUDIT\n" + "\nsudo tee /usr/local/lib/browser-agent.mjs >/dev/null <<'CAGE_BROWSER_AGENT'\n" + browserAgent + "\nCAGE_BROWSER_AGENT\n" + "sudo tee /usr/local/libexec/save-download >/dev/null <<'CAGE_DOWNLOAD_HELPER'\n" + saveDownload + "\nCAGE_DOWNLOAD_HELPER\nsudo chmod 0755 /usr/local/libexec/save-download\nprintf 'cage-browser ALL=(root) NOPASSWD: /usr/local/libexec/save-download *\\n' | sudo tee /etc/sudoers.d/save-download >/dev/null\nsudo chmod 0440 /etc/sudoers.d/save-download\n" + "\nsudo python3 - \"$cage_novnc_root\" <<'CAGE_NOVNC_PATCH'\n" + novncPatch + "\nCAGE_NOVNC_PATCH\n" + "\nsudo tee \"$cage_novnc_root/cage-clipboard.js\" >/dev/null <<'CAGE_CLIPBOARD_JS'\n" + clipboardJS + "\nCAGE_CLIPBOARD_JS\n" + `sudo python3 - <<'PYCODE'
 from pathlib import Path
 import re
@@ -357,12 +384,7 @@ cage_curl_download() {
 ` + toolDownload + `
 CAGE_DOWNLOAD_IDLE
 }
-` + guestTools + `
-cage_install_firefox() {
-  cage_cache_firefox --no-install-recommends firefox-esr
-  cage_apt_get install -y --no-install-recommends firefox-esr
-}
-`
+` + guestTools + "\n"
 }
 
 func ToolInstallPrelude() string {
@@ -379,13 +401,15 @@ CAGE_FIREFOX_DOWNLOAD
 }
 
 func RequiredToolVersions() map[string]string {
-	result := map[string]string{"firefox": "Debian security repository"}
+	result := map[string]string{}
 	for _, line := range strings.Split(toolVersions, "\n") {
 		key, value, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
 		switch key {
+		case "CAGE_FIREFOX_ESR_MAJOR":
+			result["firefox"] = value + " ESR"
 		case "CAGE_CODE_SERVER_VERSION":
 			result["code_server"] = value
 		case "CAGE_MISE_VERSION":
@@ -402,8 +426,9 @@ func ToolsUpdateScript() string { return ToolsUpdateScriptFor(false) }
 
 func ToolsUpdateScriptFor(tls12Compat bool) string {
 	return "set -euo pipefail\nexport PATH=\"$HOME/.local/bin:$PATH\"\n" + InstallTLS12Prelude(tls12Compat) + aptBootstrapScript(true) + ToolInstallPrelude() + `
+cage_pin_firefox
 cage_apt_get update
-cage_install_firefox
+cage_install_firefox cage_apt_get
 cage_apt_get install -y --no-install-recommends python3-xlib || echo 'python3-xlib is unavailable; displays keep their full refresh rate.' >&2
 cage_apt_get install -y --no-install-recommends xsettingsd || echo 'xsettingsd is unavailable; displays keep their configured density.' >&2
 cage_install_tool mise
@@ -416,6 +441,12 @@ printf 'Cage tool packages are ready; applying browser and editor components.\n'
 
 func (c Config) EnvironmentScript() string {
 	env := fmt.Sprintf("CAGE_TZ=%s\nCAGE_LOCALE=%s\nexport BROWSER_LANG=%s\n", shellescape.Quote(c.Timezone), shellescape.Quote(c.Locale), shellescape.Quote(c.BrowserLanguage))
+	if c.DisableCLITelemetry {
+		env += "CAGE_DISABLE_CLI_TELEMETRY=1\n"
+	}
+	if c.GuestProfile != nil && c.GuestProfile.DisplayWidth > 0 && c.GuestProfile.DisplayHeight > 0 {
+		env += fmt.Sprintf("CAGE_DISPLAY_GEOMETRY=%dx%d\n", c.GuestProfile.DisplayWidth, c.GuestProfile.DisplayHeight)
+	}
 	if theme := os.Getenv(GuestThemeEnv); theme == "light" || theme == "dark" {
 		env += fmt.Sprintf("GUEST_THEME=%s\n", shellescape.Quote(theme))
 	}
@@ -427,7 +458,20 @@ func (c Config) StartScript() string {
 	return c.GuestProfile.Linux(markGuestStart(body))
 }
 
-func (c Config) SetupScript() string { return c.GuestProfile.Linux(GuestSetup) }
+func (c Config) SetupScript() string {
+	script := c.GuestProfile.Linux(GuestSetup)
+	if p := c.GuestProfile; p != nil && p.Migration != nil {
+		// Install before the first boot of the persistent disk. Rewriting this
+		// during normal service startup would undo a later device reset.
+		script += "\n" + fmt.Sprintf(`set -e
+printf '%%s\n' %s | sudo tee /etc/machine-id >/dev/null
+if [ -f /var/lib/dbus/machine-id ] && [ ! /var/lib/dbus/machine-id -ef /etc/machine-id ]; then
+    sudo cp /etc/machine-id /var/lib/dbus/machine-id
+fi
+`, shellescape.Quote(p.Migration.MachineID))
+	}
+	return script
+}
 
 // clearAccountComment empties the work account's comment field. Environments
 // created by earlier versions copied the host account's full name into it.

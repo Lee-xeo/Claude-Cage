@@ -28,7 +28,7 @@ func TestLinuxUpdateHandoffWithClosedStdin(t *testing.T) {
 		if file.Fd() != 0 {
 			t.Fatalf("expected newly opened fd 0, got %d", file.Fd())
 		}
-		t.Fatal(execLinuxUpdate(t.Context(), file, []string{"/bin/cat"}))
+		t.Fatal(execLinuxUpdate(t.Context(), file, []string{"/bin/cat"}, originalUpdateText))
 	}
 	path := filepath.Join(t.TempDir(), "input")
 	const data = "verified package bytes"

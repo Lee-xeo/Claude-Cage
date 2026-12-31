@@ -131,6 +131,15 @@ test("connectDisplay coalesces consecutive desktop scroll actions and uses actio
     assert.equal(scrollBodies[0].return_frame, true);
     assert.equal(scrollBodies[1].dy, 150);
     assert.equal(scrollBodies[1].return_frame, true);
+
+    // The host only emits 20 wheel notches per axis in one action.
+    // Six coalesced moves must deliver all 48 notches across fresh frames.
+    for (let i = 0; i < 6; i++) session.scroll(latestState.frame, { x: 180, y: 320, dx: 0, dy: 400 });
+    for (let i = 0; i < 40 && scrollCalls < 5; i++) {
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    const deltas = requests.filter(r => r.body?.type === "scroll").slice(2).map(r => r.body.dy);
+    assert.deepEqual(deltas, [1000, 1000, 400]);
   } finally {
     session.close();
     globalThis.fetch = originalFetch;

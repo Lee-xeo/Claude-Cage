@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,9 @@ type mobileSummary struct {
 	Deleting      bool      `json:"deleting,omitempty"`
 	Revision      uint64    `json:"revision"`
 	UpdatedAt     time.Time `json:"updated_at"`
+
+	AwaitingApproval bool   `json:"awaiting_approval,omitempty"`
+	ArchiveVersion   string `json:"archive_version,omitempty"` // Only set on the outgoing archive list.
 }
 type mobileTurn struct {
 	Tools       []cliconversation.ToolActivity `json:"tools,omitempty"`
@@ -57,6 +61,9 @@ type mobileTurn struct {
 	DeniedTools []string                       `json:"denied_tools,omitempty"`
 	Truncated   bool                           `json:"truncated,omitempty"`
 	Approval    *mobileApproval                `json:"approval,omitempty"`
+
+	PromptImages []string `json:"prompt_images,omitempty"`
+	Images       []string `json:"images,omitempty"`
 }
 type mobileApproval struct {
 	ID      string          `json:"id"`
@@ -73,6 +80,8 @@ type mobileSession struct {
 	AccountFailure  string            `json:"account_failure,omitempty"`
 	AccountSwitch   *claudeSwitchView `json:"account_switch,omitempty"`
 	mediaWorkingDir string
+	mediaCLI        string
+	mediaConfig     string
 	mobileSummary
 	Turns                 []mobileTurn `json:"turns"`
 	SingleTurn            bool         `json:"single_turn,omitempty"`
@@ -136,11 +145,14 @@ type mobileRun struct {
 	pending      *mobileDecision
 }
 type mobileCLIStore struct {
+	thumbnailMu sync.Mutex // Decode at most one full-size screenshot at a time.
+
 	mu         sync.Mutex
 	active     map[string]*mobileRun
 	catalog    map[string]mobileSummary
 	running    map[string]bool // Fresh guest process observation, never restored from disk.
 	desktop    map[string]bool // Claude Desktop ownership from the same live observation.
+	waiting    map[string]bool // Live approvals are never restored from disk.
 	generation string
 }
 
@@ -166,6 +178,18 @@ func (record *mobileRecord) changed() {
 	record.Revision++
 	record.UpdatedAt = time.Now().UTC()
 }
+
+// Treat the version as an opaque value on the client. A host restart changes
+// the generation, and restoring then archiving again changes the revision.
+func (view mobileSummary) archiveVersion() string {
+	return view.Generation + ":" + view.ID + ":" + strconv.FormatUint(view.Revision, 10)
+}
+
+func (view mobileSummary) matchesArchiveVersion(version *string) bool {
+	// Older clients sent only confirm. A supplied version must match exactly.
+	return version == nil || *version == view.archiveVersion()
+}
+
 func (record *mobileRecord) summary() mobileSummary {
 	view := record.mobileSummary
 	view.AccountID = record.Account.ID
@@ -181,6 +205,7 @@ func (record *mobileRecord) snapshot() mobileSession {
 		view.Active = record.turnActive()
 	}
 	view.mediaWorkingDir = record.GuestWorkspace
+	view.mediaCLI, view.mediaConfig = record.CLIID, record.GuestConfig
 	view.TerminalAvailable = record.Terminal
 	if record.Terminal {
 		view.Running = record.TerminalRunning
@@ -276,16 +301,22 @@ func (m *mobileCLIStore) summaries(profile string, granted map[string]bool, arch
 		m.catalog = catalog
 	}
 	for id, summary := range m.catalog {
+		waiting := m.running[id] && m.waiting[id]
 		if run := m.active[id]; run != nil {
 			summary = run.record.summary()
 			summary.Active = run.record.turnActive()
+			waiting = run.pending != nil && run.pending.ctx.Err() == nil
 		}
 		summary.Running = m.running[id]
 		summary.Paused = summary.Running && summary.Paused && !summary.Archived
 		summary.ClaudeDesktop = summary.Running && m.desktop[id]
+		summary.AwaitingApproval = waiting && summary.Active && !summary.Paused && !summary.Archived
 		if granted[summary.Workspace] && !summary.Deleted && summary.Archived == archived {
 			if summary.CustomTitle != "" {
 				summary.Title = summary.CustomTitle
+			}
+			if archived {
+				summary.ArchiveVersion = summary.archiveVersion()
 			}
 			list = append(list, summary)
 		}

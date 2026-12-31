@@ -152,7 +152,9 @@ setup_done() {
     shell) [[ -s "$HOME/.zshenv" && -s "$HOME/.zshrc" ]] ;;
     mise) MISE_DISABLE_UPDATE_WARNING=1 "$HOME/.local/bin/mise" --version </dev/null >/dev/null ;;
     node) node --version </dev/null | grep -q '^v24\.' && command -v npm >/dev/null ;;
-    firefox) [[ -x /usr/bin/firefox-esr ]] ;;
+    firefox)
+      if [[ "${CLAUDE_CAGE:-}" == 1 ]]; then cage_firefox_ready; else [[ -x /usr/bin/firefox-esr ]]; fi
+      ;;
     gh) gh --version </dev/null >/dev/null ;;
     claude) DISABLE_AUTOUPDATER=1 "$HOME/.local/bin/claude" --version </dev/null >/dev/null ;;
     editor) code-server --version --config /dev/null </dev/null >/dev/null && [[ -s "$HOME/.local/share/code-server/Machine/settings.json" ]] ;;
@@ -343,17 +345,21 @@ if [[ "$INSTALL_NODE" == "1" ]] && ! setup_done node; then
   setup_finished node
 fi
 
+if [[ "$INSTALL_FIREFOX" == "1" && "${CLAUDE_CAGE:-}" == 1 ]]; then
+  cage_pin_firefox
+fi
 if [[ "$INSTALL_FIREFOX" == "1" ]] && ! setup_done firefox; then
   # Install Firefox and dependencies for headless browsing
   echo "Installing Firefox..."
   # xauth: xvfb-run needs it, and it is only a Recommends of xvfb.
   # fonts-dejavu-core: with Liberation alone, fontconfig resolves the generic
   # sans-serif and serif to Liberation Mono.
-  firefox_packages=(firefox-esr fonts-liberation fonts-dejavu-core xvfb xauth)
+  firefox_packages=(fonts-liberation fonts-dejavu-core xvfb xauth)
   if [[ "${CLAUDE_CAGE:-}" == 1 ]]; then
-    cage_cache_firefox --no-install-recommends "${firefox_packages[@]}"
+    cage_install_firefox apt_get "${firefox_packages[@]}"
+  else
+    apt_get install -y --no-install-recommends firefox-esr "${firefox_packages[@]}"
   fi
-  apt_get install -y --no-install-recommends "${firefox_packages[@]}"
   setup_finished firefox
 fi
 

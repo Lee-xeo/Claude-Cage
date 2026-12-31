@@ -1,11 +1,14 @@
+import { menuAnchor, placeMenu } from "./anchored-menu.mjs";
 import React, {
   createContext,
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   Pencil,
   Check,
@@ -429,6 +432,7 @@ function RecoveryKeyScreen() {
   const tr = useTranslation();
   const { recovery, dismissRecovery } = useAccount();
   const [saved, setSaved] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
   return <main className="account-gate">
     <section className="account-entry account-recovery" aria-label={tr("保存恢复密钥")}>
@@ -436,14 +440,17 @@ function RecoveryKeyScreen() {
       <p className="account-entry-intro">{recovery.reset && tr("请保存新的恢复密钥。")}{tr("账户：")}{recovery.username}{tr("。这份密钥可以重置密码并访问原有资料，请存入密码管理器或安全的离线位置，不要分享给他人。")}</p>
       <label className="account-field">{tr("恢复密钥")}<textarea aria-label={tr("恢复密钥")} readOnly value={recovery.key} rows={4} spellCheck={false} autoComplete="off" onFocus={(event) => event.target.select()} /></label>
       <div className="account-recovery-actions">
-        <button className="quiet-button" onClick={async () => {
+        <button className="quiet-button" disabled={saving} onClick={async () => {
           try { await writeClipboard(recovery.key); setNotice("恢复密钥已复制，请粘贴到密码管理器。"); }
           catch { setNotice("未能复制，请选中上方完整密钥，手动复制并保存。"); }
         }}>{tr("复制恢复密钥")}</button>
-        <button className="quiet-button" onClick={async () => {
+        <button className="quiet-button" disabled={saving} onClick={async () => {
           try {
             if (nativeAvailable()) {
-              if (await native("saveRecoveryKey", { key: recovery.key })) setNotice("恢复密钥文件已保存，请妥善保管。");
+              setSaving(true);
+              setNotice("保存中…");
+              const savedFile = await native("saveRecoveryKey", { key: recovery.key });
+              setNotice(savedFile ? "恢复密钥文件已保存，请妥善保管。" : "操作已取消");
               return;
             }
             const url = URL.createObjectURL(new Blob([recovery.key + "\n"], { type: "text/plain;charset=utf-8" }));
@@ -451,6 +458,7 @@ function RecoveryKeyScreen() {
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             setNotice("请确认恢复密钥文件已保存到安全位置。");
           } catch { setNotice("未能保存文件，请重试或复制完整密钥到密码管理器。"); }
+          finally { setSaving(false); }
         }}>{tr("下载密钥文件")}</button>
       </div>
       {notice && <p className="field-help" role="status">{tr(notice)}</p>}
@@ -558,29 +566,37 @@ export function AccountMenu({ onSettings, onConfirm, onStatus, busy }) {
   useEffect(() => {
     if (deviceNotice) { onStatus(deviceNotice); setDeviceNotice(""); }
   }, [deviceNotice]);
-  const [open, setOpen] = useState(false);
+  const [menu, setMenu] = useState(null);
   const root = useRef();
-  useEffect(() => {
-    if (!open) return;
-    root.current.querySelector('[role="menuitem"]').focus();
+  const panel = useRef();
+  useLayoutEffect(() => {
+    if (!menu) return;
+    const node = panel.current;
+    const place = () => placeMenu(node, menu);
+    place();
+    window.addEventListener("resize", place);
+    node.querySelector('[role="menuitem"]').focus();
     const dismiss = (event) => {
       if (
         event.key === "Escape" ||
-        (event.type === "click" && !root.current?.contains(event.target))
+        (event.type === "click" &&
+          !root.current?.contains(event.target) &&
+          !node?.contains(event.target))
       ) {
         if (event.key === "Escape") root.current?.querySelector(".account-trigger")?.focus();
-        setOpen(false);
+        setMenu(null);
       }
     };
     window.addEventListener("click", dismiss);
     window.addEventListener("keydown", dismiss);
     return () => {
+      window.removeEventListener("resize", place);
       window.removeEventListener("click", dismiss);
       window.removeEventListener("keydown", dismiss);
     };
-  }, [open]);
+  }, [menu]);
   const perform = async (action) => {
-    setOpen(false);
+    setMenu(null);
     if (
       action === "logout" &&
       !(await onConfirm({
@@ -601,9 +617,9 @@ export function AccountMenu({ onSettings, onConfirm, onStatus, busy }) {
       <button
         className="account-trigger"
         aria-label={tr("账户菜单，{0}", (account.username))}
-        aria-expanded={open}
+        aria-expanded={Boolean(menu)}
         aria-haspopup="menu"
-        onClick={() => setOpen(!open)}
+        onClick={event => setMenu(menu ? null : menuAnchor(event))}
       >
         <AccountAvatar account={account} />
         <span className="account-trigger-name">
@@ -612,8 +628,8 @@ export function AccountMenu({ onSettings, onConfirm, onStatus, busy }) {
         </span>
         <ChevronDown size={15} />
       </button>
-      {open && (
-        <div className="account-menu" role="menu" aria-label={isRemoteClient() ? tr("云端账户菜单") : tr("本地账户菜单")}
+      {menu && createPortal(
+        <div ref={panel} className="account-menu" role="menu" aria-label={isRemoteClient() ? tr("云端账户菜单") : tr("本地账户菜单")}
           onKeyDown={(event) => {
             if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
             event.preventDefault();
@@ -626,14 +642,14 @@ export function AccountMenu({ onSettings, onConfirm, onStatus, busy }) {
           <button
             role="menuitem"
             onClick={() => {
-              setOpen(false);
+              setMenu(null);
               onSettings("account");
             }}
           >
             <Settings size={16} />
             {tr("设置")}
           </button>
-          {account.trusted_local ? <button role="menuitem" onClick={() => { setOpen(false); onSettings("account"); }}>
+          {account.trusted_local ? <button role="menuitem" onClick={() => { setMenu(null); onSettings("account"); }}>
             <LockKeyhole size={16} />{" " + tr("设置账户密码")}
           </button> : <>
           <div className="account-menu-divider" />
@@ -649,7 +665,8 @@ export function AccountMenu({ onSettings, onConfirm, onStatus, busy }) {
             <LogOut size={16} />
             {tr("退出账户")}
           </button></>}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

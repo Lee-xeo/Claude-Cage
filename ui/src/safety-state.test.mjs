@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  canRepairShare,
   networkState,
   networkLabel,
   exitStatusLabel,
@@ -63,6 +64,7 @@ test("the status bar uses the structured wait token", () => {
   assert.equal(exitStatusLabel({ network_error: "浏览器时区或语言的运行状态无法确认" }), "");
   assert.equal(exitStatusLabel({ network_interruption: { wait: "browser_check" } }), "浏览器检查未通过");
   assert.equal(exitStatusLabel({ network_interruption: { wait: "guest_memory" } }), "等待客机内存缓解");
+  assert.equal(exitStatusLabel({ network_interruption: { wait: "static_ip" } }), "等待绑定的静态 IP 恢复");
   assert.equal(exitStatusLabel({ network_interruption: { wait: "host_memory" } }), "等待主机内存缓解");
   assert.equal(exitStatusLabel({ network_interruption: { wait: "both_memory" } }), "等待客机和主机内存缓解");
   assert.equal(exitStatusLabel({ network_interruption: { wait: "memory" } }), "等待内存缓解");
@@ -105,4 +107,18 @@ test("a DNS outage warns while keeping a valid lease and clears after recovery",
   delete gate.dns_unavailable;
   assert.equal(networkState(status, now).healthy, true);
   assert.equal(networkState(status, now).label, "外网已放行");
+});
+
+test("only offer online share recovery for a confirmed lost mount", () => {
+  const check = { id: "filesystem_boundary", state: "failed", can_repair_share: true };
+  const status = { vm_running: true, ready: true, safety: { gate: { mode: "closed" }, report: { checks: [check] } } };
+  assert.equal(canRepairShare(status), true);
+  assert.equal(canRepairShare({ ...status, network_paused: true }), false);
+  assert.equal(canRepairShare({ ...status, vm_running: false }), false);
+  assert.equal(canRepairShare({ ...status, ready: false }), false);
+  check.state = "passed";
+  assert.equal(canRepairShare(status), false);
+  check.state = "failed";
+  delete check.can_repair_share;
+  assert.equal(canRepairShare(status), false);
 });

@@ -6,6 +6,7 @@ import React, {
   useState,
 } from "react";
 import { api, native, nativeAvailable } from "./api";
+import { useAccount } from "./account";
 import { isMac } from "./platform.mjs";
 import {
   appearanceSurface,
@@ -14,9 +15,23 @@ import {
   themeVariables,
 } from "./appearance-state.mjs";
 
+// The cache only supplies initial colors until the profile is read.
+function cacheAppearance(value) {
+  try {
+    localStorage.setItem("cage-appearance", JSON.stringify(value));
+  } catch {
+    // A full or disabled cache does not invalidate a successful profile request.
+  }
+}
+
+function activeVariant(mode, systemDark) {
+  return mode === "system" ? (systemDark ? "dark" : "light") : mode;
+}
+
 const AppearanceContext = createContext(null);
 export const useAppearance = () => useContext(AppearanceContext);
 export function AppearanceProvider({ children }) {
+  const unlocked = useAccount().account?.unlocked;
   const [appearance, setAppearance] = useState(() => {
     try {
       return normalizeAppearance(
@@ -33,18 +48,20 @@ export function AppearanceProvider({ children }) {
   const [systemReduced, setSystemReduced] = useState(
     matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
-  const [loading, setLoading] = useState(true),
+  const [confirmed, setConfirmed] = useState(null),
+    [loadAttempt, setLoadAttempt] = useState(0),
+    [loadError, setLoadError] = useState(""),
     [saving, setSaving] = useState(false),
-    [error, setError] = useState("");
+    [saveError, setSaveError] = useState(""),
+    [windowSyncFailed, setWindowSyncFailed] = useState(false);
   const revision = useRef(0),
     queue = useRef(Promise.resolve()),
     current = useRef(appearance);
-  const variant =
-    appearance.mode === "system"
-      ? systemDark
-        ? "dark"
-        : "light"
-      : appearance.mode;
+  const loading = !confirmed && !loadError;
+  const variant = activeVariant(appearance.mode, systemDark);
+  const guestVariant = confirmed?.syncGuestTheme
+    ? activeVariant(confirmed.mode, systemDark)
+    : null;
   const theme = appearance[variant + "Theme"];
   current.current = appearance;
   useEffect(() => {
@@ -53,19 +70,28 @@ export function AppearanceProvider({ children }) {
       api("/appearance")
         .then((value) => {
           if (live) {
-            setAppearance(normalizeAppearance(value));
-            localStorage.setItem("cage-appearance", JSON.stringify(value));
+            const profile = normalizeAppearance(value);
+            setConfirmed(profile);
+            setAppearance(profile);
+            cacheAppearance(profile);
           }
         })
         .catch((e) => {
-          if (live) setError(e.message);
-        })
-        .finally(() => {
-          if (live) setLoading(false);
+          if (live) setLoadError(e.message);
         });
-    if (location.hash)
+    if (loadAttempt === 0 && location.hash)
       window.addEventListener("cage-session-ready", load, { once: true });
     else load();
+    return () => {
+      live = false;
+      window.removeEventListener("cage-session-ready", load);
+    };
+  }, [loadAttempt]);
+  const retryLoad = () => {
+    setLoadError("");
+    setLoadAttempt(attempt => attempt + 1);
+  };
+  useEffect(() => {
     const dark = matchMedia("(prefers-color-scheme: dark)"),
       reduced = matchMedia("(prefers-reduced-motion: reduce)");
     const onDark = () => setSystemDark(dark.matches),
@@ -73,8 +99,6 @@ export function AppearanceProvider({ children }) {
     dark.addEventListener("change", onDark);
     reduced.addEventListener("change", onReduced);
     return () => {
-      live = false;
-      window.removeEventListener("cage-session-ready", load);
       dark.removeEventListener("change", onDark);
       reduced.removeEventListener("change", onReduced);
     };
@@ -105,7 +129,8 @@ export function AppearanceProvider({ children }) {
         (appearance.reducedMotion === "system" && systemReduced),
     );
     root.style.colorScheme = variant;
-    if (nativeAvailable())
+    if (nativeAvailable()) {
+      let live = true;
       native("appearance", {
         mode: appearance.mode,
         variant,
@@ -119,29 +144,28 @@ export function AppearanceProvider({ children }) {
         selected: variables["--selected"],
         danger: variables["--danger"],
         translucent: surface.translucent,
-      }).catch(() =>
-        setError("外观已应用到工作台，原生窗口未能同步，请重新打开 Cage。"),
+      }).then(
+        () => { if (live) setWindowSyncFailed(false); },
+        () => { if (live) setWindowSyncFailed(true); },
       );
+      return () => { live = false; };
+    }
   }, [appearance, variant, systemReduced]);
   useEffect(() => {
-    if (loading || !appearance.syncGuestTheme) return;
-    let cancelled = false;
-    queue.current.catch(() => {}).then(() => {
-      if (!cancelled && current.current.syncGuestTheme)
-        api("/appearance/guest-theme", { variant }).catch(() => {});
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [loading, appearance.syncGuestTheme, variant]);
+    // Only sync a confirmed profile. Preview changes can still fail to save.
+    if (!unlocked || !guestVariant) return;
+    api("/appearance/guest-theme", { variant: guestVariant }).catch(() => {});
+  }, [unlocked, guestVariant]);
   const update = (next) => {
+    // Saving a partial or stale startup copy would replace the whole profile.
+    if (!confirmed) return Promise.resolve(false);
     next = normalizeAppearance(
       typeof next === "function" ? next(current.current) : next,
     );
     current.current = next;
     setAppearance(next);
     setSaving(true);
-    setError("");
+    setSaveError("");
     const id = ++revision.current;
     queue.current = queue.current
       .catch(() => {})
@@ -149,12 +173,13 @@ export function AppearanceProvider({ children }) {
         if (id !== revision.current) return;
         try {
           await api("/appearance", next);
-          localStorage.setItem("cage-appearance", JSON.stringify(next));
+          setConfirmed(next);
+          cacheAppearance(next);
           if (id === revision.current) setSaving(false);
           return true;
         } catch (e) {
           if (id === revision.current) {
-            setError(e.message);
+            setSaveError(e.message);
             setSaving(false);
           }
           return false;
@@ -169,10 +194,12 @@ export function AppearanceProvider({ children }) {
         theme,
         variant,
         loading,
+        loadError,
+        retryLoad,
         saving,
-        error,
+        saveError,
+        windowSyncFailed,
         update,
-        retry: () => update(current.current),
       }}
     >
       {children}

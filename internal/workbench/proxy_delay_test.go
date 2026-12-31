@@ -251,3 +251,74 @@ func TestProxyDelayDistinguishesLoadedNodeFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestProxyConnectionCountAndUnavailableSnapshot(t *testing.T) {
+	s := testServer(t)
+	var unavailable atomic.Bool
+	serveDelayCore(t, s.profile, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/connections" || unavailable.Load() {
+			w.WriteHeader(503)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"connections": make([]struct{}, 123), "uploadTotal": 800})
+	})
+	for _, down := range []bool{false, true} {
+		unavailable.Store(down)
+		w := request(s, "GET", "/api/proxy/connections", s.origin, "", true)
+		var result struct {
+			Connected   *int
+			Connections []struct{}
+			UploadTotal *int
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil {
+			t.Fatalf("snapshot: %s", w.Body.String())
+		}
+		if down {
+			if result.Connected != nil || result.UploadTotal != nil {
+				t.Error("unavailable core reported zero instead of unknown")
+			}
+		} else if result.Connected == nil || *result.Connected != 123 || len(result.Connections) != 100 {
+			t.Error("connection count truncated with the display list")
+		}
+	}
+}
+
+func TestStatusBarSpeedDoesNotRequestConnectionDetails(t *testing.T) {
+	s := testServer(t)
+	var unavailable atomic.Bool
+	serveDelayCore(t, s.profile, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/traffic" {
+			t.Errorf("status bar requested %s", r.URL.Path)
+			w.WriteHeader(404)
+			return
+		}
+		if unavailable.Load() {
+			w.WriteHeader(503)
+			return
+		}
+		// The bundled core streams one JSON object per second. Its totals
+		// are distinct from the current rates; zero is a valid rate.
+		io.WriteString(w, "{\"up\":0,\"down\":1024,\"upTotal\":8000,\"downTotal\":9000}\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Error("rate sample held the stream open")
+		}
+	})
+	for _, down := range []bool{false, true} {
+		unavailable.Store(down)
+		w := request(s, "GET", "/api/proxy/connections?speed=1", s.origin, "", true)
+		var rates map[string]*int64
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &rates) != nil || len(rates) != 2 {
+			t.Fatalf("unexpected speed reply: %s", w.Body.String())
+		}
+		if down {
+			if rates["up"] != nil || rates["down"] != nil {
+				t.Error("unavailable core reported live rates")
+			}
+		} else if rates["up"] == nil || *rates["up"] != 0 || rates["down"] == nil || *rates["down"] != 1024 {
+			t.Errorf("expected current rates, got %s", w.Body.String())
+		}
+	}
+}

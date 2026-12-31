@@ -4,12 +4,13 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import queue
 import tarfile
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 spec = importlib.util.spec_from_file_location('shared_clipboard', Path(__file__).with_name('shared-clipboard.py'))
@@ -23,10 +24,13 @@ class DesktopSelectionTests(unittest.TestCase):
              patch.object(clipboard, 'enter_desktop_mount_namespace', return_value=123) as enter_mnt, \
              patch.object(clipboard.os, 'open', return_value=11) as open_ns, \
              patch.object(clipboard.os, 'close') as close, \
+             patch.object(clipboard, 'probe_desktop_display', return_value=True) as probe, \
              patch.object(clipboard, 'bridge') as bridge:
             clipboard.bridge_desktop('a' * 24)
             enter_mnt.assert_called_once_with('a' * 24)
             open_ns.assert_called_once_with('/proc/123/ns/net', clipboard.os.O_RDONLY)
+            probe.assert_called_once_with(123, ':0', 'cage', 11, True)
+            self.assertIs(bridge.call_args.kwargs['files'], True)
             self.assertEqual(bridge.call_args.kwargs['displays'], ((':0', 'cage'),))
             self.assertEqual(bridge.call_args.kwargs['authorities'], {':0': '/run/test/Xauthority'})
             self.assertEqual(bridge.call_args.kwargs['namespace_fds'], (11,))
@@ -36,6 +40,155 @@ class DesktopSelectionTests(unittest.TestCase):
                 self.assertTrue(display_exists(':0'))
             with patch.object(clipboard.Path, 'is_dir', return_value=False):
                 self.assertFalse(display_exists(':0'))
+
+    def test_scoped_bridge_continues_when_proc_ns_open_is_denied(self):
+        with patch.object(clipboard, 'desktop_display', return_value=(':0', '/run/test/Xauthority')), \
+             patch.object(clipboard, 'enter_desktop_mount_namespace', side_effect=PermissionError(13, 'Permission denied')), \
+             patch.object(clipboard, 'desktop_pid', return_value=123) as get_pid, \
+             patch.object(clipboard.os, 'open', side_effect=PermissionError(13, 'Permission denied')), \
+             patch.object(clipboard.os, 'close') as close, \
+             patch.object(clipboard, 'probe_desktop_display', return_value=False) as probe, \
+             patch.object(clipboard, 'bridge') as bridge:
+            clipboard.bridge_desktop('a' * 24)
+            get_pid.assert_called_once_with('a' * 24)
+            probe.assert_called_once_with(123, ':0', 'cage', None, False)
+            self.assertEqual(bridge.call_args.kwargs['displays'], ((':0', 'cage'),))
+            self.assertEqual(bridge.call_args.kwargs['authorities'], {':0': '/run/test/Xauthority'})
+            self.assertEqual(bridge.call_args.kwargs['namespace_fds'], ())
+            self.assertIs(bridge.call_args.kwargs['files'], False)
+            close.assert_not_called()
+
+    def test_files_follow_the_mount_namespace_and_a_refused_network_is_not_entered(self):
+        denied = PermissionError(1, 'Operation not permitted')
+        for mount, scoped in ((123, False), (denied, True), (denied, False)):
+            with self.subTest(mount=mount, scoped=scoped), \
+                 patch.object(clipboard, 'desktop_display', return_value=(':0', '/run/test/Xauthority')), \
+                 patch.object(clipboard, 'enter_desktop_mount_namespace', side_effect=[mount]), \
+                 patch.object(clipboard, 'desktop_pid', return_value=123), \
+                 patch.object(clipboard.os, 'open', return_value=11), \
+                 patch.object(clipboard.os, 'close') as close, \
+                 patch.object(clipboard, 'probe_desktop_display', return_value=scoped), \
+                 patch.object(clipboard, 'bridge') as bridge:
+                clipboard.bridge_desktop('a' * 24)
+                self.assertEqual(bridge.call_args.kwargs['namespace_fds'], (11,) if scoped else ())
+                self.assertIs(bridge.call_args.kwargs['files'], mount == 123)
+                close.assert_called_once_with(11)
+
+    def test_unverified_display_stops_the_bridge_and_closes_the_namespace(self):
+        with patch.object(clipboard, 'desktop_display', return_value=(':0', '/run/test/Xauthority')), \
+             patch.object(clipboard, 'enter_desktop_mount_namespace', side_effect=PermissionError), \
+             patch.object(clipboard, 'desktop_pid', return_value=123), \
+             patch.object(clipboard.os, 'open', return_value=11), \
+             patch.object(clipboard.os, 'close') as close, \
+             patch.object(clipboard, 'probe_desktop_display', side_effect=PermissionError), \
+             patch.object(clipboard, 'bridge') as bridge:
+            with self.assertRaises(PermissionError):
+                clipboard.bridge_desktop('a' * 24)
+            bridge.assert_not_called()
+            close.assert_called_once_with(11)
+
+    def test_only_permission_errors_reduce_the_bridge_to_text_and_images(self):
+        missing = FileNotFoundError(2, 'No such file or directory')
+        for mount, network in ((missing, 11), (123, missing)):
+            with self.subTest(mount=mount, network=network), \
+                 patch.object(clipboard, 'desktop_display', return_value=(':0', '/run/test/Xauthority')), \
+                 patch.object(clipboard, 'enter_desktop_mount_namespace', side_effect=[mount]), \
+                 patch.object(clipboard.os, 'open', side_effect=[network]), \
+                 patch.object(clipboard, 'probe_desktop_display') as probe, \
+                 patch.object(clipboard, 'bridge') as bridge:
+                with self.assertRaises(FileNotFoundError):
+                    clipboard.bridge_desktop('a' * 24)
+                probe.assert_not_called()
+                bridge.assert_not_called()
+
+    def test_join_network_reports_only_a_permission_refusal(self):
+        with patch.object(clipboard.os, 'setns', create=True) as setns:
+            self.assertFalse(clipboard.join_network(None))
+            setns.assert_not_called()
+            self.assertTrue(clipboard.join_network(11))
+            setns.assert_called_once_with(11, 0)
+            setns.side_effect = PermissionError(1, 'Operation not permitted')
+            self.assertFalse(clipboard.join_network(11))
+            setns.side_effect = OSError(22, 'Invalid argument')
+            with self.assertRaises(OSError):
+                clipboard.join_network(11)
+
+    def test_display_number_is_trusted_only_in_the_same_network_and_socket_namespace(self):
+        listing = ('Num       RefCount Protocol Flags    Type St Inode Path\n'
+                   '0000000000000000: 00000002 00000000 00010000 0001 01 20 @/tmp/.X11-unix/X1\n'
+                   '0000000000000000: 00000002 00000000 00010000 0001 01 21 /tmp/.X11-unix/X2\n'
+                   '0000000000000000: 00000003 00000000 00000000 0001 03 22\n')
+        for name, same_net, same_mount, joined_network, joined_mount, expected in (
+                (':1', True, False, False, False, True),
+                (':1', False, False, False, False, False),
+                (':1', False, False, False, True, False),
+                (':1', False, False, True, False, True),
+                # Only a socket file: it is the desktop's only in the same /tmp.
+                (':2', True, False, False, False, False),
+                (':2', True, True, False, False, True),
+                (':2', True, False, False, True, True),
+                # :1 must not match :11.
+                (':11', True, False, False, False, False)):
+            with self.subTest(name=name, same_net=same_net, same_mount=same_mount,
+                              joined_network=joined_network, joined_mount=joined_mount), \
+                 patch.object(clipboard.os.path, 'samefile',
+                              side_effect=lambda path, _own: same_net if path == '/proc/123/ns/net' else same_mount), \
+                 patch('builtins.open', side_effect=lambda *_args, **_kwargs: io.StringIO(listing)):
+                self.assertIs(clipboard.local_display_reachable(123, name, joined_network, joined_mount), expected)
+        with patch.object(clipboard.os.path, 'samefile', side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                clipboard.local_display_reachable(123, ':1', False, False)
+
+    def test_probe_drops_to_the_desktop_user_and_refuses_an_uncertain_display(self):
+        account = type('FakePwd', (), {'pw_name': 'cage', 'pw_uid': 1000, 'pw_gid': 1001})()
+        invalid = OSError(22, 'Invalid argument')
+        for joined, reachable, expected in ((True, True, True), (False, True, False),
+                                            (True, False, None), (False, PermissionError(), None), (invalid, True, None)):
+            dropped = []
+            def check(_pid, _name, _joined, _mount):
+                # Runs in the child: a wrong or late identity change fails it.
+                if dropped != [('groups', 'cage', 1001), ('gid', 1001), ('uid', 1000)]:
+                    raise AssertionError(dropped)
+                if isinstance(reachable, Exception):
+                    raise reachable
+                return reachable
+            with self.subTest(joined=joined, reachable=reachable), \
+                 patch('pwd.getpwnam', return_value=account), \
+                 patch.object(clipboard.os, 'initgroups', side_effect=lambda name, gid: dropped.append(('groups', name, gid))), \
+                 patch.object(clipboard.os, 'setgid', side_effect=lambda gid: dropped.append(('gid', gid))), \
+                 patch.object(clipboard.os, 'setuid', side_effect=lambda uid: dropped.append(('uid', uid))), \
+                 patch.object(clipboard, 'join_network', side_effect=[joined]), \
+                 patch.object(clipboard, 'local_display_reachable', side_effect=check):
+                if expected is None:
+                    with self.assertRaises(PermissionError):
+                        clipboard.probe_desktop_display(123, ':0', 'cage', 11, False)
+                else:
+                    self.assertIs(clipboard.probe_desktop_display(123, ':0', 'cage', 11, False), expected)
+
+    def test_refused_mount_namespace_closes_its_descriptor_and_keeps_tempdir(self):
+        with patch.object(clipboard.tempfile, 'tempdir', '/tmp/unchanged'), \
+             patch.object(clipboard, 'desktop_pid', return_value=456), \
+             patch.object(clipboard.os, 'open', return_value=17), \
+             patch.object(clipboard.os, 'setns', create=True, side_effect=PermissionError), \
+             patch.object(clipboard.os, 'close') as close:
+            with self.assertRaises(PermissionError):
+                clipboard.enter_desktop_mount_namespace('c' * 24)
+            close.assert_called_once_with(17)
+            self.assertEqual(clipboard.tempfile.tempdir, '/tmp/unchanged')
+
+    def test_file_transfers_still_require_the_desktop_mount_namespace(self):
+        instance = 'd' * 24
+        with patch.object(clipboard, 'enter_desktop_mount_namespace', side_effect=PermissionError), \
+             patch.object(clipboard, 'import_files') as do_import, \
+             patch.object(clipboard, 'export_files') as do_export, \
+             patch.object(clipboard, 'CacheRegistry') as registry:
+            for arguments in (['--import', '--session', 'sess-1', '--desktop', instance],
+                              ['--export-user', 'cage', '--paths-stdin', '--desktop', instance]):
+                with self.subTest(arguments=arguments), self.assertRaises(PermissionError):
+                    clipboard.main(arguments)
+            do_import.assert_not_called()
+            do_export.assert_not_called()
+            registry.assert_not_called()
 
     def test_enter_desktop_mount_namespace_validates_id_and_resets_tempdir(self):
         with self.assertRaises(ValueError):
@@ -400,6 +553,81 @@ class BridgeEventLoopTests(unittest.TestCase):
                 os.close(stdin_r)
                 stdout_file.close()
                 stdout_reader.close()
+
+    def test_bridge_without_files_syncs_text_and_images_and_leaves_shared_cache_alone(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(clipboard.tempfile, 'tempdir', td):
+            # The default registry here belongs to another desktop. A bridge
+            # with files would collect this record of an earlier session.
+            registry = clipboard.CacheRegistry()
+            cache = Path(td) / 'created'
+            cache.mkdir()
+            sample = cache / 'other.txt'
+            sample.write_bytes(b'other desktop')
+            registry.register([str(sample)], 'other-session')
+            def snapshot():
+                return {str(path): path.read_bytes() for path in Path(td).rglob('*') if path.is_file()}
+            before = snapshot()
+
+            stdin_r, stdin_w = os.pipe()
+            stdout_r, stdout_w = os.pipe()
+            stdout_file = os.fdopen(stdout_w, 'w', buffering=1)
+            stdout_reader = os.fdopen(stdout_r, 'r', buffering=1)
+            output = queue.Queue()
+            reader = threading.Thread(target=lambda: [output.put(json.loads(line)) for line in stdout_reader], daemon=True)
+            reader.start()
+            parent, child = multiprocessing.Pipe()
+            process = Mock()
+            process.is_alive.return_value = True
+            materialize = Mock()
+            thread = threading.Thread(target=clipboard.bridge, kwargs={
+                'displays': ((':0', 'cage'),), 'stdin_fd': stdin_r, 'stdout': stdout_file,
+                'spawn_worker': lambda _name, _user: (process, parent), 'display_exists': lambda _name: True,
+                'materialize': materialize, 'files': False}, daemon=True)
+            thread.start()
+            def host(message):
+                os.write(stdin_w, (json.dumps(message) + '\n').encode())
+            def worker_receives(message):
+                self.assertTrue(child.poll(2), 'worker received nothing')
+                self.assertEqual(child.recv(), message)
+            try:
+                hello = output.get(timeout=2)['hello']
+                self.assertTrue(hello['available'])
+                self.assertEqual(hello['formats'], ['text', 'png'])
+                self.assertFalse(hello['file_release'])
+                for serial, content in enumerate(({'text': 'host text'}, {'png': 'aG9zdA=='}), 1):
+                    host({**content, 'serial': serial})
+                    worker_receives({**content, 'serial': serial})
+                    child.send({'ack': serial})
+                    self.assertEqual(output.get(timeout=2), {'ack': serial})
+                for content in ({'text': 'guest text'}, {'png': 'Z3Vlc3Q='}):
+                    child.send(content)
+                    self.assertEqual(output.get(timeout=2), content)
+
+                # Guest files are neither checked, copied nor reported.
+                child.send({'clipboard_files': [str(sample)]})
+                child.send({'files': [str(sample)]})
+                child.send({'text': 'after guest files'})
+                self.assertEqual(output.get(timeout=2), {'text': 'after guest files'})
+                materialize.assert_not_called()
+
+                # Host files are refused before the worker; a release is ignored.
+                host({'files': [str(sample)], 'serial': 3})
+                self.assertIn('error', output.get(timeout=2))
+                host({'release': [str(sample)]})
+                host({'text': 'after host files', 'serial': 4})
+                worker_receives({'text': 'after host files', 'serial': 4})
+                self.assertEqual(snapshot(), before)
+            finally:
+                os.close(stdin_w)
+                thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+                os.close(stdin_r)
+                stdout_file.close()
+                reader.join(timeout=2)
+                stdout_reader.close()
+                child.close()
+            self.assertTrue(parent.closed)
+            self.assertEqual(snapshot(), before)
 
 
 if __name__ == '__main__':

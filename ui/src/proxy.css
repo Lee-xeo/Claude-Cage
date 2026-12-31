@@ -362,11 +362,13 @@ button.proxy-region-select-btn.is-selected:hover:not(:disabled) {
   background: var(--paper);
   overflow: hidden;
 }
-.initialization .proxy-node-list {
+.initialization .proxy-node-list,
+.plugin-network-setup .proxy-node-list {
   max-height: min(24rem, 50dvh);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+.proxy-node-toggle { display:flex; align-items:center; gap:6px; margin-top:8px; }
 .proxy-node {
   display: flex;
   align-items: center;
@@ -1804,12 +1806,17 @@ button.proxy-flow-chip.is-empty:hover:not(:disabled) {
     transition: none;
   }
 }
-.proxy-node-edit {
+.proxy-node-edit,
+.proxy-source-dns {
   display: grid;
   gap: 8px;
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
+}
+.proxy-source-dns {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .proxy-node-edit > button {
   justify-self: start;

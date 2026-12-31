@@ -32,6 +32,36 @@ var maintenanceOrigins = map[string]bool{
 	"registry.npmjs.org": true, "downloads.claude.ai": true, "deb.nodesource.com": true,
 }
 
+var maintenanceMirrorHosts = []string{
+	"mirrors.nju.edu.cn", "mirrors.ustc.edu.cn", "cdn.npmmirror.com",
+	"api.snapcraft.io", "storage.snapcraftcontent.com",
+	"canonical-lgw01.cdn.snapcraftcontent.com", "canonical-lcy01.cdn.snapcraftcontent.com",
+	"canonical-lcy02.cdn.snapcraftcontent.com", "canonical-bos01.cdn.snapcraftcontent.com",
+	"cloudfront.cdn.snapcraftcontent.com", "codeload.github.com",
+}
+
+func maintenanceAllowedHosts(opts maintenanceOptions) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(h string) {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h != "" && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	for h := range maintenanceOrigins {
+		add(h)
+	}
+	for _, h := range maintenanceMirrorHosts {
+		add(h)
+	}
+	for _, h := range opts.installHTTPSHosts {
+		add(h)
+	}
+	return out
+}
+
 type maintenanceProxy struct {
 	token             string
 	installHTTPSHosts []string
@@ -232,15 +262,21 @@ printf '%s\n' 'Dir::Cache::archives "/var/cache/apt/install-archives";' >> "$CAG
 	if !validClaudeID(allowedAPTAppID) {
 		allowedAPTAppID = ""
 	}
+	proxyBlock := fmt.Sprintf(`CAGE_INSTALL_PROXY='http://install:%s@127.0.0.1:%d'
+printf 'Acquire::http::Proxy "%%s";\nAcquire::https::Proxy "%%s";\nAcquire::Retries "1";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' "$CAGE_INSTALL_PROXY" "$CAGE_INSTALL_PROXY" > "$CAGE_APT_CONFIG"`, token, maintenancePort)
+	proxyEnvBlock := `unset ALL_PROXY all_proxy NO_PROXY no_proxy FTP_PROXY ftp_proxy
+export http_proxy="$CAGE_INSTALL_PROXY" https_proxy="$CAGE_INSTALL_PROXY" HTTP_PROXY="$CAGE_INSTALL_PROXY" HTTPS_PROXY="$CAGE_INSTALL_PROXY"`
+	if token == "" {
+		// Virtual-NIC transparent mode: zero in-guest proxy listener and zero proxy env vars.
+		proxyBlock = `printf 'Acquire::Retries "1";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' > "$CAGE_APT_CONFIG"`
+		proxyEnvBlock = `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy NO_PROXY no_proxy FTP_PROXY ftp_proxy`
+	}
 	return fmt.Sprintf(`set -euo pipefail
 umask 077
 cage_maintenance_dir=$(mktemp -d)
 trap 'rm -rf "$cage_maintenance_dir"' EXIT
-# Plain shell variables: the installers started below, the official ones
-# among them, inherit only the standard proxy variables.
-CAGE_INSTALL_PROXY='http://install:%s@127.0.0.1:%d'
 CAGE_APT_CONFIG="$cage_maintenance_dir/apt.conf"
-printf 'Acquire::http::Proxy "%%s";\nAcquire::https::Proxy "%%s";\nAcquire::Retries "1";\nAcquire::http::Timeout "15";\nAcquire::https::Timeout "15";\n' "$CAGE_INSTALL_PROXY" "$CAGE_INSTALL_PROXY" > "$CAGE_APT_CONFIG"
+%s
 cage_apt_allowed_app_id=%s
 cage_refresh_apt_sources() {
   local src_dir="${cage_apt_sources_dir:-/etc/apt/sources.list.d}"
@@ -318,13 +354,12 @@ CAGE_APT_FILTER
   )
 }
 cage_refresh_apt_sources
-unset ALL_PROXY all_proxy NO_PROXY no_proxy FTP_PROXY ftp_proxy
-export http_proxy="$CAGE_INSTALL_PROXY" https_proxy="$CAGE_INSTALL_PROXY" HTTP_PROXY="$CAGE_INSTALL_PROXY" HTTPS_PROXY="$CAGE_INSTALL_PROXY"
+%s
 (
 umask 022
 %s
 )
-`, token, maintenancePort, shellescape.Quote(allowedAPTAppID), script)
+`, proxyBlock, shellescape.Quote(allowedAPTAppID), proxyEnvBlock, script)
 }
 
 const maintenanceBlockedCode = "package.source.blocked"
@@ -435,7 +470,42 @@ func runMaintenanceScript(ctx context.Context, configPath string, cfg cage.Confi
 	defer proxy.close()
 	stop := context.AfterFunc(ctx, func() { _ = server.Close(); proxy.close() })
 	defer stop()
+	// For non-container VMs, prefer a host-side virtual-NIC maintenance lease
+	// on EgressGate so APT/installers route transparently over eth0 with zero
+	// in-guest proxy TCP listener (18961) and zero proxy env vars.
 	s := &Server{profile: profile}
+	if !containerenv.Configured(profile) {
+		if gateClient, gateErr := cage.OpenGateClient(s.instanceDir()); gateErr == nil {
+			if leaseID, leaseErr := gateClient.BeginMaintenance(ctx, maintenanceAllowedHosts(opts), 30*time.Minute); leaseErr == nil {
+				defer func() {
+					endCtx, endCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer endCancel()
+					_ = gateClient.EndMaintenance(endCtx, leaseID)
+				}()
+				command := "sudo systemd-run --quiet --pipe --wait --collect --unit=maintenance-operation --property=User=cage --property=RuntimeMaxSec=infinity --property=KillMode=control-group --setenv=HOME=/home/cage "
+				command = cfg.GuestProfile.Linux(command) + "--working-directory=" + shellescape.Quote(guestPath(s.environmentDir())) + " /bin/bash -se"
+				cmd := s.sshCommand(ctx, "-T", s.sshTarget(), "--", command)
+				cmd.Stdin = strings.NewReader(maintenanceScriptWithAPTScope(cage.DebianPrepareScript+"\n"+script, "", false, opts.allowedAPTAppID))
+				var output failureOutput
+				cmd.Stdout = output.writer(stdout)
+				cmd.Stderr = output.writer(safeStderr)
+				if err = cmd.Run(); err != nil {
+					if ctx.Err() != nil {
+						cleanup, finish := context.WithTimeout(context.Background(), 5*time.Second)
+						defer finish()
+						_, _ = s.guest(cleanup, "sudo systemctl stop maintenance-operation.service")
+						return ctx.Err()
+					}
+					diagnostics.Log("error", "maintenance", fmt.Sprintf("software installation error=%v", err))
+					if failure := packageInstallFailure("安装或更新环境软件", err, output.String()); failure != nil {
+						return failure
+					}
+					return executionFailure("安装或更新环境软件", err, output.String())
+				}
+				return nil
+			}
+		}
+	}
 	forward := fmt.Sprintf("127.0.0.1:%d:%s", maintenancePort, listener.Addr().String())
 	command := "sudo systemd-run --quiet --pipe --wait --collect --unit=maintenance-operation --property=User=cage --property=RuntimeMaxSec=infinity --property=KillMode=control-group --setenv=HOME=/home/cage "
 	command = cfg.GuestProfile.Linux(command) + "--working-directory=" + shellescape.Quote(guestPath(s.environmentDir())) + " /bin/bash -se"

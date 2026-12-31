@@ -62,11 +62,13 @@ for (const platform of ["darwin", "windows", "linux"]) {
     await about.getByText("未记录", { exact: true }).waitFor();
 
     await page.clock.install();
-    result = { ...result, source: { status: "current", commit: "a".repeat(40) }, release: { status: "failed", error: "更新源请求受限，请稍后重试", retryAt: new Date(Date.now()+120000).toISOString() } };
+    result = { ...result, source: { status: "current", commit: "a".repeat(40) }, release: { status: "failed", error: "更新源请求受限，请稍后重试", retryAt: new Date(Date.now()+120000).toISOString(), lastSuccessAt: "2026-01-10T01:02:03Z" } };
     await about.getByRole("button", { name: "检测更新", exact: true }).click();
     await about.getByText("已与主分支同步", { exact: true }).waitFor();
     await about.getByRole("button", { name: "等待重试", exact: true }).waitFor();
     assert.ok(await about.getByRole("button", { name: "等待重试", exact: true }).isDisabled());
+    assert.equal(await about.getByText(/上次成功检查.*2026/).count(), 1);
+    assert.equal(await about.getByText("已是最新发行版（含预发行）", { exact: true }).count(), 0);
     await page.clock.fastForward(121000);
     await about.getByRole("button", { name: "检测更新", exact: true }).waitFor();
     assert.equal(checks, 4, "cooldown must not schedule automatic checks");
@@ -74,8 +76,48 @@ for (const platform of ["darwin", "windows", "linux"]) {
     await about.getByRole("button", { name: "检测更新", exact: true }).click();
     await about.getByText("当前构建与主分支存在分叉，请核对差异", { exact: true }).waitFor();
     await about.getByText("当前版本高于最新发行版", { exact: true }).waitFor();
+    assert.equal(await about.getByText(/上次成功检查/).count(), 0);
     assert.equal(await page.evaluate(() => document.querySelector(".settings-content").scrollWidth > document.querySelector(".settings-content").clientWidth), false);
     assert.deepEqual(errors, []);
     console.log(`PASS: ${platform} About version, manual source/release checks, prerelease, native links, partial failure, unknown commit, cooldown, retry`);
+  } finally { await browser.close(); }
+}
+
+// The source sentence has no space after the colon. Russian needs a space
+// there and a different word order for the number of new commits.
+{
+  const locale = "ru";
+  const ru = JSON.parse(await fs.readFile(new URL("../src/locales/ru.json", import.meta.url), "utf8"));
+  const build = { version: "0.1.7", commit: "a".repeat(40) };
+  const checkedAt = "2026-01-30T15:04:05Z";
+  const retryAt = new Date(Date.now() + 120000).toISOString();
+  const clientContext = { mode: "local", client_platform: "darwin", server_platform: "darwin" };
+  const { page, browser, errors } = await createWorkbench({
+    clientContext,
+    waitForReady: false,
+    clientRequest: async (route, path) => {
+      if (path === "/client/context") return route.fulfill({ json: clientContext });
+      if (path === "/client/language") return route.fulfill({ json: { language: locale, active: locale, system: "zh-CN" } });
+      if (path !== "/client/about") return route.fulfill({ json: {} });
+      if (route.request().method() === "GET") return route.fulfill({ json: build });
+      return route.fulfill({ json: {
+        build, checkedAt,
+        source: { status: "available", aheadBy: 1 },
+        release: { status: "failed", error: "更新源请求受限，请稍后重试", retryAt },
+      } });
+    },
+  });
+  try {
+    await page.getByRole("button", { name: ru["设置"], exact: true }).click();
+    await page.getByRole("navigation", { name: ru["设置分组"] }).getByRole("button", { name: ru["关于"], exact: true }).click();
+    const about = page.getByRole("region", { name: ru["关于 Cage"], exact: true });
+    await about.getByRole("button", { name: ru["检测更新"], exact: true }).click();
+    await about.getByRole("button", { name: ru["等待重试"], exact: true }).waitFor();
+    const [checked, retry] = await page.evaluate(times => times.map(value => new Date(value).toLocaleString("ru")), [checkedAt, retryAt]);
+    for (const expected of ["Новых коммитов в основной ветке: 1", `Время проверки: ${checked}`, `Проверку можно повторить после ${retry}`]) {
+      assert.equal(await about.getByText(expected, { exact: true }).count(), 1, expected);
+    }
+    assert.deepEqual(errors, []);
+    console.log("PASS: localized About check time, commit count and retry time");
   } finally { await browser.close(); }
 }

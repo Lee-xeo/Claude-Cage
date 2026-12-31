@@ -109,6 +109,17 @@ func (s *Server) setSessionArchived(id string, archived bool, requestContext con
 		}
 		return errors.New("永久删除尚未完成，请先重试删除")
 	}
+	// History discovery can see a running CLI without owning its PTY.
+	// Archiving it would hide the history while leaving the process alive.
+	if archived && !record.Archived && record.Terminal && m.running[id] && m.active[id] == nil {
+		if owner := s.recordTerminal(record); owner == nil || !owner.ownsConversation() {
+			m.mu.Unlock()
+			if requestContext != nil {
+				s.account.mu.Unlock()
+			}
+			return errors.New("其他窗口占用中，退出原会话后可接续")
+		}
+	}
 	record.Archived = archived
 	if archived {
 		record.Paused = false
@@ -187,10 +198,13 @@ func (s *Server) changeSessionArchive(w http.ResponseWriter, r *http.Request, ar
 	jsonReply(w, map[string]bool{"ok": true})
 }
 
+var errArchiveChanged = errors.New("会话已变化，请重新核对后再决定是否删除。")
+
 func (s *Server) mobilePurgeSession(w http.ResponseWriter, r *http.Request) {
 	// A separate endpoint keeps old clients' "delete" requests reversible.
 	var input struct {
-		Confirm bool `json:"confirm"`
+		Confirm        bool    `json:"confirm"`
+		ArchiveVersion *string `json:"archive_version"`
 	}
 	if !readJSON(w, r, &input) {
 		return
@@ -199,14 +213,18 @@ func (s *Server) mobilePurgeSession(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "需要确认永久删除该会话及 Claude Code 原始历史", 400)
 		return
 	}
-	if err := s.purgeSession(r.Context(), r.PathValue("id")); err != nil {
+	if err := s.purgeSession(r.Context(), r.PathValue("id"), input.ArchiveVersion); err != nil {
+		if errors.Is(err, errArchiveChanged) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		requestError(w, err)
 		return
 	}
 	jsonReply(w, map[string]bool{"ok": true})
 }
 
-func (s *Server) purgeSession(ctx context.Context, id string) error {
+func (s *Server) purgeSession(ctx context.Context, id string, version *string) error {
 	if !s.op.TryLock() {
 		return errTerminalBusy
 	}
@@ -222,6 +240,7 @@ func (s *Server) purgeSession(ctx context.Context, id string) error {
 	m := &s.mobileCLI
 	m.mu.Lock()
 	record, err := m.record(s.profile, id)
+	stale := err == nil && !record.matchesArchiveVersion(version)
 	m.mu.Unlock()
 	if err != nil {
 		return err
@@ -231,6 +250,9 @@ func (s *Server) purgeSession(ctx context.Context, id string) error {
 	}
 	if record.Purged {
 		return nil
+	}
+	if stale {
+		return errArchiveChanged
 	}
 	if !record.Archived {
 		return errors.New("请先归档会话，再从已归档会话中永久删除")

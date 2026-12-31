@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,6 +27,22 @@ func writeConfig(t *testing.T, root, name, data string) {
 const testNode = `proxies:
   - {name: Example, type: ss, server: proxy.example, port: 443, cipher: aes-128-gcm, password: private-node-password}
 `
+
+func TestScanSubscriptionKeepsBasicAuthPrivate(t *testing.T) {
+	root := t.TempDir()
+	const raw = "https://private-user:private%3Apassword@subscription.example/a-very-long-private-path"
+	writeConfig(t, root, "profiles.yaml", `items:
+  - {uid: active, name: '`+raw+`', type: remote, file: active.yaml, url: '`+raw+`'}
+`)
+	writeConfig(t, root, "profiles/active.yaml", testNode)
+	configs := Scan([]Location{{"Clash Verge Rev", root, Verge, ""}}, []byte("session"))
+	if len(configs) != 1 || !configs[0].Refreshable || configs[0].URL != raw {
+		t.Fatal("selected remote profile must support manual refresh")
+	}
+	if configs[0].Name != "subscription.example" || strings.Contains(mustJSON(t, configs), "private") {
+		t.Fatal("credentials in the local profile name leaked into the configuration list")
+	}
+}
 
 func TestScanVergeRuntimeProfilesProvidersAndRedaction(t *testing.T) {
 	root := t.TempDir()
@@ -1117,5 +1134,184 @@ func TestScanClashInlineProviderNameOverride(t *testing.T) {
 	nodes, err := managedproxy.Parse(configs[0].Data, "test")
 	if err != nil || len(nodes) != 1 || nodes[0].Name != "SG | node" {
 		t.Fatalf("unexpected nodes %v, %v", nodes, err)
+	}
+}
+
+func TestVergeNodeHostsSurviveScanAndReimport(t *testing.T) {
+	root := t.TempDir()
+	loc := []Location{{"Clash Verge Rev", root, Verge, ""}}
+	writeConfig(t, root, "cache.yaml", "payload: [{name: cached, type: http, server: cache.example, port: 8080}]")
+	scan := func(alias string) Config {
+		t.Helper()
+		writeConfig(t, root, "clash-verge.yaml", testNode+`hosts:
+  PROXY.example: next.example
+  next.example: `+alias+`
+  cache.example: [203.0.113.20]
+  provider.example: edge.example
+  unrelated.example: private.example
+dns:
+  proxy-server-nameserver: [udp://127.0.0.1:7874]
+proxy-providers:
+  local: {path: ./cache.yaml}
+  inline:
+    type: inline
+    payload: [{name: inline, type: http, server: provider.example, port: 9090}]
+`)
+		configs := Scan(loc, []byte("session"))
+		if len(configs) != 1 || configs[0].Nodes != 3 || configs[0].Error != "" {
+			t.Fatalf("scan: %s", mustJSON(t, configs))
+		}
+		if strings.Contains(string(configs[0].Data), "private.example") || strings.Contains(mustJSON(t, configs), alias) {
+			t.Fatal("exposed unrelated hosts or private node details")
+		}
+		return configs[0]
+	}
+	first, changed := scan("fast.example"), scan("new.example")
+	var s managedproxy.Store
+	for cIndex, c := range []Config{first, changed} {
+		if err := s.Import(c.Name, "", c.Data, c.SourceID, 0, ""); err != nil {
+			t.Fatal(err)
+		}
+		alias := []string{"fast.example", "new.example"}[cIndex]
+		want := []string{alias, "203.0.113.20", "edge.example"}
+		for j, n := range s.Sources[0].Nodes {
+			if n.Config["server"] != want[j] {
+				t.Errorf("%s dials %v, want %s", n.Name, n.Config["server"], want[j])
+			}
+		}
+	}
+	if first.ID == changed.ID || first.SourceID != changed.SourceID || len(s.Sources) != 1 {
+		t.Fatal("alias change must invalidate the preview without duplicating the source")
+	}
+}
+
+func TestMacFlclashCClientProfiles(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, "Library", "Application Support", "com.cordc.client.cclient")
+	writeConfig(t, dir, "profiles/compatible.yaml", testNode)
+	writeConfig(t, dir, "profiles/unknown.yaml", "cHJpdmF0ZS10b2tlbg==")
+	writeConfig(t, dir, "settings.yaml", testNode)
+	entries := Scan(Locations("darwin", home, "", ""), []byte("test"))
+	if len(entries) != 2 || entries[0].Client != "FlclashCClient" || entries[0].Nodes != 1 || entries[0].Error != "" ||
+		entries[1].Client != "FlclashCClient" || entries[1].Nodes != 0 || !strings.Contains(entries[1].Error, "Clash/Mihomo") {
+		t.Fatalf("unexpected profile preview: %s", mustJSON(t, entries))
+	}
+	if preview := mustJSON(t, entries); strings.Contains(preview, "cHJpdmF0ZS10b2tlbg==") || strings.Contains(preview, "private-node-password") {
+		t.Fatal("profile contents leaked in preview")
+	}
+}
+
+func TestMacVortexExplicitDetection(t *testing.T) {
+	home := t.TempDir()
+	locs := Locations("darwin", home, "", "")
+	key := []byte("test")
+	dir := filepath.Join(home, ".config", "com.vortex.helper")
+	writeConfig(t, dir, "config.yaml", testNode+"secret: private-controller-secret\n")
+	got := Scan(locs, key)
+	if len(got) != 1 || !got[0].CheckRequired || got[0].Nodes != 0 {
+		t.Fatal("initial discovery must wait for a user check")
+	}
+	got = scan(locs, key, true)
+	if len(got) != 1 || got[0].Error != "" || got[0].Nodes != 1 || !IsSharedConfig(got[0].ID) || got[0].CheckRequired {
+		t.Fatalf("missing shared config: %s", mustJSON(t, got))
+	}
+	if strings.Contains(mustJSON(t, got), "private-node-password") || strings.Contains(string(got[0].Data), "private-controller-secret") {
+		t.Fatal("preview leaked secrets or imported client settings")
+	}
+	original := got[0].ID
+	writeConfig(t, dir, "config.yaml", strings.ReplaceAll(testNode, "private-node-password", "changed"))
+	if updated := scan(locs, key, true); len(updated) != 1 || updated[0].ID == original {
+		t.Fatal("a stale node preview can still be imported")
+	}
+	for _, data := range []string{"fixture-private-token", "age-encryption.org/v1\n-> X25519 fixture-private-token", "mixed-port: 7890"} {
+		writeConfig(t, dir, "config.yaml", data)
+		got = scan(locs, key, true)
+		if len(got) != 1 || got[0].CheckRequired || !got[0].MigrationGuide || got[0].Error == "" || len(got[0].Data) != 0 || strings.Contains(mustJSON(t, got), "fixture-private-token") {
+			t.Fatalf("unexpected private cache preview: %s", mustJSON(t, got))
+		}
+	}
+}
+
+func TestVergePreservesReferencedDialerGroups(t *testing.T) {
+	root := t.TempDir()
+	writeConfig(t, root, "cache.yaml", "payload: [{name: a, type: http, server: 203.0.113.10, port: 8080}]")
+	const config = `proxies:
+  - {name: exit, type: http, server: 203.0.113.12, port: 8080, dialer_proxy: one}
+  - {name: b, type: http, server: 203.0.113.11, port: 8080}
+proxy-providers:
+  local: {path: ./cache.yaml}
+  inline:
+    type: inline
+    payload: [{name: dynamic, type: http, server: 203.0.113.13, port: 8080, dialer-proxy: filtered}]
+proxy-groups:
+  - {name: unused-private, type: select, proxies: [a]}
+  - {name: one, type: select, proxies: [relay]}
+  - {name: filtered, type: select, proxies: [a], filter: private-filter}
+  - {name: relay, type: STRATEGY, proxies: MEMBERS, url: https://probe.invalid/private-probe}
+`
+	for _, tc := range []struct{ strategy, members string }{
+		{"select", "[a]"}, {"url-test", "[b, a]"}, {"fallback", "[b, a]"}, {"select", "[b, a]"},
+	} {
+		t.Run(tc.strategy+tc.members, func(t *testing.T) {
+			writeConfig(t, root, "clash-verge.yaml", strings.NewReplacer("STRATEGY", tc.strategy, "MEMBERS", tc.members).Replace(config))
+			found := Scan([]Location{{"Clash Verge Rev", root, Verge, ""}}, []byte("session"))
+			if len(found) != 1 || found[0].Nodes != 4 || found[0].Skipped != 0 {
+				t.Fatalf("scan dropped a chained exit: %s", mustJSON(t, found))
+			}
+			c := found[0]
+			if strings.Contains(string(c.Data), "private") || strings.Contains(mustJSON(t, found), "relay") {
+				t.Fatal("local import copied unrelated groups, filter contents or probe configuration")
+			}
+			var store managedproxy.Store
+			if err := store.Import(c.Name, "", c.Data, c.SourceID, 0, ""); err != nil {
+				t.Fatal(err)
+			}
+			nodes := map[string]managedproxy.Node{}
+			for _, node := range store.Sources[0].Nodes {
+				nodes[node.Name] = node
+			}
+			if !nodes["dynamic"].NeedsRelay() {
+				t.Fatal("filtered group silently picked a single member")
+			}
+			exit := nodes["exit"]
+			if tc.strategy == "select" && tc.members != "[a]" {
+				if !exit.NeedsRelay() {
+					t.Fatal("multi-member selector should require an explicit relay")
+				}
+				return
+			}
+			store.Selected = exit.ID
+			hops, err := store.ResolveRoute()
+			if err != nil || len(hops) != 2 || hops[1].NodeID != exit.ID {
+				t.Fatalf("unexpected route: %+v, %v", hops, err)
+			}
+			if tc.members == "[a]" {
+				if hops[0].NodeID != nodes["a"].ID {
+					t.Fatalf("missing transit: %+v", hops)
+				}
+			} else if hops[0].Relay == nil || hops[0].Relay.Strategy != tc.strategy || !slices.Equal(hops[0].Candidates, []string{nodes["b"].ID, nodes["a"].ID}) {
+				t.Fatalf("lost strategy or member order: %+v", hops)
+			}
+		})
+	}
+}
+
+func TestLocalImportDoesNotGuessBrokenDialerGroup(t *testing.T) {
+	for _, groups := range []string{
+		"- {name: group, proxies: [group]}",
+		"- {name: group, proxies: [a]}\n- {name: group, proxies: [a]}",
+	} {
+		data, _, err := nodeData("", "", []byte(`proxies:
+- {name: a, type: http, server: 203.0.113.10, port: 8080}
+- {name: exit, type: http, server: 203.0.113.12, port: 8080, dialer-proxy: group}
+proxy-groups:
+`+groups+"\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes, err := managedproxy.Parse(data, "local")
+		if err != nil || len(nodes) != 1 || nodes[0].Name != "a" {
+			t.Fatalf("ambiguous or cyclic group yielded a route: %v %v", nodes, err)
+		}
 	}
 }

@@ -1,5 +1,5 @@
-Prefer this tool for project commands on the user's computer, including toolchain checks, dependency installation, builds, tests, and development servers. Run in the same project you edit. If it is shared, use its path on the computer. If the project is only available in your current environment, run its commands there.
+Prefer this tool for project commands, including toolchain checks, dependency installation, builds, tests, and development servers. Run in the same project directory you edit.
 
-Read, search, and edit shared project files directly with your usual file tools. Use the computer's file tools for files only available there. Shared files can have different paths on each system.
+Read, search, and edit project files directly with your usual file tools. Use the file tools for files outside the current working directory.
 
-Use your built-in Bash when the user requests it or the task depends on tools, processes, devices, or network access specific to your current environment. Follow the user's choice of execution location and existing permissions.
+Use your built-in Bash when appropriate for tools, processes, devices, or network access in the current session. Follow the user's choice of execution location and existing permissions.

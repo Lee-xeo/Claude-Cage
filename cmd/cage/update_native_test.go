@@ -13,6 +13,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+
+	"github.com/Lee-xeo/Claude-Cage/internal/uilocale"
 )
 
 func TestNativeUpdateRequiresApprovalAndHandoff(t *testing.T) {
@@ -38,7 +41,7 @@ func TestNativeUpdateRequiresApprovalAndHandoff(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestNativeUpdateProcess$")
 			cmd.Env = append(os.Environ(), "CAGE_TEST_UPDATE_SCENARIO="+tc.scenario)
 			var out, notices bytes.Buffer
-			err = runNativeUpdate(ctx, cmd, tc.version, in, &out, &notices, tc.yes)
+			err = runNativeUpdate(ctx, cmd, tc.version, in, &out, &notices, tc.yes, originalUpdateText)
 			if tc.problem == "" {
 				if err != nil || !strings.Contains(out.String(), "已交给安装程序") {
 					t.Fatalf("stdout %q, error %v", out.String(), err)
@@ -47,6 +50,34 @@ func TestNativeUpdateRequiresApprovalAndHandoff(t *testing.T) {
 				t.Fatalf("stdout %q, error %v, want %s", out.String(), err, tc.problem)
 			}
 		})
+	}
+}
+
+func TestNativeUpdateLocalizedConsent(t *testing.T) {
+	// TestNativeUpdateProcess accepts only the original INSTALL wire signal.
+	// Use a temporary profile, not a local application or an actual installer.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, uilocale.PreferenceFile), []byte(`{"language":"ru"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	in, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNativeUpdateProcess$")
+	cmd.Env = append(os.Environ(), "CAGE_TEST_UPDATE_SCENARIO=success")
+	var out, notices bytes.Buffer
+	if err := runNativeUpdate(ctx, cmd, "1.1.0", in, &out, &notices, true, hostUpdateText(dir)); err != nil {
+		t.Fatal(err)
+	}
+	all := out.String() + notices.String()
+	if strings.ContainsFunc(all, func(r rune) bool { return unicode.Is(unicode.Han, r) }) ||
+		!strings.Contains(out.String(), "cage version") || !strings.Contains(notices.String(), "--yes") ||
+		strings.Count(all, "1.1.0") != 2 || !strings.ContainsFunc(all, func(r rune) bool { return unicode.Is(unicode.Cyrillic, r) }) {
+		t.Errorf("unexpected localized approval or handoff: %q", all)
 	}
 }
 

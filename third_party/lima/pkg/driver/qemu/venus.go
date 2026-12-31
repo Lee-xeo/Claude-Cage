@@ -128,7 +128,7 @@ func venusMachineArgs(guestPAT bool, memBytes int64) []string {
 	if guestPAT {
 		accel += ",honor-guest-pat=on"
 	}
-	return []string{"-accel", accel, "-machine", "q35,memory-backend=venus-ram",
+	return []string{"-accel", accel, "-machine", "q35,vmport=off,memory-backend=venus-ram",
 		"-object", fmt.Sprintf("memory-backend-memfd,id=venus-ram,size=%d,share=on", memBytes)}
 }
 

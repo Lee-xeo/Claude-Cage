@@ -40,8 +40,19 @@ try {
       // Open file/editor from ... menu.
       await alphaRegion.getByRole("button", { name: "alpha 的操作", exact: true }).click();
       const actionMenu = page.getByRole("menu", { name: "alpha 的操作", exact: true });
+      const more = alphaRegion.locator(".project-more-button");
+      const checkMenu = async (menu, trigger) => {
+        await menu.waitFor();
+        const box = await menu.boundingBox();
+        const anchor = await trigger.boundingBox();
+        assert.ok(box.width <= 168 && Math.abs(box.x - anchor.x - anchor.width / 2) < 3 && box.y >= anchor.y + anchor.height - 1,
+          "compact menu must open below and to the right of the click");
+      };
+      await checkMenu(actionMenu, more);
       await actionMenu.getByRole("menuitem", { name: "打开文件", exact: true }).click();
-      await page.getByRole("tab", { name: "文件 · alpha" }).waitFor();
+      const editor = page.locator(".editor-header:visible");
+      await editor.getByRole("button", { name: "恢复编辑器", exact: true }).waitFor();
+      assert.equal(await editor.getByRole("tablist").count(), 0, "a single editor needs no tab strip");
       assert.equal(state.tabs.find(tab => tab.kind === "editor").workspace, projectA);
       // Pin beta via right-click context menu on the project disclosure.
       await betaRegion.locator(".project-disclosure").click({ button: "right" });
@@ -68,6 +79,25 @@ try {
         await dialog.waitFor();
         return dialog;
       };
+      // The sidebar owns this dialog. Workbench commands must not reach the editor behind it.
+      await more.click();
+      await actionMenu.getByRole("menuitem", { name: "打开文件", exact: true }).click();
+      await editor.waitFor();
+      for (const native of [false, true]) {
+        const dialog = await openAppearance("alpha");
+        await page.keyboard.press("ArrowRight");
+        if (native) await page.evaluate(() => window.cageNativeAction("openProject"));
+        else await page.keyboard.press(`${modifier}+o`);
+        assert.equal(await page.getByRole("dialog").count(), 1, "Open Project must not stack another dialog");
+        assert.ok(await dialog.evaluate(node => node.contains(document.activeElement)));
+        if (native) await page.evaluate(() => { void window.cageNativeAction("closeTab"); });
+        else await page.keyboard.press(`${modifier}+w`);
+        await dialog.waitFor({ state: "detached" });
+        await page.waitForFunction(node => node === document.activeElement, await more.elementHandle());
+        assert.equal(await page.getByRole("dialog").count(), 0);
+        assert.deepEqual(await marker(alphaSection), [null, null]);
+        await editor.waitFor();
+      }
       let appearance = await openAppearance("alpha");
       await appearance.getByRole("radio", { name: "红色", exact: true }).check();
       await appearance.getByRole("button", { name: "取消", exact: true }).click();
@@ -138,8 +168,9 @@ try {
       await removeDialog.getByRole("button", { name: "确认移除项目", exact: true }).click();
       await removeDialog.getByRole("alert").waitFor();
       await removeDialog.getByRole("button", { name: "取消", exact: true }).click();
-      await page.getByRole("button", { name: "打开浏览器", exact: true }).click();
-      await page.getByRole("button", { name: "关闭 文件 · alpha", exact: true }).click();
+      await more.click();
+      await actionMenu.getByRole("menuitem", { name: "打开文件", exact: true }).click();
+      await editor.getByRole("button", { name: "关闭", exact: true }).click();
       await page.getByRole("dialog").getByRole("button", { name: "关闭编辑器", exact: true }).click();
       // Window 1 sets alpha's colour, then Window 2 removes alpha: alpha's stored marker is cleared while beta's green survives.
       appearance = await openAppearance("alpha");
@@ -168,15 +199,29 @@ try {
       await page.getByRole("tab", { name: "终端 1" }).waitFor();
       assert.equal(state.terminals[0].workspace, projectB);
       await checkHeader();
+      const newTerminal = betaRegion.getByRole("button", { name: "在 beta 新建终端" });
+      const firstTab = betaRegion.getByRole("tab", { name: "终端 1" });
+      const rowY = (await firstTab.boundingBox()).y;
+      await newTerminal.click();
+      await checkMenu(page.getByRole("menu", { name: "新建终端" }), newTerminal);
+      assert.equal((await firstTab.boundingBox()).y, rowY);
+      await page.getByRole("menuitem", { name: "Claude 终端" }).click();
+      await page.getByRole("combobox", { name: "启动账号" }).waitFor();
+      assert.equal((await firstTab.boundingBox()).y, rowY);
+      await page.keyboard.press("Escape");
+      assert.equal((await firstTab.boundingBox()).y, rowY);
       await page.getByRole("button", { name: "收起侧栏" }).click();
       await page.keyboard.press(`${modifier}+Shift+Enter`);
       await page.getByRole("menuitem", { name: "普通终端" }).click();
-      await page.waitForFunction(() => document.querySelector("header.terminal-chrome .current-title")?.textContent === "终端 2");
+      await header.getByRole("tab", { name: "beta · 终端 2", selected: true }).waitFor();
       assert.equal(state.terminals[1].workspace, projectB);
       await page.evaluate(() => window.cageNativeAction("newTerminal"));
       await page.getByRole("menuitem", { name: "Claude 终端" }).waitFor();
       await page.keyboard.press("Escape");
-      assert.equal(await page.locator(":focus").getAttribute("title"), projectB);
+      // The icon hint temporarily moves the title into an accessible label.
+      const anchor = header.locator(".content-breadcrumb > button");
+      assert.ok(await anchor.evaluate(node => node === document.activeElement));
+      assert.equal(await page.getByRole("tooltip").textContent(), projectB);
       // Rename works even when the environment is stopped.
       Object.assign(state.status, { ready: false, vm_running: false });
       await page.reload();

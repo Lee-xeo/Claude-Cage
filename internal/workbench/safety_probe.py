@@ -179,7 +179,41 @@ def locale_observation(expected):
     return observation
 
 
+FORBIDDEN_PROXY_PORTS = {
+    1080, 1081, 7890, 7891, 7892, 7893, 7897, 8080, 8118, 9050,
+    10808, 10809, 15301, 17890, 17896, 18961, 18962, 20170, 20171,
+}
+PROXY_ENV_KEYS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "all_proxy",
+)
+
+
+def proxy_audit():
+    env_present = sorted(k for k in PROXY_ENV_KEYS if os.environ.get(k))
+    listening = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            text = Path(table).read_text()
+        except OSError:
+            continue
+        for line in text.splitlines()[1:]:
+            fields = line.split()
+            if len(fields) >= 4 and fields[3] == "0A":
+                try:
+                    port = int(fields[1].rsplit(":", 1)[1], 16)
+                except (IndexError, ValueError):
+                    continue
+                if port in FORBIDDEN_PROXY_PORTS:
+                    listening.add(port)
+    return {
+        "proxy_env_present": env_present,
+        "forbidden_proxy_ports": sorted(listening),
+    }
+
+
 if args["stage"] in ("boundary", "environment"):
+    result.update(proxy_audit())
     result.update(tz=os.environ.get("TZ", ""), lang=os.environ.get("LANG", ""), lc_all=os.environ.get("LC_ALL", ""))
     try:
         result["system_timezone"] = Path("/etc/timezone").read_text().strip()

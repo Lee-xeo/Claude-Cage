@@ -50,8 +50,12 @@ internal sealed class AppUpdater : IDisposable
 
     public Dictionary<string, object?> Handle(string operation)
     {
-        if (cliProgress != null && operation != "status")
-            return new(state) { ["message"] = "此次更新由终端发起，请在运行 cage update 的终端确认或取消" };
+        if (cliProgress != null)
+        {
+            var snapshot = WindowState();
+            if (operation != "status") snapshot["message"] = "此次更新由终端发起，请在运行 cage update 的终端确认或取消";
+            return snapshot;
+        }
         if (Backend.ClientOnly)
         {
             if (state["phase"] as string != "manual" || operation != "status")
@@ -89,11 +93,19 @@ internal sealed class AppUpdater : IDisposable
     private bool InCooldown() => DateTimeOffset.TryParse(state.GetValueOrDefault("retryAt") as string,
         CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var retryAt) && retryAt > DateTimeOffset.UtcNow;
 
-    private void Publish()
+    // A prepared download is still ready, but only the initiating terminal
+    // can confirm it. Keep this window hint out of the CLI progress stream.
+    private Dictionary<string, object?> WindowState()
     {
         var snapshot = new Dictionary<string, object?>(state);
-        changed(snapshot);
-        cliProgress?.TryWrite(snapshot);
+        if (cliProgress != null && state["phase"] is "ready") snapshot["awaitingCliConfirmation"] = true;
+        return snapshot;
+    }
+
+    private void Publish()
+    {
+        changed(WindowState());
+        cliProgress?.TryWrite(new(state));
     }
 
     private void PublishDownloadState(JsonElement record, string? publisher, bool unsignedSource)
@@ -163,7 +175,12 @@ internal sealed class AppUpdater : IDisposable
         {
             states.Writer.TryComplete();
             try { await writer.WaitAsync(TimeSpan.FromSeconds(5)); }
-            finally { cliProgress = null; }
+            finally
+            {
+                cliProgress = null;
+                // EOF or cancellation leaves the verified package available in the window.
+                if (state["phase"] is "ready") changed(WindowState());
+            }
         }
     }
 

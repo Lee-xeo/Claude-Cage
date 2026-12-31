@@ -150,5 +150,56 @@ try {
   await checkbox(panel,projectName(alpha)).check();
   await page.screenshot({path:`${output}/${engine}-desktop.png`});
   assert.deepEqual(errors,[]); assert.deepEqual(phoneErrors,[]);
-  console.log(`${engine}: item/project/all selection, mixed state, keyboard, filter scope, progress/locking, restore/purge partial failure and retry, delete cancellation, mobile/offline/reload passed`);
+  await checkRussianArchive(browser);
+  console.log(`${engine}: Russian archive, item/project/all selection, mixed state, keyboard, filter scope, progress/locking, restore/purge partial failure and retry, delete cancellation, mobile/offline/reload passed`);
 } finally { await browser.close(); }
+// The native app loads the phone document at /, not /mobile.html.
+// Use its actual language hint with a different browser locale.
+async function checkRussianArchive(browser) {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+    userAgent: "Test WebView CageMobile/1 CageLocale/ru", locale: "en-US",
+  });
+  const page = await context.newPage();
+  const errors = [], writes = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const session = {
+    ...seed[0], title: "Задача {1} $&", worktree: "test-branch", updated_at: "2026-01-30T12:15:00Z",
+  };
+  try {
+    await page.route(url => url.pathname === "/", route =>
+      route.fallback({ url: new URL("/mobile.html", base).href }));
+    await page.route("**/api/**", route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (request.method() !== "GET") writes.push(url.pathname);
+      if (url.pathname.endsWith("/projects"))
+        return route.fulfill({ json: { ready: true, shared_sessions: true, projects: [{ path: alpha, name: "alpha" }] } });
+      const sessions = url.searchParams.get("archived") === "true" ? [session] : [];
+      return route.fulfill({ json: { sessions } });
+    });
+    await page.goto(new URL("/?page=archived", base).href);
+    const archive = page.locator(".archived-sessions");
+    await archive.getByRole("heading", { name: session.title }).waitFor();
+    assert.equal(await page.locator("html").getAttribute("lang"), "ru");
+    const date = await page.evaluate(value => new Date(value).toLocaleString("ru", {
+      year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+    }), session.updated_at);
+    assert.equal(await archive.locator("time").innerText(), date);
+    await archive.locator(".archive-bulk-toolbar").getByRole("checkbox").check();
+    await archive.getByText("Выбрано сеансов: 1", { exact: true }).waitFor();
+    await archive.getByRole("button", { name: "Удалить выбранные", exact: true }).click();
+    const confirmation = archive.locator(".archive-confirm");
+    const warning = await confirmation.locator("p").innerText();
+    assert.match(warning, /Claude Code.*субагентов\?/);
+    assert.match(warning, /Это действие нельзя отменить\./);
+    assert.ok((await confirmation.locator("li").innerText()).includes(session.worktree));
+    await confirmation.getByRole("button", { name: "Отмена" }).click();
+    await archive.getByRole("button", { name: "Удалить сеанс", exact: true }).click();
+    const single = await confirmation.locator("p").innerText();
+    assert.ok(single.includes(session.title) && single.includes(session.worktree), single);
+    await confirmation.getByRole("button", { name: "Отмена" }).click();
+    assert.deepEqual(writes, []);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+}

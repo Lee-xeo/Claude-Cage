@@ -1,0 +1,717 @@
+diff --git a/third_party/lima/pkg/driver/qemu/acpi_table.go b/third_party/lima/pkg/driver/qemu/acpi_table.go
+new file mode 100644
+index 00000000..c63fbace
+--- /dev/null
++++ b/third_party/lima/pkg/driver/qemu/acpi_table.go
+@@ -0,0 +1,279 @@
++// SPDX-License-Identifier: Apache-2.0
++
++package qemu
++
++import (
++	"encoding/binary"
++	"os"
++	"path/filepath"
++
++	"github.com/Lee-xeo/Claude-Cage/shared/guestidentity"
++)
++
++// Pure-Go ACPI 2.0 AML SSDT generator for battery/AC/lid simulation.
++// Produces a valid SSDT with real OEM ID and defines:
++//   \_SB.ADP1 (ACPI0003) - AC adapter (_PSR=0 when on battery)
++//   \_SB.BAT0 (PNP0C0A)  - Li-Ion battery (_BIF, _BST Discharging)
++//   \_SB.LID0 (PNP0C0D)  - Laptop lid (_LID=1 open)
++// Zero external iasl dependency.
++
++func amlPkgLength(bodyLen int) []byte {
++	// Include the length bytes themselves in PkgLength.
++	if bodyLen+1 < 64 {
++		return []byte{byte(bodyLen + 1)}
++	}
++	total := bodyLen + 2
++	b0 := byte(0x40 | (total & 0x0F))
++	b1 := byte(total >> 4)
++	if total >= 4096 {
++		total = bodyLen + 3
++		return []byte{byte(0x80 | (total & 0x0F)), byte((total >> 4) & 0xFF), byte((total >> 12) & 0xFF)}
++	}
++	return []byte{b0, b1}
++}
++
++func amlWrap(prefix []byte, body []byte) []byte {
++	pkg := amlPkgLength(len(body))
++	out := make([]byte, 0, len(prefix)+len(pkg)+len(body))
++	out = append(out, prefix...)
++	out = append(out, pkg...)
++	out = append(out, body...)
++	return out
++}
++
++func amlString(s string) []byte {
++	out := make([]byte, 0, len(s)+2)
++	out = append(out, 0x0D) // StringPrefix
++	out = append(out, []byte(s)...)
++	out = append(out, 0x00)
++	return out
++}
++
++func amlDWord(v uint32) []byte {
++	out := make([]byte, 5)
++	out[0] = 0x0C // DWordPrefix
++	binary.LittleEndian.PutUint32(out[1:], v)
++	return out
++}
++
++func amlNameString(name4 string) []byte {
++	b := []byte{'_', '_', '_', '_'}
++	copy(b, name4)
++	return b
++}
++
++func amlNameObj(name4 string, value []byte) []byte {
++	out := make([]byte, 0, 5+len(value))
++	out = append(out, 0x08) // NameOp
++	out = append(out, amlNameString(name4)...)
++	out = append(out, value...)
++	return out
++}
++
++func amlMethod(name4 string, args byte, retValue []byte) []byte {
++	var body []byte
++	body = append(body, amlNameString(name4)...)
++	body = append(body, args)
++	body = append(body, 0xA4) // ReturnOp
++	body = append(body, retValue...)
++	return amlWrap([]byte{0x14}, body)
++}
++
++func amlPackage(elements ...[]byte) []byte {
++	var body []byte
++	body = append(body, byte(len(elements)))
++	for _, el := range elements {
++		body = append(body, el...)
++	}
++	return amlWrap([]byte{0x12}, body)
++}
++
++func amlDevice(name4 string, children ...[]byte) []byte {
++	var body []byte
++	body = append(body, amlNameString(name4)...)
++	for _, ch := range children {
++		body = append(body, ch...)
++	}
++	return amlWrap([]byte{0x5B, 0x82}, body)
++}
++
++func padFixed(s string, n int) []byte {
++	out := make([]byte, n)
++	for i := range out {
++		out[i] = ' '
++	}
++	copy(out, s)
++	return out
++}
++
++func uuidHashByte(uuid string, idx int) uint32 {
++	var h uint32 = 2166136261 ^ uint32(idx)
++	for i := 0; i < len(uuid); i++ {
++		h ^= uint32(uuid[i])
++		h *= 16777619
++	}
++	return h
++}
++
++func buildPowerSSDT(identity *guestidentity.Identity) ([]byte, error) {
++	oemID := "LENOVO"
++	oemTableID := "TP-N3Q  "
++	battery := true
++	designMWh := uint32(58000)
++	designMV := uint32(15400)
++	healthPct := uint32(95)
++	chargePct := uint32(74)
++	dischargeRateMW := uint32(8400)
++	aslRev := uint32(0x20230628)
++	batMfr := "Celxpert"
++	batModel := "5B10W51829"
++	batSerial := "A1B2C3D4E5"
++
++	if identity != nil {
++		if identity.ACPIOEMID != "" {
++			oemID = identity.ACPIOEMID
++		}
++		if identity.ACPIOEMTableID != "" {
++			oemTableID = identity.ACPIOEMTableID
++		}
++		if identity.PowerProfile == "ac" {
++			battery = false
++		}
++		if identity.BatteryDesignMWh > 0 {
++			designMWh = uint32(identity.BatteryDesignMWh)
++		}
++		if identity.BatteryDesignMV > 0 {
++			designMV = uint32(identity.BatteryDesignMV)
++		} else if identity.UUID != "" {
++			voltages := []uint32{11400, 11520, 11550, 15200, 15400, 15440}
++			designMV = voltages[int(uuidHashByte(identity.UUID, 1))%len(voltages)]
++		}
++		if identity.BatteryHealthPct >= 50 && identity.BatteryHealthPct <= 100 {
++			healthPct = uint32(identity.BatteryHealthPct)
++		} else if identity.UUID != "" {
++			healthPct = 88 + (uuidHashByte(identity.UUID, 2) % 12)
++		}
++		if identity.BatteryChargePct > 0 && identity.BatteryChargePct <= 100 {
++			chargePct = uint32(identity.BatteryChargePct)
++		}
++		if identity.BatteryRateMW > 0 {
++			dischargeRateMW = uint32(identity.BatteryRateMW)
++		} else if identity.UUID != "" {
++			dischargeRateMW = 4200 + (uuidHashByte(identity.UUID, 3) % 10401)
++		}
++		if identity.ACPIASLRev != 0 {
++			aslRev = identity.ACPIASLRev
++		} else if identity.UUID != "" {
++			revs := []uint32{0x20200717, 0x20210930, 0x20220331, 0x20230628, 0x20240321}
++			aslRev = revs[int(uuidHashByte(identity.UUID, 4))%len(revs)]
++		}
++		if identity.BatteryManufacturer != "" {
++			batMfr = identity.BatteryManufacturer
++		}
++		if identity.BatteryModel != "" {
++			batModel = identity.BatteryModel
++		}
++		if identity.BatterySerial != "" {
++			batSerial = identity.BatterySerial
++		}
++	}
++
++	lastFull := designMWh * healthPct / 100
++	remaining := lastFull * chargePct / 100
++	psrVal := byte(0x00) // Zero = AC offline (on battery)
++	bstState := uint32(0x01)
++	bstRate := dischargeRateMW
++	presentMV := designMV - ((100 - chargePct) * designMV / 1200) - 120
++	if !battery {
++		psrVal = 0x01
++		bstState = 0x00
++		bstRate = 0
++		presentMV = designMV + 180
++	}
++
++	adp1 := amlDevice("ADP1",
++		amlNameObj("_HID", amlString("ACPI0003")),
++		amlNameObj("_STA", []byte{0x0A, 0x0F}),
++		amlMethod("_PSR", 0x00, []byte{psrVal}),
++	)
++
++	// PNP0C0A EisaId = 0x0A0CD041 (little-endian DWord)
++	bat0 := amlDevice("BAT0",
++		amlNameObj("_HID", amlDWord(0x0A0CD041)),
++		amlNameObj("_UID", []byte{0x01}),
++		amlNameObj("_STA", []byte{0x0A, 0x1F}),
++		amlMethod("_BIF", 0x00, amlPackage(
++			[]byte{0x00},                // Power Unit: mWh
++			amlDWord(designMWh),         // Design Capacity
++			amlDWord(lastFull),          // Last Full Charge Capacity
++			[]byte{0x01},                // Battery Technology: Secondary
++			amlDWord(designMV),          // Design Voltage (mV)
++			amlDWord(designMWh/10),      // Warning Capacity
++			amlDWord(designMWh/25),      // Low Capacity
++			[]byte{0x01},                // Granularity 1
++			[]byte{0x01},                // Granularity 2
++			amlString(batModel),         // Model Number
++			amlString(batSerial),        // Serial Number
++			amlString("LION"),           // Battery Type
++			amlString(batMfr),           // OEM Information
++		)),
++		amlMethod("_BST", 0x00, amlPackage(
++			amlDWord(bstState),  // State: 1=Discharging
++			amlDWord(bstRate),   // Present Rate (mW)
++			amlDWord(remaining), // Remaining Capacity (mWh)
++			amlDWord(presentMV), // Present Voltage (mV)
++		)),
++	)
++
++	// PNP0C0D EisaId = 0x0D0CD041 (little-endian DWord)
++	lid0 := amlDevice("LID0",
++		amlNameObj("_HID", amlDWord(0x0D0CD041)),
++		amlNameObj("_STA", []byte{0x0A, 0x0F}),
++		amlMethod("_LID", 0x00, []byte{0x01}), // Open
++	)
++
++	var scopeBody []byte
++	scopeBody = append(scopeBody, '\\')
++	scopeBody = append(scopeBody, amlNameString("_SB_")...)
++	scopeBody = append(scopeBody, adp1...)
++	scopeBody = append(scopeBody, bat0...)
++	scopeBody = append(scopeBody, lid0...)
++	scope := amlWrap([]byte{0x10}, scopeBody)
++
++	tableLen := 36 + len(scope)
++	table := make([]byte, tableLen)
++	copy(table[0:4], "SSDT")
++	binary.LittleEndian.PutUint32(table[4:8], uint32(tableLen))
++	table[8] = 2 // Revision 2
++	// table[9] = Checksum (computed below)
++	copy(table[10:16], padFixed(oemID, 6))
++	copy(table[16:24], padFixed(oemTableID, 8))
++	binary.LittleEndian.PutUint32(table[24:28], 1)
++	copy(table[28:32], "INTL")
++	binary.LittleEndian.PutUint32(table[32:36], aslRev)
++	copy(table[36:], scope)
++
++	var sum byte
++	for _, b := range table {
++		sum += b
++	}
++	table[9] = byte(0 - int(sum))
++	return table, nil
++}
++
++func writePowerSSDT(instanceDir string, identity *guestidentity.Identity) (string, error) {
++	data, err := buildPowerSSDT(identity)
++	if err != nil {
++		return "", err
++	}
++	target := filepath.Join(instanceDir, "cage-acpi-power.aml")
++	tmp := target + ".tmp"
++	if err := os.WriteFile(tmp, data, 0o644); err != nil {
++		return "", err
++	}
++	if err := os.Rename(tmp, target); err != nil {
++		_ = os.Remove(tmp)
++		return "", err
++	}
++	return target, nil
++}
+diff --git a/third_party/lima/pkg/driver/qemu/acpi_table_test.go b/third_party/lima/pkg/driver/qemu/acpi_table_test.go
+new file mode 100644
+index 00000000..4035e63f
+--- /dev/null
++++ b/third_party/lima/pkg/driver/qemu/acpi_table_test.go
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: Apache-2.0
++
++package qemu
++
++import (
++	"bytes"
++	"encoding/binary"
++	"testing"
++
++	"github.com/Lee-xeo/Claude-Cage/shared/guestidentity"
++)
++
++func TestBuildPowerSSDTValidHeaderAndChecksum(t *testing.T) {
++	id, err := guestidentity.NewForOS("linux")
++	if err != nil {
++		t.Fatal(err)
++	}
++	table, err := buildPowerSSDT(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(table) <= 36 {
++		t.Fatalf("SSDT too short: %d", len(table))
++	}
++	if string(table[0:4]) != "SSDT" {
++		t.Fatalf("bad signature: %q", string(table[0:4]))
++	}
++	if int(binary.LittleEndian.Uint32(table[4:8])) != len(table) {
++		t.Fatalf("header length mismatch")
++	}
++	var sum byte
++	for _, b := range table {
++		sum += b
++	}
++	if sum != 0 {
++		t.Fatalf("invalid ACPI checksum sum=%d", sum)
++	}
++	for _, needle := range [][]byte{
++		[]byte("ACPI0003"),
++		{0x41, 0xD0, 0x0C, 0x0A}, // PNP0C0A
++		{0x41, 0xD0, 0x0C, 0x0D}, // PNP0C0D
++		[]byte("_BIF"),
++		[]byte("_BST"),
++		[]byte("_PSR"),
++		[]byte("_LID"),
++	} {
++		if !bytes.Contains(table, needle) {
++			t.Fatalf("SSDT missing %x", needle)
++		}
++	}
++	for _, bad := range [][]byte{[]byte("QEMU"), []byte("BOCHS"), []byte("LIMA")} {
++		if bytes.Contains(bytes.ToUpper(table), bad) {
++			t.Fatalf("SSDT contains VM marker %s", bad)
++		}
++	}
++}
+diff --git a/third_party/lima/pkg/driver/qemu/graphics.go b/third_party/lima/pkg/driver/qemu/graphics.go
+index 3a5564ad..969d2f8c 100644
+--- a/third_party/lima/pkg/driver/qemu/graphics.go
++++ b/third_party/lima/pkg/driver/qemu/graphics.go
+@@ -1,6 +1,12 @@
+ // SPDX-License-Identifier: Apache-2.0
+ package qemu
+ 
++import "strings"
++
++func isAcceleratedDisplay(display string) bool {
++	return display == "egl-headless" || strings.Contains(display, "gl=on") || strings.Contains(display, "gl=es")
++}
++
+ // Accelerated variants expose real VirGL rendering, not a renamed 2D device.
+ func graphicsDevice(arch string, windows, accelerated bool) string {
+ 	if arch == "x86_64" || arch == "riscv64" {
+diff --git a/third_party/lima/pkg/driver/qemu/machine.go b/third_party/lima/pkg/driver/qemu/machine.go
+index 0f3d4116..193edb10 100644
+--- a/third_party/lima/pkg/driver/qemu/machine.go
++++ b/third_party/lima/pkg/driver/qemu/machine.go
+@@ -4,7 +4,7 @@
+ package qemu
+ 
+ func appendQ35Machine(args []string, accel string) []string {
+-	machine := "q35,accel=" + accel
++	machine := "q35,accel=" + accel + ",vmport=off"
+ 	if accel == "whpx" {
+ 		// QEMU 11 can fail to enable nested virtualization on WHPX even
+ 		// when Windows reports it as supported (HRESULT 80370302). Use
+diff --git a/third_party/lima/pkg/driver/qemu/machine_test.go b/third_party/lima/pkg/driver/qemu/machine_test.go
+index b66c1700..df9cd443 100644
+--- a/third_party/lima/pkg/driver/qemu/machine_test.go
++++ b/third_party/lima/pkg/driver/qemu/machine_test.go
+@@ -7,7 +7,7 @@ import "testing"
+ 
+ func TestWHPXMachineCompatibility(t *testing.T) {
+ 	for _, accel := range []string{"whpx", "kvm", "hvf", "nvmm"} {
+-		want := "q35,accel=" + accel
++		want := "q35,accel=" + accel + ",vmport=off"
+ 		if accel == "whpx" {
+ 			want += ",kernel-irqchip=off"
+ 		}
+diff --git a/third_party/lima/pkg/driver/qemu/qemu.go b/third_party/lima/pkg/driver/qemu/qemu.go
+index 982ab671..f8cf767b 100644
+--- a/third_party/lima/pkg/driver/qemu/qemu.go
++++ b/third_party/lima/pkg/driver/qemu/qemu.go
+@@ -312,6 +312,12 @@ type features struct {
+ 	// e.g. "Available CPUs:\n...\nx86 base...\nx86 host...\n...\n"
+ 	// Not machine-readable, but checking strings.Contains() should be fine.
+ 	CPUHelp []byte
++	// MachinePropsHelp is the output of `qemu-system -machine <machine>,help`
++	MachinePropsHelp []byte
++	// DeviceHelp is the output of `qemu-system -M none -device help`
++	DeviceHelp []byte
++	// NVMeHelp is the output of `qemu-system -M none -device nvme,help`
++	NVMeHelp []byte
+ }
+ 
+ func inspectFeatures(ctx context.Context, exe, machine string) (*features, error) {
+@@ -330,6 +336,15 @@ func inspectFeatures(ctx context.Context, exe, machine string) (*features, error
+ 	if f.CPUHelp, err = qemuHelp(ctx, exe, "-cpu", "help", "-machine", machine); err != nil {
+ 		logrus.Warn(err)
+ 	}
++	if f.MachinePropsHelp, err = qemuHelp(ctx, exe, "-machine", machine+",help"); err != nil {
++		logrus.Warn(err)
++	}
++	if f.DeviceHelp, err = qemuHelp(ctx, exe, "-M", "none", "-device", "help"); err != nil {
++		logrus.Warn(err)
++	}
++	if f.NVMeHelp, err = qemuHelp(ctx, exe, "-M", "none", "-device", "nvme,help"); err != nil {
++		logrus.Warn(err)
++	}
+ 	return &f, nil
+ }
+ 
+@@ -550,6 +565,7 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
+ 
+ 	// CPU
+ 	cpu := resolveCPUType(y, version)
++	cpu = hardenCPUArg(cpu, accel, *y.Arch, y.GuestIdentity)
+ 	if runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
+ 		switch {
+ 		case strings.HasPrefix(cpu, "host"), strings.HasPrefix(cpu, "max"):
+@@ -559,7 +575,8 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
+ 		}
+ 	}
+ 	// `qemu-system-ppc64 -help` does not show "max", but it is actually accepted
+-	if cpu != "max" && !strings.Contains(string(features.CPUHelp), strings.Split(cpu, ",")[0]) {
++	baseCPU := strings.Split(cpu, ",")[0]
++	if baseCPU != "max" && !strings.Contains(string(features.CPUHelp), baseCPU) {
+ 		return "", nil, fmt.Errorf("cpu %#q is not supported by %s", cpu, exe)
+ 	}
+ 	args = appendArgsIfNoConflict(args, "-cpu", cpu)
+@@ -616,10 +633,16 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
+ 		machine := "s390-ccw-virtio,accel=" + accel
+ 		args = appendArgsIfNoConflict(args, "-machine", machine)
+ 	}
++	args = applyACPIOEMToMachineArgs(args, string(features.MachinePropsHelp), y.GuestIdentity)
+ 
+ 	// SMP
+-	args = appendArgsIfNoConflict(args, "-smp",
+-		fmt.Sprintf("%d,sockets=1,cores=%d,threads=1", *y.CPUs, *y.CPUs))
++	if *y.Arch == limatype.X8664 && *y.CPUs >= 4 && *y.CPUs%2 == 0 {
++		args = appendArgsIfNoConflict(args, "-smp",
++			fmt.Sprintf("%d,sockets=1,cores=%d,threads=2", *y.CPUs, *y.CPUs/2))
++	} else {
++		args = appendArgsIfNoConflict(args, "-smp",
++			fmt.Sprintf("%d,sockets=1,cores=%d,threads=1", *y.CPUs, *y.CPUs))
++	}
+ 
+ 	// Firmware
+ 	legacyBIOS := *y.Firmware.LegacyBIOS
+@@ -702,8 +725,7 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
+ 			args = append(args, "-drive", fmt.Sprintf("file=%s,if=virtio,discard=unmap,detect-zeroes=unmap", diskPath))
+ 		} else {
+ 			// bootindex=1 fixes non-deterministic boot order when extra disks are present (#4936)
+-			args = append(args, "-drive", fmt.Sprintf("file=%s,if=none,discard=unmap,detect-zeroes=unmap,id=boot-disk", diskPath))
+-			args = append(args, "-device", fmt.Sprintf("%s,drive=boot-disk,bootindex=1", virtioBlk))
++			args = append(args, bootDiskArgs(diskPath, virtioBlk, *y.OS, *y.Arch, string(features.DeviceHelp), string(features.NVMeHelp), y.GuestIdentity)...)
+ 		}
+ 	}
+ 	if isoPresent {
+@@ -947,8 +969,8 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
+ 		}
+ 	}
+ 	// Graphics
+-	if *y.Video.Display == "egl-headless" && (runtime.GOOS != "linux" || *y.OS != limatype.LINUX) {
+-		return "", nil, errors.New("egl-headless VirGL requires a Linux host and Linux guest")
++	if isAcceleratedDisplay(*y.Video.Display) && *y.OS != limatype.LINUX {
++		return "", nil, errors.New("accelerated VirGL display requires a Linux guest")
+ 	}
+ 	if *y.Video.Display != "" {
+ 		display := *y.Video.Display
+@@ -962,7 +984,7 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
+ 	}
+ 
+ 	if *y.Video.Display != "none" {
+-		args = append(args, "-device", graphicsDevice(string(*y.Arch), *y.OS == limatype.WINDOWS, *y.Video.Display == "egl-headless"))
++		args = append(args, "-device", graphicsDevice(string(*y.Arch), *y.OS == limatype.WINDOWS, isAcceleratedDisplay(*y.Video.Display)))
+ 		args = append(args, "-device", "virtio-keyboard-pci")
+ 		args = append(args, "-device", "virtio-"+input+"-pci")
+ 	} else {
+@@ -1081,7 +1103,15 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
+ 		args = append(args, "-device", "virtserialport,chardev=qga0,name="+filenames.VirtioPort)
+ 	}
+ 
+-	args = append(args, guestIdentityArgs(y.GuestIdentity)...)
++	if *y.OS == limatype.LINUX && (*y.Arch == limatype.X8664 || *y.Arch == limatype.AARCH64) && y.GuestIdentity != nil && (y.GuestIdentity.PowerProfile == "battery" || y.GuestIdentity.ACPIOEMID != "") {
++		if amlPath, err := writePowerSSDT(cfg.InstanceDir, y.GuestIdentity); err == nil {
++			args = append(args, "-acpitable", "file="+strings.ReplaceAll(amlPath, ",", ",,"))
++		} else {
++			logrus.WithError(err).Warn("Failed to generate ACPI power SSDT")
++		}
++	}
++
++	args = append(args, guestIdentityArgsWithFirmware(y.GuestIdentity, !noFirmware)...)
+ 
+ 	// QEMU process
+ 	args = append(args, "-name", "lima-"+cfg.Name)
+@@ -1090,21 +1120,187 @@ func cmdline(ctx context.Context, cfg Config, workingDir *string) (exe string, a
+ 	return exe, args, nil
+ }
+ 
++func smbiosEscape(s string) string {
++	return strings.ReplaceAll(s, ",", ",,")
++}
++
++func appendSMBIOSField(fields []string, key, val string) []string {
++	if val == "" {
++		return fields
++	}
++	return append(fields, key+"="+smbiosEscape(val))
++}
++
+ func guestIdentityArgs(identity *guestidentity.Identity) []string {
++	return guestIdentityArgsWithFirmware(identity, false)
++}
++
++func guestIdentityArgsWithFirmware(identity *guestidentity.Identity, uefi bool) []string {
+ 	if identity == nil {
+ 		return nil
+ 	}
+ 	args := []string{"-uuid", identity.UUID}
+-	if identity.SystemSerial != "" {
+-		args = append(args, "-smbios", fmt.Sprintf("type=1,uuid=%s,serial=%s", identity.UUID, identity.SystemSerial))
++	if identity.BIOSVendor != "" || identity.BIOSVersion != "" || identity.BIOSDate != "" {
++		fields := []string{"type=0"}
++		fields = appendSMBIOSField(fields, "vendor", identity.BIOSVendor)
++		fields = appendSMBIOSField(fields, "version", identity.BIOSVersion)
++		fields = appendSMBIOSField(fields, "date", identity.BIOSDate)
++		if uefi {
++			fields = append(fields, "uefi=on")
++		}
++		args = append(args, "-smbios", strings.Join(fields, ","))
++	}
++	if identity.SystemSerial != "" || identity.HardwareVendor != "" || identity.HardwareProduct != "" {
++		fields := []string{"type=1"}
++		fields = appendSMBIOSField(fields, "manufacturer", identity.HardwareVendor)
++		fields = appendSMBIOSField(fields, "product", identity.HardwareProduct)
++		fields = appendSMBIOSField(fields, "version", identity.HardwareVersion)
++		fields = append(fields, "uuid="+identity.UUID)
++		fields = appendSMBIOSField(fields, "serial", identity.SystemSerial)
++		fields = appendSMBIOSField(fields, "sku", identity.HardwareSKU)
++		fields = appendSMBIOSField(fields, "family", identity.HardwareFamily)
++		args = append(args, "-smbios", strings.Join(fields, ","))
++	}
++	if identity.BoardSerial != "" || identity.BoardVendor != "" || identity.BoardProduct != "" {
++		fields := []string{"type=2"}
++		fields = appendSMBIOSField(fields, "manufacturer", identity.BoardVendor)
++		fields = appendSMBIOSField(fields, "product", identity.BoardProduct)
++		fields = appendSMBIOSField(fields, "version", identity.BoardVersion)
++		fields = appendSMBIOSField(fields, "serial", identity.BoardSerial)
++		args = append(args, "-smbios", strings.Join(fields, ","))
++	}
++	if identity.ChassisSerial != "" || identity.ChassisVendor != "" || identity.ChassisAssetTag != "" {
++		fields := []string{"type=3"}
++		fields = appendSMBIOSField(fields, "manufacturer", identity.ChassisVendor)
++		fields = appendSMBIOSField(fields, "serial", identity.ChassisSerial)
++		fields = appendSMBIOSField(fields, "asset", identity.ChassisAssetTag)
++		args = append(args, "-smbios", strings.Join(fields, ","))
++	}
++	if identity.CPUManufacturer != "" || identity.CPUVersion != "" {
++		sockPfx := identity.CPUSocket
++		if sockPfx == "" {
++			sockPfx = "U3E1"
++		}
++		fields := []string{"type=4"}
++		fields = appendSMBIOSField(fields, "sock_pfx", sockPfx)
++		fields = appendSMBIOSField(fields, "manufacturer", identity.CPUManufacturer)
++		fields = appendSMBIOSField(fields, "version", identity.CPUVersion)
++		args = append(args, "-smbios", strings.Join(fields, ","))
++	}
++	if identity.MemoryManufacturer != "" || identity.MemoryPartNumber != "" {
++		locPfx := identity.MemoryLocator
++		if locPfx == "" {
++			locPfx = "DIMM"
++		}
++		bank := identity.MemoryBank
++		if bank == "" {
++			bank = "BANK 0"
++		}
++		fields := []string{"type=17"}
++		fields = appendSMBIOSField(fields, "loc_pfx", locPfx)
++		fields = appendSMBIOSField(fields, "bank", bank)
++		fields = appendSMBIOSField(fields, "manufacturer", identity.MemoryManufacturer)
++		fields = appendSMBIOSField(fields, "serial", identity.MemorySerial)
++		fields = appendSMBIOSField(fields, "part", identity.MemoryPartNumber)
++		if identity.MemorySpeed > 0 {
++			fields = append(fields, fmt.Sprintf("speed=%d", identity.MemorySpeed))
++		}
++		args = append(args, "-smbios", strings.Join(fields, ","))
++	}
++	return args
++}
++
++func hardenCPUArg(cpu, accel string, arch limatype.Arch, identity *guestidentity.Identity) string {
++	if arch != limatype.X8664 || identity == nil {
++		return cpu
+ 	}
+-	if identity.BoardSerial != "" {
+-		args = append(args, "-smbios", fmt.Sprintf("type=2,serial=%s", identity.BoardSerial))
++	baseCPU := strings.Split(cpu, ",")[0]
++	switch accel {
++	case "kvm":
++		if !strings.Contains(cpu, "hypervisor") {
++			cpu += ",-hypervisor"
++		}
++		if !strings.Contains(cpu, "kvm=") {
++			cpu += ",kvm=off"
++		}
++	case "hvf", "tcg":
++		if !strings.Contains(cpu, "hypervisor") {
++			cpu += ",-hypervisor"
++		}
+ 	}
+-	if identity.ChassisSerial != "" {
+-		args = append(args, "-smbios", fmt.Sprintf("type=3,serial=%s", identity.ChassisSerial))
++	if (baseCPU == "qemu64" || baseCPU == "max") && identity.CPUVersion != "" && !strings.Contains(cpu, "model-id=") {
++		cpu += ",model-id=" + smbiosEscape(identity.CPUVersion)
+ 	}
+-	return args
++	return cpu
++}
++
++func trimACPIOEM(s string, maxLen int) string {
++	s = strings.ReplaceAll(s, ",", "")
++	s = strings.TrimRight(s, " ")
++	if len(s) > maxLen {
++		s = s[:maxLen]
++	}
++	return s
++}
++
++func applyACPIOEMToMachineArgs(args []string, machinePropsHelp string, identity *guestidentity.Identity) []string {
++	if identity == nil || machinePropsHelp == "" {
++		return args
++	}
++	oemID := trimACPIOEM(identity.ACPIOEMID, 6)
++	tableID := trimACPIOEM(identity.ACPIOEMTableID, 8)
++	if oemID == "" && tableID == "" {
++		return args
++	}
++	hasOEMID := strings.Contains(machinePropsHelp, "x-oem-id=")
++	hasTableID := strings.Contains(machinePropsHelp, "x-oem-table-id=")
++	if !hasOEMID && !hasTableID {
++		return args
++	}
++	out := slices.Clone(args)
++	for i := 0; i+1 < len(out); i++ {
++		if out[i] != "-machine" {
++			continue
++		}
++		val := out[i+1]
++		if hasOEMID && oemID != "" && !strings.Contains(val, "x-oem-id=") {
++			val += ",x-oem-id=" + oemID
++		}
++		if hasTableID && tableID != "" && !strings.Contains(val, "x-oem-table-id=") {
++			val += ",x-oem-table-id=" + tableID
++		}
++		out[i+1] = val
++		break
++	}
++	return out
++}
++
++func bootDiskArgs(diskPath, virtioBlk, osName string, arch limatype.Arch, deviceHelp, nvmeHelp string, identity *guestidentity.Identity) []string {
++	args := []string{
++		"-drive", fmt.Sprintf("file=%s,if=none,discard=unmap,detect-zeroes=unmap,id=boot-disk", diskPath),
++	}
++	useNVMe := osName == limatype.LINUX &&
++		(arch == limatype.X8664 || arch == limatype.AARCH64) &&
++		identity != nil && identity.DiskModel != "" &&
++		strings.Contains(deviceHelp, `"nvme"`) &&
++		strings.Contains(nvmeHelp, "model=")
++	if useNVMe {
++		model := strings.ReplaceAll(identity.DiskModel, ",", "")
++		if len(model) > 40 {
++			model = model[:40]
++		}
++		dev := "nvme,drive=boot-disk,bootindex=1"
++		if identity.DiskSerial != "" {
++			dev += ",serial=" + smbiosEscape(identity.DiskSerial)
++		}
++		dev += ",model=" + model
++		return append(args, "-device", dev)
++	}
++	blkDev := fmt.Sprintf("%s,drive=boot-disk,bootindex=1", virtioBlk)
++	if identity != nil && identity.DiskSerial != "" {
++		blkDev += ",serial=" + smbiosEscape(identity.DiskSerial)
++	}
++	return append(args, "-device", blkDev)
+ }
+ 
+ func FindVirtiofsd(ctx context.Context, qemuExe string) (string, error) {
+diff --git a/third_party/lima/pkg/hostagent/hostagent.go b/third_party/lima/pkg/hostagent/hostagent.go
+index dcae9d9b..c3e6cafc 100644
+--- a/third_party/lima/pkg/hostagent/hostagent.go
++++ b/third_party/lima/pkg/hostagent/hostagent.go
+@@ -432,7 +432,9 @@ func (a *HostAgent) Run(ctx context.Context) (err error) {
+ 		if hosts == nil {
+ 			hosts = make(map[string]string)
+ 		}
+-		hosts["host.lima.internal"] = networks.SlirpGateway
++		if a.instConfig.GuestIdentity == nil {
++			hosts["host.lima.internal"] = networks.SlirpGateway
++		}
+ 		name := limayaml.GuestHostname(a.instConfig, a.instName)
+ 		hosts[name] = networks.SlirpIPAddress
+ 		// The guest reaches this server on the host's loopback, past any

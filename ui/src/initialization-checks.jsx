@@ -9,7 +9,8 @@ export function InitializationDetails({ status }) {
   const checks = status?.safety?.report?.checks || [];
   const labels = { passed: "已通过", failed: "未通过", unknown: "尚未完成" };
   return <div className="modal-body">
-    <p>{job.running ? tr("当前操作") : tr("最近一次操作")}：{job.message ? localizeBackendMessage(job.message, tr) : tr("尚未开始")}</p>
+    <p>{tr("{0}：{1}", job.running ? tr("当前操作") : tr("最近一次操作"),
+      job.message ? localizeBackendMessage(job.message, tr) : tr("尚未开始"))}</p>
     {reasons.map(reason => <p key={reason} role="alert">{localizeBackendMessage(reason, tr)}</p>)}
     {checks.length > 0 && <><h3>{tr("最近一次检查结果")}</h3><ol className="initialization-checks">{checks.map(check => <li key={check.id}>
       <strong>{localizeBackendMessage(check.title, tr)} · {labels[check.state] ? tr(labels[check.state]) : tr("尚未完成")}</strong>

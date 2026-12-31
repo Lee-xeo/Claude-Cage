@@ -105,7 +105,7 @@ export function HostApprovalModal({ item, queueCount = 1, submitting = false, er
   const [allowReady, setAllowReady] = useState(false);
 
   const payload = useMemo(() => formatApprovalPayload(item), [item]);
-  const header = useMemo(() => modalHeader(item, tr), [item, tr]);
+  const header = modalHeader(item, tr);
   const remainingSec = approvalRemainingSeconds(item, now);
   const progress = approvalProgressRatio(item, now);
   const urgent = remainingSec <= 20;

@@ -3,6 +3,8 @@ import { desktopRequest } from "./transport.mjs";
 
 const DEFAULT_CHUNK_SIZE = 44 * 1024;
 const MAX_PNG_BYTES = 20 * 1024 * 1024;
+// Match the host validation limit in internal/workbench/image_input.go.
+const MAX_PNG_PIXELS = 40_000_000;
 const PASSTHROUGH_PNG_BYTES = 8 * 1024 * 1024;
 const MAX_LONG_EDGE = 2048;
 
@@ -20,6 +22,14 @@ function isPNGHeader(bytes) {
   return bytes.length >= 8 &&
     bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
     bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
+}
+
+function canPassThroughPNG(bytes) {
+  if (!isPNGHeader(bytes) || bytes.length < 33 || bytes.length > PASSTHROUGH_PNG_BYTES) return false;
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (header.getUint32(8) !== 13 || header.getUint32(12) !== 0x49484452) return false; // IHDR
+  const width = header.getUint32(16), height = header.getUint32(20);
+  return width > 0 && height > 0 && width * height <= MAX_PNG_PIXELS;
 }
 
 async function decodeImageSource(file) {
@@ -71,7 +81,7 @@ export async function preparePhotoPNG(file) {
   }
   const raw = new Uint8Array(await file.arrayBuffer());
   if (!raw.length) throw new Error(mobileText("所选图片为空。"));
-  if (isPNGHeader(raw) && raw.length <= PASSTHROUGH_PNG_BYTES) {
+  if (canPassThroughPNG(raw)) {
     return raw;
   }
   const decoded = await decodeImageSource(file);

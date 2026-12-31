@@ -29,14 +29,17 @@ import {
   Info,
 } from "lucide-react";
 import { api } from "./api";
+import { useSubmittedJob } from "./use-submitted-job";
 import "./settings.css";
 import { SafetyMessage } from "./safety-message";
+import { localizeBackendMessage } from "./backend-message.mjs";
 import { AppearanceSettings } from "./appearance-settings";
 import { NotificationSettings } from "./notification-settings";
 import { ProxySettings } from "./proxy-settings";
 import { ExitPolicyFields } from "./exit-policy";
 import { canonicalExitPolicy } from "./safety-state.mjs";
 import { AgentAwakeSettings } from "./agent-awake-settings";
+import { AppClones } from "./app-clones";
 import { EnvironmentVersions } from "./environment-versions";
 import { EnvironmentStorage } from "./environment-storage";
 import { EnvironmentCache } from "./environment-cache";
@@ -109,11 +112,13 @@ const sectionGroups = [
   ],
 ];
 export function SettingsPanel({
+  notificationPreferences,
   current,
   status,
   workspace = "",
   onClose,
   onSaved,
+  onBrowserHome,
   onConfirm,
   initialSection = "keyboard",
 }) {
@@ -123,6 +128,7 @@ export function SettingsPanel({
   const [accountDirty, setAccountDirty] = useState(false);
   const [proxyDirty, setProxyDirty] = useState(false);
   const [resourceDirty, setResourceDirty] = useState(false);
+  const [savingResources, setSavingResources] = useState(false);
   const [draft, setDraft] = useState({ ...current }),
     [section, setSection] = useState(initialSection),
     [probe, setProbe] = useState(null),
@@ -130,8 +136,19 @@ export function SettingsPanel({
     [probeFailed, setProbeFailed] = useState(false),
     [error, setError] = useState(""),
     [staticDraftOffer, setStaticDraftOffer] = useState(false),
-    [jobId, setJobId] = useState(""),
+    [pendingJob, setPendingJob] = useState(null),
     [submitting, setSubmitting] = useState(false);
+  const [browserPrefs, setBrowserPrefs] = useState(null);
+  useEffect(() => {
+    if (section !== "keyboard") return;
+    let active = true;
+    api("/browser/preferences").then(value => { if (active) setBrowserPrefs(value); })
+      .catch(error => { if (active) setError(error.message); });
+    return () => { active = false; };
+  }, [section]);
+  const homeChanged = draft.browser_home_url !== current.browser_home_url;
+  // None of these editors is submitted by the settings footer.
+  const hasSeparateDraft = homeChanged || accountDirty || proxyDirty || resourceDirty;
   const localMacVM = Boolean(status.local_vm_storage) && !isRemoteClient() && getClientContext().server_platform === "darwin";
   const settingsSnapshot = (value) => {
     const copy = {
@@ -140,6 +157,8 @@ export function SettingsPanel({
       exit_policy: canonicalExitPolicy(value.exit_policy),
     };
     if (!copy.egress_interface) delete copy.egress_interface;
+    if (!copy.location_ipinfo_fallback) delete copy.location_ipinfo_fallback;
+    if (!copy.location_ip2location_fallback) delete copy.location_ip2location_fallback;
     if (!copy.auto_dismiss_host_terminals) delete copy.auto_dismiss_host_terminals;
     return JSON.stringify(copy);
   };
@@ -163,47 +182,63 @@ export function SettingsPanel({
         ? JSON.stringify(draft[k] ?? []) !== JSON.stringify(current[k] ?? [])
         : draft[k] !== current[k],
   );
+  const restoring = pendingJob?.path === "/restore";
+  const sectionLocked = savingResources || restoring;
+  const closeBlocked = submitting || savingResources || Boolean(pendingJob && !pendingJob.id);
   const busy =
-    Boolean(status.job?.running) || Boolean(status.storage_recovery?.required) || probing || submitting || Boolean(jobId);
+    Boolean(status.job?.running) || Boolean(status.storage_recovery?.required) || probing || submitting || savingResources || Boolean(pendingJob);
   // Project folders of the other guest systems are always read directly.
   const update = (key, value) => {
     setDraft((p) => ({ ...p, [key]: value }));
-    if (["dns_url", "dns_fallback_urls", "dns_public_fallback", "egress_interface"].includes(key)) {
+    if (["dns_url", "dns_fallback_urls", "dns_public_fallback", "egress_interface", "location_ipinfo_fallback", "location_ip2location_fallback"].includes(key)) {
       setProbe(null);
       setProbeFailed(false);
     }
     setError("");
   };
-  const close = async () => {
-    if (submitting) return;
-    if (status.job?.running && jobId) {
-      onClose();
-      return;
-    }
-    if (
-      (!changed && !accountDirty && !proxyDirty && !resourceDirty) ||
-      (await onConfirm({
-        title: "放弃尚未保存的修改？",
-        body: "当前环境不会改变。关闭后会丢弃这次表单修改。",
-        confirm: "放弃修改",
-      }))
-    )
-      onClose();
+  const confirmResourceDiscard = () => onConfirm({
+    title: "放弃尚未保存的修改？", body: "切换页面会丢弃尚未保存的资源配置。", confirm: "放弃修改",
+  });
+  const switchSection = async (id) => {
+    if (id === section) return true;
+    if (sectionLocked) return false;
+    if (accountDirty && !(await onConfirm({
+      title: "放弃尚未保存的修改？", body: "已保存的资料和密码保持不变。", confirm: "放弃修改",
+    }))) return false;
+    if (proxyDirty && !(await onConfirm({
+      title: "放弃尚未应用的代理修改？", body: "当前代理仍按已应用的链路运行。离开会丢弃这次节点选择。", confirm: "放弃修改",
+    }))) return false;
+    if (resourceDirty && !(await confirmResourceDiscard())) return false;
+    setSection(id);
+    return true;
   };
-  useEffect(() => {
-    if (jobId && status.job?.id === jobId && !status.job.running) {
-      setJobId("");
-      if (status.job.error || status.job.canceled) {
-        if (status.job.settings_saved) onSaved();
-        setStaticDraftOffer(status.job.recovery === "static-ip-draft-available");
-        setError(status.job.error || status.job.message);
-      } else {
-        setStaticDraftOffer(false);
-        onSaved();
-        if (!proxyDirty) onClose();
-      }
+  const close = async () => {
+    if (closeBlocked) return;
+    // Restore already confirmed the discard. Saving only covers the footer.
+    if (restoring || (!hasSeparateDraft && (!changed || pendingJob))) return onClose();
+    if (await onConfirm({
+      title: "放弃尚未保存的修改？",
+      body: pendingJob
+        ? "已提交的设置会继续保存。关闭此页面后，其他尚未保存的修改会丢失。"
+        : "当前环境不会改变。关闭后会丢弃这次表单修改。",
+      confirm: "放弃修改",
+    })) onClose();
+  };
+  useSubmittedJob(pendingJob, status.job, (job) => {
+    setPendingJob(null);
+    if (job.error || job.canceled) {
+      if (job.settings_saved) onSaved();
+      setStaticDraftOffer(job.recovery === "static-ip-draft-available");
+      setError(job.error || job.message || tr("操作已取消，请核对状态后重试。"));
+    } else {
+      setStaticDraftOffer(false);
+      onSaved();
+      if (restoring || !hasSeparateDraft) onClose();
     }
-  }, [status.job, jobId]);
+  }, (error) => {
+    setPendingJob(null);
+    setError(error?.message || tr("操作状态已变化，请核对状态后重试。"));
+  });
   const check = async () => {
     setProbing(true);
     setProbeFailed(false);
@@ -211,8 +246,8 @@ export function SettingsPanel({
     try {
       const result = await api("/settings/probe", draft);
       setProbe(result);
-      if (draft.auto_timezone)
-        setDraft((previous) => ({ ...previous, timezone: result.timezone }));
+      if (draft.auto_timezone && result.timezone)
+        setDraft((previous) => ({ ...previous, timezone: result.retained_timezone || result.timezone }));
       if (draft.auto_language && result.suggested_locale)
         setDraft((previous) => ({
           ...previous,
@@ -224,6 +259,19 @@ export function SettingsPanel({
       setProbeFailed(true);
     } finally {
       setProbing(false);
+    }
+  };
+  const submitJob = async (path, payload) => {
+    setError("");
+    setStaticDraftOffer(false);
+    setPendingJob({ path });
+    try {
+      const result = await api(path, payload);
+      if (!result?.id) throw new Error(tr("操作未返回任务编号，请核对状态后重试。"));
+      setPendingJob({ path, id: result.id, previousId: status.job?.id });
+    } catch (e) {
+      setPendingJob(null);
+      setError(e.message);
     }
   };
   const save = async ({ saveStaticDraft = false } = {}) => {
@@ -247,20 +295,10 @@ export function SettingsPanel({
       }))
     )
       return;
-    setError("");
-    setStaticDraftOffer(false);
-    setSubmitting(true);
-    try {
-      const payload = { ...draft };
-      delete payload.browser_home_url;
-      if (saveStaticDraft) payload.save_static_draft = true;
-      const result = await api("/settings", payload);
-      setJobId(result.id);
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setSubmitting(false);
-    }
+    const payload = { ...draft };
+    delete payload.browser_home_url;
+    if (saveStaticDraft) payload.save_static_draft = true;
+    await submitJob("/settings", payload);
   };
   const zones = useMemo(
     () => [
@@ -278,6 +316,11 @@ export function SettingsPanel({
   }, [section]);
   const sameInterface = (draft.egress_interface || "") === (current.egress_interface || "");
   const currentLoc = probe || (sameInterface ? status.location : null);
+  const timezoneNotice = draft.auto_timezone && currentLoc?.retained_timezone && (
+    <small role="status" className="timezone-notice">
+      {tr("时区检测结果不一致。本次检测为 {0}，继续使用 {1}。", currentLoc.timezone, currentLoc.retained_timezone)}
+    </small>
+  );
   const closeRef = useRef(close);
   closeRef.current = close;
   useEffect(() => {
@@ -303,6 +346,7 @@ export function SettingsPanel({
       <aside className="settings-sidebar">
         <button
           id="settings-back"
+          disabled={closeBlocked}
           className="back-to-workspace"
           onClick={close}
         >
@@ -319,11 +363,8 @@ export function SettingsPanel({
                   key={id}
                   className={section === id ? "selected" : ""}
                   aria-current={section === id ? "page" : undefined}
-                  onClick={async () => {
-                    if (id !== section && accountDirty && !(await onConfirm({ title: "放弃尚未保存的修改？", body: "已保存的资料和密码保持不变。", confirm: "放弃修改" }))) return;
-                    if (id !== section && proxyDirty && !(await onConfirm({ title: "放弃尚未应用的代理修改？", body: "当前代理仍按已应用的链路运行。离开会丢弃这次节点选择。", confirm: "放弃修改" }))) return;
-                    setSection(id);
-                  }}
+                  disabled={sectionLocked && section !== id}
+                  onClick={() => switchSection(id)}
                 >
                   <Icon size={16} />
                   {tr(label)}
@@ -336,15 +377,23 @@ export function SettingsPanel({
       <div className="settings-main">
         <div className={section === "archived-sessions" ? "settings-content settings-content--archives" : "settings-content"} ref={contentRef}>
           {section === "appearance" && <AppearanceSettings />}
-          {section === "notifications" && <NotificationSettings />}
+          {section === "notifications" && <NotificationSettings preferences={notificationPreferences} />}
           {section === "about" && <AboutSettings />}
           {section === "archived-sessions" && <ArchivedSessions ready={status.ready && !busy} />}
           {section === "vault" && <PasswordVaultSettings onConfirm={onConfirm} onDirty={setAccountDirty} />}
           {section === "account" && <AccountSettings busy={busy} onDirty={setAccountDirty} onConfirm={onConfirm} />}
           <fieldset className="settings-fields" disabled={busy && !(section === "project" && status.storage_recovery?.required)}>
-            {section === "mobile" && (isRemoteClient()
-              ? <section className="section-title"><h3>{tr("连接这台电脑")}</h3><p>{tr("请先切换到这台电脑的本机环境，再生成或管理手机配对码。")}</p></section>
-              : <MobilePairSettings onOpenWakeSettings={localMacVM ? () => setSection("project") : undefined} relay={draft.mobile_relay ?? ""} savedRelay={current.mobile_relay ?? ""} onChange={value => update("mobile_relay",value)} onConfirm={onConfirm} />)}
+            {section === "mobile" && (
+              <MobilePairSettings
+                key={getClientContext().connection_id}
+                target={getClientContext()}
+                onOpenWakeSettings={localMacVM ? () => switchSection("project") : undefined}
+                relay={draft.mobile_relay ?? ""}
+                savedRelay={current.mobile_relay ?? ""}
+                onChange={value => update("mobile_relay", value)}
+                onConfirm={onConfirm}
+              />
+            )}
             {section === "network" && (
               <>
                 <ProxySettings
@@ -379,6 +428,7 @@ export function SettingsPanel({
                           <>
                             <code>{currentLoc.ip}</code>
                             {currentLoc.timezone && <span>{currentLoc.timezone}</span>}
+                            {currentLoc.source && <span>{currentLoc.source}</span>}
                             {currentLoc.checked_at && (
                               <span>
                                 {new Date(currentLoc.checked_at).toLocaleTimeString(document.documentElement.lang, {
@@ -390,6 +440,7 @@ export function SettingsPanel({
                           </>
                         ) : tr("通过当前节点查询 IP 和位置")}
                       </small>
+                      {timezoneNotice}
                       {currentLoc && (
                         <ExitIPDetails
                           location={currentLoc}
@@ -522,13 +573,25 @@ export function SettingsPanel({
                       </label>
                       <label className="settings-row settings-switch-row" title={tr("默认关闭。开启后，仅当默认的五家位置服务都失败时，经所选节点把已测得的出口 IP 发给 ipinfo.io 查询国家或地区；其结果只用于国家级判断，不用于绑定或核对州、省和城市。")}>
                         <span className="settings-row-copy">
-                          <strong>{tr("出口位置查询备用服务 ipinfo.io")}</strong>
+                          <strong>{tr("出口位置查询备用服务 {0}", "ipinfo.io")}</strong>
                         </span>
                         <input
                           role="switch"
                           type="checkbox"
                           checked={Boolean(draft.location_ipinfo_fallback)}
                           onChange={(e) => update("location_ipinfo_fallback", e.target.checked)}
+                        />
+                      </label>
+                      <label className="settings-row settings-switch-row">
+                        <span className="settings-row-copy">
+                          <strong>{tr("出口位置查询备用服务 {0}", "IP2Location.io")}</strong>
+                          <small>{tr("其他查询都失败后，通过所选代理发送出口 IP。仅核对国家或地区，保留当前时区。")}</small>
+                        </span>
+                        <input
+                          role="switch"
+                          type="checkbox"
+                          checked={Boolean(draft.location_ip2location_fallback)}
+                          onChange={(e) => update("location_ip2location_fallback", e.target.checked)}
                         />
                       </label>
                     </div>
@@ -545,15 +608,16 @@ export function SettingsPanel({
                 <div className="settings-card">
                   <label
                     className="settings-row settings-switch-row"
+                    htmlFor="settings-auto-timezone"
                     title={tr("在启动或应用设置时重新查询，不会静默重启正在运行的任务。")}
                   >
                     <span className="settings-row-copy">
                       <strong>{tr("跟随出口 IP 的时区")}</strong>
-                      {draft.auto_timezone && (
+                      {draft.auto_timezone && (timezoneNotice || (
                         <small className="settings-inline-value">
-                          {probe?.timezone || currentLoc?.timezone || draft.timezone}
+                          {currentLoc?.timezone || draft.timezone}
                         </small>
-                      )}
+                      ))}
                     </span>
                     <span className="settings-row-inline">
                       {draft.auto_timezone && (
@@ -572,6 +636,8 @@ export function SettingsPanel({
                       <input
                         role="switch"
                         type="checkbox"
+                        id="settings-auto-timezone"
+                        aria-label={tr("跟随出口 IP 的时区")}
                         checked={draft.auto_timezone}
                         onChange={(e) => update("auto_timezone", e.target.checked)}
                       />
@@ -711,12 +777,48 @@ export function SettingsPanel({
               </>
             )}
             {section === "keyboard" && (
-              <>
+              <div className="settings-general">
                 <div className="section-title">
                   <h3>{tr("通用")}</h3>
                 </div>
                 <div className="settings-card">
                   <LanguageSettings row />
+                  <div className="settings-row">
+                    <div className="settings-row-copy">
+                      <strong>{tr("账号浏览器")}</strong>
+                      <small>{tr(browserPrefs?.chrome_available
+                        ? "关闭对应账号的浏览器和 Desktop 后生效。两种浏览器分别保留登录状态。"
+                        : "启用 Google Chrome 插件并安装应用后可切换。")}</small>
+                    </div>
+                    <div className="settings-segmented" role="group" aria-label={tr("账号浏览器")}>
+                      {["firefox", "chrome"].map(engine => <button type="button" key={engine}
+                        disabled={busy || !browserPrefs || (engine === "chrome" && !browserPrefs.chrome_available)}
+                        aria-pressed={browserPrefs?.browser_engine === engine}
+                        onClick={async () => {
+                          if (engine === browserPrefs.browser_engine) return;
+                          setSubmitting(true);
+                          try {
+                            const result = await api("/browser/preferences", { browser_engine: engine });
+                            setBrowserPrefs(previous => ({ ...previous, ...result }));
+                          } catch (error) { setError(error.message); }
+                          finally { setSubmitting(false); }
+                        }}>{engine === "chrome" ? "Chrome" : "Firefox"}</button>)}
+                    </div>
+                  </div>
+                  <div className="settings-row">
+                    <label htmlFor="browser-home">{tr("启动主页")}</label>
+                    <input id="browser-home" type="url" disabled={busy} value={draft.browser_home_url || ""}
+                      onChange={event => update("browser_home_url", event.target.value)} />
+                    {homeChanged && <button type="button" disabled={busy} onClick={async () => {
+                      setSubmitting(true);
+                      try {
+                        const result = await api("/browser/preferences", { browser_home_url: draft.browser_home_url });
+                        update("browser_home_url", result.browser_home_url);
+                        onBrowserHome(result);
+                      } catch (error) { setError(error.message); }
+                      finally { setSubmitting(false); }
+                    }}>{tr("保存")}</button>}
+                  </div>
                   <div className="settings-row">
                     <div className="settings-row-copy">
                       <strong>{tr("时间显示格式")}</strong>
@@ -847,17 +949,20 @@ export function SettingsPanel({
                     ["新建终端", "⌘⇧↵"],
                     ["地址栏", "⌘L"],
                     ["关闭当前标签", "⌘W"],
+                    ...(usesControl ? [["关闭终端", "⌘⇧W"]] : []),
                     ["切换标签", "⌘1–9"],
                     ["设置", "⌘,"],
                     ["终端复制粘贴", usesControl ? "Ctrl+Shift+C / V" : "⌘C / ⌘V"],
                   ].map(([label, key]) => (
                     <div key={label}>
                       <span>{tr(label)}</span>
-                      <kbd>{shortcut(key)}</kbd>
+                      <kbd dir="ltr">{shortcut(key).split("+").map((part, i) => (
+                        <React.Fragment key={i}>{i > 0 && <>+<wbr /></>}{part}</React.Fragment>
+                      ))}</kbd>
                     </div>
                   ))}
                 </div>
-              </>
+              </div>
             )}
             {section === "project" && (
               <>
@@ -875,6 +980,7 @@ export function SettingsPanel({
                     </div>
                     <FolderOpen size={18} className="settings-row-icon" />
                   </div>
+                  {status.local_vm_storage && <AppClones />}
                 </div>
                 {localMacVM && <AgentAwakeSettings />}
                 {status.local_vm_storage && !isRemoteClient() && <EnvironmentStorage status={status} onConfirm={onConfirm} />}
@@ -885,10 +991,18 @@ export function SettingsPanel({
                     key={getClientContext().connection_id}
                     status={status}
                     onConfirm={onConfirm}
-                    onOpenProxy={() => setSection("network")}
+                    onOpenProxy={() => switchSection("network")}
                   />
                 )}
-                {!status.storage_recovery?.required && <ResourceSettings status={status} onConfirm={onConfirm} onDirtyChange={setResourceDirty} />}
+                {!status.storage_recovery?.required && (
+                  <ResourceSettings
+                    status={status}
+                    onConfirm={onConfirm}
+                    onDirtyChange={setResourceDirty}
+                    saving={savingResources}
+                    onSavingChange={setSavingResources}
+                  />
+                )}
                 <DiagnosticSettings />
                 {status.can_restore && (
                   <button
@@ -898,16 +1012,13 @@ export function SettingsPanel({
                       if (
                         await onConfirm({
                           title: "恢复上一份配置？",
-                          body: "会停止当前环境并恢复上次应用前的设置。已经结束的终端进程无法恢复。",
+                          body: changed || hasSeparateDraft
+                            ? "将停止当前环境并恢复上次应用前的设置。恢复成功后，尚未保存的修改会丢失。已结束的终端进程无法恢复。"
+                            : "会停止当前环境并恢复上次应用前的设置。已经结束的终端进程无法恢复。",
                           confirm: "恢复并重启",
                         })
                       ) {
-                        try {
-                          const result = await api("/restore", {});
-                          setJobId(result.id);
-                        } catch (e) {
-                          setError(e.message);
-                        }
+                        await submitJob("/restore", {});
                       }
                     }}
                   >
@@ -925,7 +1036,8 @@ export function SettingsPanel({
                 <button
                   className="text-button"
                   disabled={busy}
-                  onClick={() => {
+                  onClick={async () => {
+                    if (!(await switchSection("region"))) return;
                     setDraft((previous) => ({
                       ...previous,
                       auto_timezone: false,
@@ -933,7 +1045,6 @@ export function SettingsPanel({
                     }));
                     setProbeFailed(false);
                     setError("");
-                    setSection("region");
                   }}
                 >
                   {tr("手动设置时区和语言")}
@@ -957,7 +1068,7 @@ export function SettingsPanel({
           <footer className="settings-footer">
             <span className="save-note">
               {status.job?.running
-                ? status.job.message
+                ? localizeBackendMessage(status.job.message, tr)
                 : proxyDirty
                   ? tr("代理修改待应用，请点击「应用代理」")
                   : environmentChanged && status.vm_running

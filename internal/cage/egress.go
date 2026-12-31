@@ -35,13 +35,16 @@ type Egress struct {
 	// does not cost every query a timeout. dnsPrimaryRetry (Unix nanoseconds)
 	// is when one query next tries the primary endpoint first again, so a
 	// single transient failure does not leave every later query on a backup.
-	dnsPreferred     atomic.Int32
-	dnsPrimaryRetry  atomic.Int64
-	clientMu         sync.Mutex
-	client           *http.Client
-	public           netguard.Policy
-	connect          proxy.ContextDialer
-	splitClientHello bool
+	dnsPreferred             atomic.Int32
+	dnsPrimaryRetry          atomic.Int64
+	clientMu                 sync.Mutex
+	client                   *http.Client
+	backups                  map[int]*http.Client
+	flights                  dnsFlights
+	public                   netguard.Policy
+	connect                  proxy.ContextDialer
+	splitClientHello         bool
+	blockThirdPartyTelemetry bool
 }
 
 // The SOCKS handshake runs on our socket so TCP half-close remains available
@@ -120,15 +123,24 @@ func NewEgress(c Config) (*Egress, error) {
 	}
 	u, _ := url.Parse(c.ProxyURL)
 	e := &Egress{
-		upstream:         u,
-		dnsURLs:          c.DNSEndpoints(),
-		connect:          &net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second},
-		splitClientHello: c.TLSClientHelloSplit,
+		upstream:                 u,
+		dnsURLs:                  c.DNSEndpoints(),
+		connect:                  &net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second},
+		splitClientHello:         c.TLSClientHelloSplit,
+		blockThirdPartyTelemetry: c.BlockThirdPartyTelemetry,
 	}
 	e.client = &http.Client{
 		Timeout: 20 * time.Second,
 		Transport: &http.Transport{
 			DialContext: e.DialContext, ForceAttemptHTTP2: true,
+			// Bound cold DoH bursts, but let a second tunnel make progress
+			// when the first stalls. HTTP/2 can serve the entire burst on
+			// either one. Unused dials outlive requests and never become
+			// idle if the resolver stops answering during TLS.
+			MaxConnsPerHost: 2, TLSHandshakeTimeout: dnsAttemptTimeout,
+			// Queue excess streams on the healthy session instead of
+			// redialing while the peer's HTTP/2 settings are in flight.
+			HTTP2:           &http.HTTP2Config{StrictMaxConcurrentRequests: true},
 			IdleConnTimeout: 90 * time.Second,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("DNS redirect refused") },
@@ -136,25 +148,55 @@ func NewEgress(c Config) (*Egress, error) {
 	return e, nil
 }
 
-func (e *Egress) dnsClient() *http.Client {
+func (e *Egress) dnsClient() *http.Client { return e.endpointClient(0) }
+
+func (e *Egress) closeIdleDNSConnections() {
 	e.clientMu.Lock()
-	defer e.clientMu.Unlock()
-	return e.client
+	clients := []*http.Client{e.client}
+	for _, c := range e.backups {
+		clients = append(clients, c)
+	}
+	e.clientMu.Unlock()
+	for _, c := range clients {
+		c.CloseIdleConnections()
+	}
 }
 
-// CloseIdleConnections cannot retire a busy HTTP/2 tunnel. Replace its pool
-// once, without interrupting other streams or letting a late timeout discard
-// the replacement. Clone preserves the gate/account dialer and TLS settings.
-func (e *Egress) retireDNSClient(client *http.Client) {
+// Clone lazily: the gate or account installs its guarded dialer after NewEgress.
+func cloneDNSClient(c *http.Client) *http.Client {
+	next := *c
+	next.Transport = c.Transport.(*http.Transport).Clone()
+	return &next
+}
+
+func (e *Egress) endpointClient(index int) *http.Client {
 	e.clientMu.Lock()
 	defer e.clientMu.Unlock()
-	if e.client == client {
-		tr := client.Transport.(*http.Transport)
-		if !tr.DisableKeepAlives {
-			next := *client
-			next.Transport = tr.Clone()
-			e.client = &next
+	if index == 0 {
+		return e.client
+	}
+	if e.backups == nil {
+		e.backups = make(map[int]*http.Client)
+	}
+	if e.backups[index] == nil {
+		e.backups[index] = cloneDNSClient(e.client)
+	}
+	return e.backups[index]
+}
+
+// Retire only the stalled endpoint and never discard a newer generation.
+func (e *Egress) retireDNSClient(index int, client *http.Client) {
+	e.clientMu.Lock()
+	defer e.clientMu.Unlock()
+	if client.Transport.(*http.Transport).DisableKeepAlives {
+		return
+	}
+	if index == 0 {
+		if e.client == client {
+			e.client = cloneDNSClient(client)
 		}
+	} else if e.backups[index] == client {
+		delete(e.backups, index)
 	}
 }
 
@@ -200,6 +242,23 @@ func proxyConnectionError(ctx context.Context, action string, err error) error {
 	return usererror.Wrap(action, err, "请检查代理；请求不会改为直连。")
 }
 
+// These replies reject the proxy tunnel itself. Trying another destination
+// through the same proxy cannot correct credentials or lift its rate limit.
+var (
+	errSOCKSAuth    = errors.New("SOCKS5 代理拒绝了认证，请核对代理账号和密码")
+	errProxyAuth    = errors.New("代理拒绝了认证（HTTP 407），请核对代理账号和密码")
+	errProxyLimited = errors.New("代理限制了连接请求（HTTP 429），请稍后重试并核对代理配额")
+)
+
+func proxyDenial(err error) error {
+	for _, cause := range []error{errSOCKSAuth, errProxyAuth, errProxyLimited} {
+		if errors.Is(err, cause) {
+			return cause
+		}
+	}
+	return nil
+}
+
 // DialContext is used for all guest TCP connections and DoH. DNS names are
 // passed to the proxy without resolving them on the host.
 func (e *Egress) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -228,6 +287,13 @@ func (e *Egress) DialContext(ctx context.Context, network, addr string) (net.Con
 		}
 		if _, err := handshake.DialWithConn(ctx, c, "tcp", addr); err != nil {
 			_ = c.Close()
+			// x/net/socks wraps its unexported negotiation errors in net.OpError.
+			if op, ok := errors.AsType[*net.OpError](err); ok && ctx.Err() == nil {
+				switch op.Err.Error() {
+				case "no acceptable authentication methods", "username/password authentication failed":
+					return nil, errSOCKSAuth
+				}
+			}
 			return nil, proxyConnectionError(ctx, "连接指定 SOCKS5 代理", err)
 		}
 		return e.wrapConn(c), nil
@@ -270,7 +336,13 @@ func (e *Egress) DialContext(ctx context.Context, network, addr string) (net.Con
 	if err != nil {
 		return nil, proxyConnectionError(ctx, "读取代理 CONNECT 响应", err)
 	}
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusProxyAuthRequired:
+		return nil, errProxyAuth
+	case http.StatusTooManyRequests:
+		return nil, errProxyLimited
+	default:
 		return nil, fmt.Errorf("代理拒绝 CONNECT 请求（HTTP %d）；请求不会改为直连", resp.StatusCode)
 	}
 	conn.SetDeadline(time.Time{})
@@ -285,8 +357,35 @@ func (e *Egress) ExchangeDNS(ctx context.Context, q *dns.Msg) (*dns.Msg, error) 
 	return r, err
 }
 
-// Only an upstream exchange supplies evidence about the DoH transport.
-func (e *Egress) resolveDNS(ctx context.Context, q *dns.Msg) (reply *dns.Msg, upstream bool, err error) {
+// isFirstPartyAnthropicDomain hard-allowlists first-party Anthropic/Claude domains
+// so optional third-party telemetry blocking can never interfere with core service.
+func isFirstPartyAnthropicDomain(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	for _, domain := range []string{"anthropic.com", "claude.ai", "claude.com"} {
+		if h == domain || strings.HasSuffix(h, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// isThirdPartyTelemetryDomain matches only pure third-party telemetry/crash
+// collectors (Datadog, Sentry, Segment). First-party domains are never matched.
+func isThirdPartyTelemetryDomain(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" || isFirstPartyAnthropicDomain(h) {
+		return false
+	}
+	for _, domain := range []string{"datadoghq.com", "datadoghq.eu", "sentry.io", "segment.io"} {
+		if h == domain || strings.HasSuffix(h, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// A zero start means there is no upstream observation to apply.
+func (e *Egress) resolveDNS(ctx context.Context, q *dns.Msg) (reply *dns.Msg, started time.Time, err error) {
 	for _, question := range q.Question {
 		// The initial exit policy monitors IPv4. Do not offer an unmeasured
 		// guest IPv6 route; literal IPv6 destinations are denied by Allows too.
@@ -294,14 +393,20 @@ func (e *Egress) resolveDNS(ctx context.Context, q *dns.Msg) (reply *dns.Msg, up
 			r := new(dns.Msg)
 			r.SetReply(q)
 			r.RecursionAvailable = true
-			return r, false, nil
+			return r, time.Time{}, nil
 		}
 		n := strings.ToLower(strings.TrimSuffix(question.Name, "."))
 		if n == "localhost" || strings.HasSuffix(n, ".localhost") || strings.HasSuffix(n, ".internal") || strings.HasSuffix(n, ".local") {
 			r := new(dns.Msg)
 			r.SetRcode(q, dns.RcodeNameError)
 			r.RecursionAvailable = true
-			return r, false, nil
+			return r, time.Time{}, nil
+		}
+		if e.blockThirdPartyTelemetry && isThirdPartyTelemetryDomain(n) {
+			r := new(dns.Msg)
+			r.SetRcode(q, dns.RcodeNameError)
+			r.RecursionAvailable = true
+			return r, time.Time{}, nil
 		}
 	}
 	// RFC 8484 section 4.1: DoH requests should carry ID 0 on the wire while
@@ -310,10 +415,16 @@ func (e *Egress) resolveDNS(ctx context.Context, q *dns.Msg) (reply *dns.Msg, up
 	reqMsg.Id = 0
 	wire, err := reqMsg.Pack()
 	if err != nil {
-		return nil, false, err
+		return nil, time.Time{}, err
 	}
+	if auth, ok := ctx.Value(nodeDNSKey{}).(nodeDNSAuthorization); ok {
+		return e.flights.lookup(ctx, dnsFlightKey{auth, string(wire)}, q.Id, func(shared context.Context) (*dns.Msg, error) {
+			return e.exchangeDNSWire(shared, 0, wire)
+		})
+	}
+	started = time.Now()
 	reply, err = e.exchangeDNSWire(ctx, q.Id, wire)
-	return reply, true, err
+	return reply, started, err
 }
 
 func (e *Egress) exchangeDNSWire(ctx context.Context, id uint16, wire []byte) (*dns.Msg, error) {
@@ -357,14 +468,19 @@ func (e *Egress) exchangeDNSWire(ctx context.Context, id uint16, wire []byte) (*
 		// endpoint, so another untried endpoint follows this one.
 		failover := attempt+1 < len(endpoints)
 		attemptCtx, done := dnsAttemptContext(ctx, attempt, failover)
-		client := e.dnsClient()
+		client := e.endpointClient(index)
 		answer, retry, reason, attemptErr := exchangeDNSOnce(attemptCtx, client, endpoints[index], id, wire)
+		if denial := proxyDenial(attemptErr); denial != nil {
+			done()
+			e.logDNSFailure(reason, denial)
+			return nil, denial
+		}
 		timedOut := retry && attemptCtx.Err() != nil && ctx.Err() == nil
 		if timedOut {
-			e.retireDNSClient(client)
+			e.retireDNSClient(index, client)
 		}
 		done()
-		if retry || client != e.dnsClient() {
+		if retry || client != e.endpointClient(index) {
 			client.CloseIdleConnections()
 		}
 		if attemptErr == nil {
@@ -460,6 +576,9 @@ func exchangeDNSOnce(ctx context.Context, client *http.Client, endpoint string, 
 	req.Header.Set("Accept", "application/dns-message")
 	resp, err := client.Do(req)
 	if err != nil {
+		if denial := proxyDenial(err); denial != nil {
+			return nil, false, "proxy_denied", denial
+		}
 		return nil, true, classifyDNSTransportError(err), errors.New("cage DNS upstream unavailable; check the configured DoH endpoint through the selected proxy")
 	}
 	defer resp.Body.Close()

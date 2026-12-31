@@ -25,6 +25,156 @@ FIRST = "1" * 24
 SECOND = "2" * 24
 
 
+class AccountPreferences(unittest.TestCase):
+    def test_browser_follows_language_changes_and_preserves_personal_settings(self):
+        prepare = runpy.run_path(str(source.with_name("desktop-auth-browser.py")))["prepare_profile"]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, BROWSER_LANG="en-US"):
+            profile = Path(tmp)
+            startup = profile / "user.js"
+            saved = profile / "prefs.js"
+            prepare(profile)
+            self.assertIn('user_pref("intl.accept_languages", "en-US,en");', startup.read_text())
+            self.assertIn('user_pref("urlclassifier.features.fingerprinting.skipURLs", '
+                          '"https://m.stripe.network/inner.html,https://m.stripe.network/out-*.js");', startup.read_text())
+            saved.write_text('user_pref("intl.accept_languages", "en-US,en");\n'
+                             'user_pref("intl.locale.requested", "en-US");\n')
+            os.environ["BROWSER_LANG"] = "ja-JP"
+            prepare(profile)
+            self.assertIn('user_pref("intl.accept_languages", "ja-JP,ja");', startup.read_text())
+            self.assertIn('user_pref("intl.locale.requested", "ja-JP");', startup.read_text())
+            self.assertNotIn("en-US", startup.read_text())
+
+            saved.write_text('user_pref("intl.accept_languages", "fr-FR,fr");\n')
+            prepare(profile)
+            self.assertNotIn("intl.accept_languages", startup.read_text())
+            self.assertIn("fr-FR,fr", saved.read_text())
+
+    def test_browser_keeps_explicit_exceptions_and_language(self):
+        prepare = runpy.run_path(str(source.with_name("desktop-auth-browser.py")))["prepare_profile"]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, BROWSER_LANG="en-US"):
+            profile = Path(tmp)
+            startup = profile / "user.js"
+            startup.write_text('user_pref("intl.accept_languages", "fr-FR,fr");\n')
+            (profile / "prefs.js").write_text('user_pref("urlclassifier.features.fingerprinting.skipURLs", "https://example.org/*");\n')
+            prepare(profile)
+            self.assertIn("fr-FR,fr", startup.read_text())
+            self.assertEqual(startup.read_text().count("intl.accept_languages"), 1)
+            self.assertNotIn("fingerprinting.skipURLs", startup.read_text())
+
+    def test_phone_desktop_upgrades_single_language_and_refreshes_proxy(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, DISPLAY=":79",
+                                                              XDG_RUNTIME_DIR=tmp, BROWSER_LANG="ja-JP"):
+            root = Path(tmp)
+            profile = root / "LoginProfile/firefox"
+            profile.mkdir(parents=True)
+            startup = profile / "user.js"
+            startup.write_text('user_pref("network.proxy.type", 1);\n'
+                               'user_pref("network.proxy.socks", "127.0.0.1");\n'
+                               'user_pref("network.proxy.socks_port", 19001);\n'
+                               'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+                               'user_pref("intl.accept_languages", "en-US");\n')
+            (root / "proxy").write_text("19002")
+            script = root / "phone-desktop/xdg-open"
+            script.parent.mkdir()
+            script.write_text((source.parent / "phone-desktop/xdg-open").read_text().replace("/run/phone-desktop", tmp))
+            shutil.copy(source.with_name("firefox-profile.py"), root)
+            with patch.object(sys, "argv", [str(script), "https://claude.ai/login"]), \
+                    patch("os.execv", side_effect=SystemExit(0)) as launch, self.assertRaises(SystemExit) as stop:
+                runpy.run_path(str(script))
+            self.assertEqual(stop.exception.code, 0)
+            self.assertIn(str(profile), launch.call_args.args[1])
+            prefs = startup.read_text()
+            self.assertIn('"ja-JP,ja"', prefs)
+            self.assertIn("https://m.stripe.network/inner.html", prefs)
+            self.assertIn('user_pref("network.proxy.socks_port", 19002);', prefs)
+            self.assertNotIn("19001", prefs)
+            self.assertNotIn("en-US", prefs)
+
+    def test_login_handoff_does_not_depend_on_name_resolution(self):
+        from http.client import HTTPConnection
+        from urllib.parse import urlsplit
+        opener = runpy.run_path(str(source.with_name("desktop-auth-browser.py")))
+        target = "https://example.test/authorize?state=private-value&redirect_uri=http%3A%2F%2Flocalhost"
+        with patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse lookup")):
+            local = urlsplit(opener["handoff"](target))
+            self.assertEqual(local.hostname, "127.0.0.1")
+            self.assertNotIn("private-value", local.geturl())
+            for path, status in [("/wrong", 404), (local.path, 302)]:
+                with contextlib.closing(HTTPConnection(local.hostname, local.port, timeout=3)) as client:
+                    client.request("GET", path)
+                    with client.getresponse() as response:
+                        self.assertEqual(response.status, status)
+                        self.assertEqual(response.getheader("Location"), target if status == 302 else None)
+                        if status == 302:
+                            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                            self.assertEqual(response.getheader("Referrer-Policy"), "no-referrer")
+
+    def test_native_upgrade_restores_tabs_without_replacing_personal_files(self):
+        opener = runpy.run_path(str(source.with_name("desktop-auth-browser.py")))
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            sheet = profile / "chrome/userChrome.css"
+            sheet.parent.mkdir()
+            custom = "#nav-bar { color: blue; }\n"
+            sheet.write_text(custom + "#TabsToolbar, #nav-bar, #PersonalToolbar { visibility: collapse !important; }\n")
+            for name in ("cookies.sqlite", "places.sqlite", "sessionstore.jsonlz4"):
+                (profile / name).write_bytes(b"previous data")
+            for _ in range(2):
+                opener["prepare_profile"](profile)
+                self.assertEqual(sheet.read_text(), custom)
+                for name in ("cookies.sqlite", "places.sqlite", "sessionstore.jsonlz4"):
+                    self.assertEqual((profile / name).read_bytes(), b"previous data")
+
+    @patch.dict(os.environ, BROWSER_LANG="en-US")
+    def test_browser_upgrade_removes_only_previous_preferences(self):
+        opener = runpy.run_path(str(source.with_name("desktop-auth-browser.py")))
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            startup = profile / "user.js"
+            saved = profile / "prefs.js"
+            personal = '// keep\nuser_pref("browser.zoom.siteSpecific", false);\n'
+            old = ('user_pref("intl.accept_languages", "ja-JP,ja");\n'
+                   'user_pref("intl.locale.requested", "ja-JP");\n'
+                   'user_pref("browser.startup.page", 0);\n'
+                   'user_pref("network.trr.mode", 5);\n'
+                   'user_pref("network.http.http3.enable", false);\n'
+                   'user_pref("media.peerconnection.enabled", false);\n'
+                   'user_pref("extensions.startupScanScopes", 8);\n'
+                   'user_pref("extensions.enabledScopes", 13);\n')
+            startup.write_text(personal + old)
+            saved.write_text(personal + old + 'user_pref("remote.prefs.recommended.applied", true);\n'
+                             'user_pref("extensions.autoDisableScopes", 0);\n'
+                             'user_pref("browser.safebrowsing.phishing.enabled", false);\n'
+                             'user_pref("dom.max_script_run_time", 20);\n')
+            opener["prepare_profile"](profile)
+            expected = (personal +
+                        'user_pref("browser.sessionstore.resume_from_crash", false);\n')
+            self.assertTrue(startup.read_text().startswith(expected))
+            self.assertNotIn("ja-JP", startup.read_text())
+            self.assertIn('"en-US,en"', startup.read_text())
+            self.assertFalse(set(old.splitlines()) & set(startup.read_text().splitlines()))
+            expected = startup.read_text()
+            self.assertEqual(saved.read_text(), personal + 'user_pref("dom.max_script_run_time", 20);\n')
+            custom = 'user_pref("network.trr.mode", 5);\nuser_pref("signon.rememberSignons", false);\n'
+            saved.write_text(custom)
+            opener["prepare_profile"](profile)
+            self.assertEqual(startup.read_text(), expected)
+            self.assertEqual(saved.read_text(), custom)
+
+    def test_browser_keeps_explicit_session_restore_preferences(self):
+        opener = runpy.run_path(str(source.with_name("desktop-auth-browser.py")))
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            preferences = ('user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);\n'
+                           'user_pref("browser.startup.page", 3);\n'
+                           'user_pref("browser.sessionstore.resume_from_crash", true);\n')
+            (profile / "user.js").write_text(preferences)
+            opener["prepare_profile"](profile)
+            result = (profile / "user.js").read_text()
+            self.assertTrue(result.startswith(preferences))
+            self.assertEqual(result.count("browser.sessionstore.resume_from_crash"), 1)
+
+
 class ClaudeAccountTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -96,6 +246,26 @@ printf '%s\\n' "$@"
         self.assertEqual(json.loads(self.run_helper("quotas", FIRST).stdout)[FIRST]["five_hour"], window)
         self.assertNotEqual(self.run_helper("run", FIRST, env=other_env, check=False).returncode, 0)
         self.assertNotEqual(self.run_helper("quotas", "../outside", check=False).returncode, 0)
+
+    def test_rebind_keeps_history_and_separates_private_grants(self):
+        _, base, credential, _ = self.recovery_profiles()
+        original = {"claudeAiOauth": {"accessToken": "new-login"}, "mcpOAuth": {"service": "private-grant"}}
+        credential.write_text(json.dumps(original))
+        history = credential.parent / "history.jsonl"
+        history.write_text("old session")
+        wrong = self.run_helper("rebind-login", SECOND, "0" * 64, check=False)
+        self.assertEqual(json.loads(credential.read_text()), original)
+        self.assertFalse(json.loads(wrong.stdout)["logged_in"])
+        for _ in range(2):
+            result = self.run_helper("rebind-login", SECOND, self.subject)
+            self.assertEqual(json.loads(result.stdout)["email"], self.email)
+            self.assertNotIn("private-grant", result.stdout + result.stderr)
+            self.assertNotIn("new-login", result.stdout + result.stderr)
+        self.assertEqual(json.loads(credential.read_text()), {"claudeAiOauth": original["claudeAiOauth"]})
+        self.assertEqual(history.read_text(), "old session")
+        backups = list(base.glob("private-grants-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(json.loads(backups[0].read_text()), {"mcpOAuth": original["mcpOAuth"]})
 
     def recovery_profiles(self):
         with patch.dict(os.environ, self.env):
@@ -904,10 +1074,24 @@ printf '%s\\n' "$@"
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             path = Path(tmp)
             opener = path / "open.py"
+            shutil.copy(source.with_name("firefox-profile.py"), path)
             code = source.with_name("desktop-auth-browser.py").read_text()
+            code = code.replace('"firefox-esr"', repr(str(path / "firefox-esr")))
             opener.write_text(code.replace('Path("/run", "desktop-"', 'Path(' + repr(tmp) + ', "desktop-"'))
             fake = path / "firefox-esr"
-            fake.write_text('#!/bin/sh\nfor arg; do last=$arg; done\necho "$last" >> "$HOME/visited"\n')
+            fake.write_text("#!" + sys.executable + "\n" + """import http.client, sys
+from urllib.parse import urlsplit
+from pathlib import Path
+url = sys.argv[-1]
+assert "state=" not in url
+if url.startswith("http://"):
+    parts = urlsplit(url)
+    client = http.client.HTTPConnection(parts.hostname, parts.port)
+    client.request("GET", parts.path)
+    url = client.getresponse().getheader("Location")
+with (Path.home() / "visited").open("a") as f:
+    print(url, file=f)
+""")
             fake.chmod(0o700)
             runtime = path / ("desktop-" + FIRST)
             runtime.mkdir()
@@ -967,6 +1151,38 @@ printf '%s\\n' "$@"
             with self.assertRaises(SystemExit):
                 opener["account_opener"]([FIRST, "/project/example.txt"])
             execute.assert_called_once_with("/usr/local/bin/xdg-open", ["/usr/local/bin/xdg-open", "/project/example.txt"])
+
+    @unittest.skipIf(os.name == "nt", "The Debian launcher uses bash and POSIX paths")
+    def test_interactive_login_stops_waiting_on_this_browser_start_failure(self):
+        opener = runpy.run_path(str(source.with_name("desktop-auth-browser.py")))
+        fn = opener["account_opener"]
+        launcher = (source.parent.parent / "workbench/linux-account-desktop.sh").read_text()
+        # Run the actual launcher and failure cleanup, substituting only system services.
+        launcher = launcher.replace(". /usr/local/lib/desktop-start.sh", "desktop_start() { return 1; }")
+        launcher = "systemctl() { return 1; }; sudo() { :; }; flock() { :; }\n" + launcher
+
+        def fail_start(account):
+            result = subprocess.run(["bash", "-c", launcher, "--", account, "default", "shared", "persistent", "browser"],
+                                    env=self.env, capture_output=True, text=True, timeout=3)
+            self.assertEqual(result.returncode, 1, result.stderr)
+
+        with patch.dict(os.environ, self.env):
+            fail_start(FIRST)  # A previous failure must not reject a retry.
+            waits = []
+
+            def wait(_):
+                waits.append(True)
+                if len(waits) == 1:
+                    fail_start(SECOND)
+                elif len(waits) == 2:
+                    fail_start(FIRST)
+                else:
+                    self.fail("login still waiting after Firefox failed to start")
+
+            with patch.dict(fn.__globals__, {"request_workbench": lambda *args: True}), \
+                    patch.object(time, "sleep", wait):
+                self.assertEqual(fn([FIRST, "https://claude.ai/login?state=private"]), 1)
+            self.assertEqual(len(waits), 2)
 
     def test_interactive_login_requests_only_the_matching_display_when_closed(self):
         opener = runpy.run_path(str(source.with_name("desktop-auth-browser.py")))
@@ -1069,6 +1285,38 @@ else:
         calls.write_text("")
         self.assertEqual(query([weekly])["usage_status"], "identity_changed")
         self.assertEqual(calls.read_text().splitlines(), ["auth"])
+
+    def test_active_usage_can_correct_an_earlier_weekly_reset(self):
+        self.install_usage_fixture()
+        now = int(time.time())
+        old_week = {"used_percentage": 13, "resets_at": now + 5 * 86400, "observed_at": now - 86400}
+        with patch.dict(os.environ, self.env):
+            base = helper.profile(FIRST)
+            base.mkdir(parents=True)
+            (base / "quota.json").write_text(json.dumps({
+                "identity": self.subject, "observed_at": now - 86400, "seven_day": old_week,
+            }))
+        reset = old_week["resets_at"] - 3600
+        # A redraw from a different terminal is not proof that the reset moved.
+        self.run_helper("statusline", FIRST, data={"rate_limits": {
+            "seven_day": {"used_percentage": 42, "resets_at": reset},
+        }})
+        self.assertEqual(helper.read_quota(base)["seven_day"], old_week)
+        rows = [
+            {"kind": "weekly_all", "percent": 42, "resets_at": datetime.fromtimestamp(reset, timezone.utc).isoformat()},
+            {"kind": "session", "percent": 100, "resets_at": None},
+        ]
+        result = json.loads(self.run_helper("usage", FIRST, self.subject, env={**self.env, "ROWS": json.dumps(rows)}).stdout)
+        self.assertEqual(result["usage_status"], "reported")
+        self.assertEqual(result["quota"]["five_hour"]["used_percentage"], 100)
+        week = result["quota"]["seven_day"]
+        self.assertEqual((week["used_percentage"], week["resets_at"]), (42, reset))
+        self.assertGreaterEqual(week["observed_at"], now)
+        self.assertEqual(helper.read_quota(base)["seven_day"], week)
+        # A query that started before this reading must not undo it.
+        helper.save_usage(base, {"rate_limits": {"seven_day": old_week}}, self.subject,
+                          lambda: self.subject, query_started=now - 1)
+        self.assertEqual(helper.read_quota(base)["seven_day"], week)
 
     def test_legacy_control_windows_and_row_fallback(self):
         self.install_usage_fixture()

@@ -53,16 +53,13 @@ type RemoteEntry struct {
 	Capabilities map[string]bool `json:"capabilities"`
 }
 
-func (s *Server) remoteManifest(w http.ResponseWriter, r *http.Request) {
-	kind := "lima"
-	if _, err := os.Stat(filepath.Join(s.profile, "container.json")); err == nil {
-		kind = "container"
-	}
-	jsonReply(w, RemoteEntry{APIProtocol: remoteAPIProtocol, InstanceID: s.instanceID,
-		Version: version.Version, Platform: runtime.GOOS, Runtime: kind, Origin: s.origin,
+func newRemoteEntry(instanceID, platform, kind, origin string) RemoteEntry {
+	return RemoteEntry{APIProtocol: remoteAPIProtocol, InstanceID: instanceID,
+		Version: version.Version, Platform: platform, Runtime: kind, Origin: origin,
 		Capabilities: map[string]bool{
 			"projects_browse":      true,
-			"client_project_share": runtime.GOOS == "linux" && kind == "container",
+			"client_project_share": platform == "linux" && kind == "container",
+			"ssh_import":           true,
 			"remote_plugins":       true,
 			"remote_approvals":     true,
 			"client_plugin_bridge": true,
@@ -71,7 +68,15 @@ func (s *Server) remoteManifest(w http.ResponseWriter, r *http.Request) {
 			"desktop":              true,
 			"audio":                true,
 			"audio_input":          true,
-		}})
+		}}
+}
+
+func (s *Server) remoteManifest(w http.ResponseWriter, r *http.Request) {
+	kind := "lima"
+	if _, err := os.Stat(filepath.Join(s.profile, "container.json")); err == nil {
+		kind = "container"
+	}
+	jsonReply(w, newRemoteEntry(s.instanceID, runtime.GOOS, kind, s.origin))
 }
 
 // ServerEntry is used only over an authenticated SSH command channel. It
@@ -84,6 +89,9 @@ func ServerEntry(configPath string) (RemoteEntry, error) {
 		return result, errors.New("云端 Cage 服务尚未运行或无法认证，请检查服务状态")
 	}
 	defer c.Close()
+	if !desktopclient.SameControllerConfig(c.Launch.ConfigPath, configPath) {
+		return result, errors.New("后台使用了同一目录下的其他配置文件，请核对配置路径")
+	}
 	entry, err := url.Parse(c.Launch.URL)
 	if err != nil {
 		return result, err

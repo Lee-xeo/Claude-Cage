@@ -377,22 +377,88 @@ def enter_desktop_mount_namespace(instance):
     return pid
 
 
+def join_network(descriptor):
+    """Enter a desktop's network namespace; False when that is not permitted."""
+    if descriptor is None:
+        return False
+    try:
+        os.setns(descriptor, 0)
+    except PermissionError:
+        return False
+    return True
+
+
+def local_display_reachable(pid, name, joined_network, joined_mount):
+    """Tell whether this display number names the desktop's own X server here.
+    Another network or /tmp can have a different server with the same number."""
+    def shared(kind):
+        return os.path.samefile('/proc/' + str(pid) + '/ns/' + kind, '/proc/self/ns/' + kind)
+    if not joined_network and not shared('net'):
+        return False
+    if joined_mount:
+        return True
+    # Without the abstract socket, X clients fall back to the one in /tmp.
+    address = '@/tmp/.X11-unix/X' + name[1:]
+    with open('/proc/self/net/unix', errors='replace') as sockets:
+        if any(line.split()[-1:] == [address] for line in sockets):
+            return True
+    return shared('mnt')
+
+
+def probe_desktop_display(pid, name, user, net_fd, joined_mount):
+    """Return whether the worker has to enter net_fd to reach the display, or
+    False when it already shares that network. Fail if neither is certain."""
+    import multiprocessing
+    import pwd
+    account = pwd.getpwnam(user)
+    def probe():
+        joined = join_network(net_fd)
+        # A process may compare the namespaces of its own user's processes
+        # without CAP_SYS_PTRACE, which root in a rootless container lacks.
+        os.initgroups(account.pw_name, account.pw_gid)
+        os.setgid(account.pw_gid)
+        os.setuid(account.pw_uid)
+        if not local_display_reachable(pid, name, joined, joined_mount):
+            sys.exit(1)
+        sys.exit(0 if joined else 3)
+    process = multiprocessing.get_context('fork').Process(target=probe)
+    process.start()
+    process.join(timeout=5)
+    if process.is_alive():
+        process.kill(); process.join()
+    if process.exitcode not in (0, 3):
+        raise PermissionError('Desktop display cannot be verified without its namespaces')
+    return process.exitcode == 0
+
+
 def bridge_desktop(instance):
     display, authority = desktop_display(instance)
     # Join the instance's PrivateTmp mount namespace in the parent so file
     # imports, exports, and CacheRegistry receipts stay isolated per instance
     # while remaining visible to the X11 worker and Claude Desktop.
-    pid = enter_desktop_mount_namespace(instance)
-    net_fd = os.open('/proc/' + str(pid) + '/ns/net', os.O_RDONLY)
+    # Rootless containers may not permit this. Paths and receipts would then
+    # belong to the shared /tmp, so only text and images are synchronized.
+    files = True
     try:
+        pid = enter_desktop_mount_namespace(instance)
+    except PermissionError:
+        files = False
+        pid = desktop_pid(instance)
+    try:
+        net_fd = os.open('/proc/' + str(pid) + '/ns/net', os.O_RDONLY)
+    except PermissionError:
+        net_fd = None
+    try:
+        scoped = probe_desktop_display(pid, display, 'cage', net_fd, files)
         bridge(displays=((display, 'cage'),), authorities={display: authority},
-               namespace_fds=(net_fd,),
-               display_exists=lambda _name: Path('/proc/' + str(pid)).is_dir())
+               namespace_fds=(net_fd,) if scoped else (),
+               display_exists=lambda _name: Path('/proc/' + str(pid)).is_dir(), files=files)
     finally:
-        os.close(net_fd)
+        if net_fd is not None:
+            os.close(net_fd)
 
 
-def clipboard_worker(name, connection, authority=None):
+def clipboard_worker(name, connection, authority=None, files=True):
     os.environ['NO_AT_BRIDGE'] = '1'
     os.environ['DISPLAY'] = name
     if authority:
@@ -543,6 +609,11 @@ def clipboard_worker(name, connection, authority=None):
         def selected_files(uris):
             if not valid():
                 return
+            if not files:
+                # Do not publish the text form of a file selection either.
+                if not uris:
+                    clipboard.request_targets(targets_ready, None)
+                return
             if uris:
                 try:
                     paths = file_paths(uris)
@@ -584,7 +655,7 @@ def clipboard_worker(name, connection, authority=None):
                     pass
                 elif 'png' in payload and len(base64.b64decode(payload['png'], validate=True)) <= IMAGE_LIMIT:
                     pass
-                elif 'files' in payload:
+                elif files and 'files' in payload:
                     payload = {'files': file_paths([Path(path).as_uri() for path in payload['files']])}
                 else:
                     raise ValueError('Invalid clipboard payload')
@@ -623,9 +694,10 @@ def bridge_wait_timeout(worker_count, total_displays, cleanup_ready, cache_retry
 
 def bridge(displays=((':77', 'cage-browser'), (':78', 'cage')), stdin_fd=None, stdout=None,
            registry=None, spawn_worker=None, display_exists=None, materialize=materialize_guest_files,
-           authorities=None, namespace_fds=()):
+           authorities=None, namespace_fds=(), files=True):
     # GTK's providers use a default display. Keep one small worker per X11
     # session, under that application's UID, and merge only clipboard events.
+    # Without files, never touch the registry: it is another desktop's.
     import multiprocessing
     import pwd
     import selectors
@@ -637,14 +709,15 @@ def bridge(displays=((':77', 'cage-browser'), (':78', 'cage')), stdin_fd=None, s
     internal_serial = 0
     session = str(uuid.uuid4())
     announced = None
-    registry = registry or CacheRegistry()
-    registry.begin_session(session)
+    if files:
+        registry = registry or CacheRegistry()
+        registry.begin_session(session)
     stdin_fd = sys.stdin.fileno() if stdin_fd is None else stdin_fd
     stdout = sys.stdout if stdout is None else stdout
     display_exists = display_exists or (lambda name: Path('/tmp/.X11-unix/X' + name[1:]).exists())
     current_files = {}
     next_cache_check = 0.0
-    cleanup_needed = True
+    cleanup_needed = files
     cache_retry = False
     def emit(value):
         print(json.dumps(value), file=stdout, flush=True)
@@ -663,7 +736,7 @@ def bridge(displays=((':77', 'cage-browser'), (':78', 'cage')), stdin_fd=None, s
         os.setgid(gid)
         os.setuid(uid)
         os.environ['HOME'] = home
-        clipboard_worker(name, connection, (authorities or {}).get(name))
+        clipboard_worker(name, connection, (authorities or {}).get(name), files)
     context = None if spawn_worker is not None else multiprocessing.get_context('fork')
     if spawn_worker is None:
         def spawn_worker(name, user):
@@ -707,7 +780,8 @@ def bridge(displays=((':77', 'cage-browser'), (':78', 'cage')), stdin_fd=None, s
         available = bool(workers)
         if available != announced:
             emit({'hello': {'version': 1, 'os': 'linux', 'session': session,
-                  'formats': ['text', 'png', 'files'], 'available': available, 'file_release': True}})
+                  'formats': ['text', 'png', 'files'] if files else ['text', 'png'],
+                  'available': available, 'file_release': files}})
             announced = available
     try:
         running = True
@@ -740,6 +814,10 @@ def bridge(displays=((':77', 'cage-browser'), (':78', 'cage')), stdin_fd=None, s
                 if message is None:
                     running = False
                     break
+                if not files and ('files' in message or 'release' in message):
+                    if 'files' in message:
+                        emit({'error': '剪贴板内容无法共享。'})
+                    continue
                 if 'release' in message:
                     registry.retire(message['release'])
                     cleanup_needed = True
@@ -747,7 +825,8 @@ def bridge(displays=((':77', 'cage-browser'), (':78', 'cage')), stdin_fd=None, s
                 serial = message.get('serial', 0)
                 last = {key: value for key, value in message.items() if key in ('text', 'png', 'files')}
                 initialized = True
-                registry.adopt(last.get('files', []), session)
+                if files:
+                    registry.adopt(last.get('files', []), session)
                 pending[serial] = {'targets': set(workers), 'message': None, 'files': last.get('files', [])}
                 for _, connection in workers.values():
                     connection.send({**last, 'serial': serial})
@@ -761,6 +840,8 @@ def bridge(displays=((':77', 'cage-browser'), (':78', 'cage')), stdin_fd=None, s
                     except (EOFError, OSError):
                         remove_worker(name)
                         break
+                    if not files and ('files' in message or 'clipboard_files' in message):
+                        continue
                     if 'clipboard_files' in message:
                         current_files[name] = message['clipboard_files']
                         cleanup_needed = True
@@ -775,7 +856,7 @@ def bridge(displays=((':77', 'cage-browser'), (':78', 'cage')), stdin_fd=None, s
                                     emit({'ack': serial})
                                 elif {key: value for key, value in outgoing.items() if key in ('text','png','files')} == last:
                                     emit(outgoing)
-                                else:
+                                elif files:
                                     registry.retire(outgoing.get('files', []))
                                     cleanup_needed = True
                                 del pending[serial]
@@ -814,12 +895,13 @@ def bridge(displays=((':77', 'cage-browser'), (':78', 'cage')), stdin_fd=None, s
                 next_cache_check = time.monotonic() + 1.0
     finally:
         try:
-            registry.end_session(session)
-            for record in registry.records():
-                if record['session'] == session:
-                    registry.retire(record['paths'])
-            if workers and all(name in current_files for name in workers):
-                registry.collect(referenced_files(), session)
+            if files:
+                registry.end_session(session)
+                for record in registry.records():
+                    if record['session'] == session:
+                        registry.retire(record['paths'])
+                if workers and all(name in current_files for name in workers):
+                    registry.collect(referenced_files(), session)
         except (ValueError, OSError):
             print('Clipboard cache cleanup failed; creation records retained.', file=sys.stderr)
         selector.close()

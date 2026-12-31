@@ -15,6 +15,7 @@ async function settledBox(control) {
   return control.boundingBox();
 }
 const scheduling={mode:"balanced",switch_policy:"ask"};
+let defaultAccount="a";
 let profiles=[{id:"a",label:"账号 A",email:"a@example.invalid",status:"ready",enabled:true},{id:"b",label:"账号 B",email:"b@example.invalid",status:"ready",enabled:true}];
 const sid="12345678-1234-4321-aaaa-123456789abc";
 const session={id:sid,workspace:"/Users/shihao/.claude-cage-workspace",title:"调度验证",terminal_available:true,desktop_terminal_id:"first",can_send:true,revision:1,account_id:"a",account_label:"账号 A",switch_policy:"ask",turns:[]};
@@ -38,19 +39,44 @@ const {browser,page,state,errors}=fixture;
 try{
   await page.route("**/api/claude-accounts*",async route=>{
     const body=route.request().postDataJSON();
+    if(body?.action==="default")defaultAccount=body.id;
     if(body?.action==="scheduling"){
       Object.assign(scheduling,body.scheduling);
       if(body.order)profiles=body.order.map(id=>profiles.find(a=>a.id===id));
     }
     if(body?.action==="update")Object.assign(profiles.find(a=>a.id===body.id),body);
-    return route.fulfill({json:{accounts:profiles,scheduling,detection_status:"offline"}});
+    return route.fulfill({json:{accounts:profiles,default_account:defaultAccount,scheduling,detection_status:"offline"}});
   });
 
   await page.getByRole("button",{name:"Claude 账号管理",exact:true}).click();
+  const handleB = page.getByRole("button",{name:"账号顺序 · 账号 B",exact:true});
+  const firstCard = page.getByRole("article").first();
+  await firstCard.waitFor();
+  assert.equal(await handleB.count(),1,"balanced mode must allow reordering");
+  await handleB.dragTo(firstCard,{targetPosition:{x:25,y:12}});
+  await firstCard.getByRole("button",{name:"账号顺序 · 账号 B"}).waitFor();
+  assert.deepEqual(profiles.map(a=>a.id),["b","a"]);
+  assert.equal(defaultAccount,"a");
+  assert.equal(scheduling.mode,"balanced");
+  await handleB.press("ArrowDown");
+  await firstCard.getByRole("button",{name:"账号顺序 · 账号 A"}).waitFor();
+  assert.ok(await handleB.evaluate(node=>node===document.activeElement),"moving an account lost focus");
   await page.getByRole("button",{name:"均衡分配",exact:true}).click();
   const select=page.getByRole("combobox",{name:"新会话分配",exact:true});
   const policy=page.getByRole("combobox",{name:"新会话切换授权",exact:true});
+  const primary=page.getByRole("combobox",{name:"默认账号",exact:true});
   const before=await settledBox(policy);
+  await primary.press("Enter");
+  await page.getByRole("option",{name:/账号 A/,selected:true}).waitFor();
+  assert.deepEqual(await policy.boundingBox(),before);
+  await primary.press("Escape");
+  assert.ok(await primary.evaluate(node=>node===document.activeElement));
+  assert.deepEqual(await policy.boundingBox(),before);
+  await primary.press("Enter");await primary.press("ArrowDown");await primary.press("Enter");
+  await page.getByRole("article",{name:"账号 B",exact:true}).getByText("默认账号",{exact:true}).waitFor();
+  assert.equal(defaultAccount,"b");
+  assert.ok(await primary.evaluate(node=>node===document.activeElement));
+  assert.deepEqual(await policy.boundingBox(),before);
   await select.press("Enter");
   await page.getByRole("option",{name:"均衡分配",selected:true}).waitFor();
   assert.deepEqual(await policy.boundingBox(),before,"opening the list moved the next control");
@@ -62,14 +88,17 @@ try{
   await page.getByRole("button",{name:"顺序优先",exact:true}).waitFor();
   assert.equal(scheduling.mode,"sequential");
   assert.ok(await select.evaluate(node=>node===document.activeElement),"saving the assignment lost keyboard focus");
-  const priorityHandle = {name:"账号优先顺序 · 账号 B", exact:true};
-  await page.getByRole("button",priorityHandle).press("ArrowUp");
-  await page.getByRole("article").first().getByRole("button",priorityHandle).waitFor();
+  await handleB.press("ArrowUp");
+  await firstCard.getByRole("button",{name:"账号顺序 · 账号 B"}).waitFor();
   assert.equal(profiles[0].id,"b");
   await policy.click();await page.getByRole("option",{name:"额度耗尽后自动接续",exact:true}).click();
   assert.equal(scheduling.switch_policy,"allow");
   const accountA = page.getByRole("article",{name:"账号 A",exact:true});
   await accountA.getByRole("button",{name:"设置",exact:true}).click();
+  await accountA.getByRole("button",{name:"设为默认账号",exact:true}).click();
+  await accountA.getByText("默认账号",{exact:true}).waitFor();
+  assert.equal(defaultAccount,"a");
+  assert.equal(await accountA.getByRole("button",{name:"设为默认账号",exact:true}).count(),0);
   await accountA.getByRole("textbox",{name:"账号 A 的接续分组"}).fill("本人账号");
   await accountA.getByRole("button",{name:"保存",exact:true}).click();
   assert.equal(profiles.find(a=>a.id==="a").handoff_group,"本人账号");

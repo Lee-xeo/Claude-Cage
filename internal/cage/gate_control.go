@@ -128,6 +128,44 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		if r.Method == http.MethodPost && r.URL.Path == "/browser-proxy" {
+			serveBrowserProxy(w, r, gate)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/dns-observations" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"observations": gate.DNSObservations()})
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/maintenance/begin" {
+			var req struct {
+				Hosts      []string `json:"hosts"`
+				TTLSeconds int      `json:"ttl_seconds"`
+			}
+			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
+			if decoder.Decode(&req) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			ttl := time.Duration(req.TTLSeconds) * time.Second
+			leaseID, err := gate.BeginMaintenance(req.Hosts, ttl)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"lease_id": leaseID})
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/maintenance/end" {
+			var req struct {
+				LeaseID string `json:"lease_id"`
+			}
+			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+			_ = decoder.Decode(&req)
+			gate.EndMaintenance(req.LeaseID)
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+			return
+		}
 		var operationError error
 		if r.Method == "POST" && r.URL.Path == "/control" {
 			var command gateCommand
@@ -304,11 +342,16 @@ func OpenGateClient(instanceDir string) (*GateClient, error) {
 	return &GateClient{record: record}, nil
 }
 
+func (c *GateClient) transport() *http.Transport {
+	return &http.Transport{Proxy: nil, DisableKeepAlives: true, ResponseHeaderTimeout: 5 * time.Second,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", c.record.Socket)
+		}}
+}
+
 func (c *GateClient) request(ctx context.Context, command *gateCommand) (GateStatus, error) {
 	var state GateStatus
-	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", c.record.Socket)
-	}}
+	transport := c.transport()
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("gate redirect refused") }}
 	method, path := "GET", "/status"
@@ -428,4 +471,83 @@ func (c *GateClient) Close(ctx context.Context, reason string) (GateStatus, erro
 }
 func (c *GateClient) SyncProxyRevision(ctx context.Context) (GateStatus, error) {
 	return c.request(ctx, &gateCommand{Action: "proxy-revision"})
+}
+
+func (c *GateClient) BeginMaintenance(ctx context.Context, hosts []string, ttl time.Duration) (string, error) {
+	transport := c.transport()
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	body, err := json.Marshal(map[string]any{"hosts": hosts, "ttl_seconds": int(ttl.Seconds())})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://cage/maintenance/begin", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.record.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return "", os.ErrNotExist
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", errors.New("maintenance lease rejected")
+	}
+	var out struct {
+		LeaseID string `json:"lease_id"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&out) != nil || out.LeaseID == "" {
+		return "", errors.New("invalid maintenance lease response")
+	}
+	return out.LeaseID, nil
+}
+
+func (c *GateClient) EndMaintenance(ctx context.Context, leaseID string) error {
+	transport := c.transport()
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	body, _ := json.Marshal(map[string]string{"lease_id": leaseID})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://cage/maintenance/end", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.record.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return nil
+}
+
+func (c *GateClient) DNSObservations(ctx context.Context) ([]DNSObservation, error) {
+	transport := c.transport()
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://cage/dns-observations", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.record.Token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New("dns observations unavailable")
+	}
+	var out struct {
+		Observations []DNSObservation `json:"observations"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&out) != nil {
+		return nil, errors.New("invalid dns observations response")
+	}
+	return out.Observations, nil
 }

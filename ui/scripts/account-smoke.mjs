@@ -17,13 +17,13 @@ async function checkMenuLayout() {
   const list = page.getByRole('menu', { name: '本地账户菜单' });
   const projects = page.locator('.sidebar-scroll');
   const before = await Promise.all([trigger.boundingBox(), settings.boundingBox(), projects.boundingBox()]);
-  await trigger.click();
+  await trigger.click({position: {x: 24, y: 16}});
   const menu = await list.boundingBox();
   assert.ok(menu.y >= 0 && menu.y + menu.height <= before[0].y);
   assert.deepEqual(await trigger.boundingBox(), before[0]);
   assert.deepEqual(await settings.boundingBox(), before[1]);
-  const projectBox = await projects.boundingBox();
-  assert.ok(projectBox.y + projectBox.height <= menu.y);
+  assert.deepEqual(await projects.boundingBox(), before[2]);
+  assert.ok(Math.abs(menu.x - before[0].x - 24) < 2);
   assert.equal(await page.getByRole('menuitem', {name:'设置',exact:true}).evaluate(el => el === document.activeElement), true);
   await page.keyboard.press('ArrowDown');
   assert.equal(await page.getByRole('menuitem', {name:/锁定 Cage/}).evaluate(el => el === document.activeElement), true);
@@ -31,6 +31,20 @@ async function checkMenuLayout() {
   await list.waitFor({state:'hidden'});
   assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
   assert.deepEqual(await projects.boundingBox(), before[2]);
+  const triggerBox = await trigger.boundingBox();
+  await trigger.click({position: {x: triggerBox.width - 8, y: 16}});
+  const hint = page.getByText('任务继续运行', {exact: true});
+  await hint.waitFor();
+  const hintBox = await hint.boundingBox();
+  const sidebar = await page.locator('.workspace-sidebar').boundingBox();
+  assert.ok(hintBox.x + hintBox.width > sidebar.x + sidebar.width);
+  assert.equal(await hint.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    return Boolean(hit?.closest('.account-menu'));
+  }), true);
+  await page.keyboard.press('Escape');
+  await list.waitFor({state:'hidden'});
 }
 try {
   Object.assign(state.account, {exists:false,unlocked:false,username:''});

@@ -7,6 +7,7 @@ import { PhoneHistory } from "./phone-history";
 import { browserRequest } from "./transport.mjs";
 import { buildAddressSuggestions } from "../browser-omnibox.mjs";
 import { connectDisplay, desktopDragDelta, desktopReleaseDelta, framePoint } from "./browser-session.mjs";
+import { deviceCommand, remoteDisplayActive } from "./device-navigation.mjs";
 import { uploadDesktopPhotoBatch } from "./desktop-photo-upload.mjs";
 import "./remote-browser.css";
 
@@ -16,7 +17,7 @@ function Tool({icon: Icon, label, ...props}) {
   </button>;
 }
 
-function AddressBar({frame, goToAddress, onNotice}) {
+function AddressBar({frame, goToAddress, onNotice, sourceVersion}) {
   const [address, setAddress] = useState(null);
   const [focused, setFocused] = useState(false);
   const [invalid, setInvalid] = useState(false);
@@ -26,22 +27,35 @@ function AddressBar({frame, goToAddress, onNotice}) {
   const submission = useRef(false);
   const inputRef = useRef(null);
   const wrapRef = useRef(null);
-  const lastLoaded = useRef(0);
+  const sourceRequest = useRef(null);
   const current = frame?.url === "about:blank" ? "" : frame?.url || "";
 
   const loadSources = async () => {
     const now = Date.now();
-    if (now - lastLoaded.current < 5000) return;
-    lastLoaded.current = now;
+    if (sourceRequest.current && now - sourceRequest.current.started < 5000) return;
+    sourceRequest.current?.controller.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    sourceRequest.current = { controller, started: now };
     try {
-      const data = await browserRequest("/favorites");
-      if (Array.isArray(data?.items)) setFavorites(data.items);
+      const data = await browserRequest("/favorites", { signal });
+      if (!signal.aborted && Array.isArray(data?.items)) setFavorites(data.items);
     } catch { /* ignore */ }
+    if (signal.aborted) return;
     try {
-      const data = await browserRequest("/history", { body: { mode: "list", query: "", limit: 50 } });
-      if (Array.isArray(data?.items)) setHistory(data.items);
+      const data = await browserRequest("/history", { body: { mode: "list", query: "", limit: 50 }, signal });
+      if (!signal.aborted && Array.isArray(data?.items)) setHistory(data.items);
     } catch { /* ignore on older hosts */ }
   };
+
+  // A late response from before a deletion must not repopulate suggestions.
+  // Leave the address draft and focus alone when the underlying lists change.
+  useEffect(() => {
+    sourceRequest.current = null;
+    setFavorites([]);
+    setHistory([]);
+    return () => sourceRequest.current?.controller.abort();
+  }, [sourceVersion]);
 
   useEffect(() => {
     if (!focused) return;
@@ -65,8 +79,9 @@ function AddressBar({frame, goToAddress, onNotice}) {
     });
   }, [focused, address, draft, favorites, history]);
 
-  const openURL = async (href, rawToMatch = null) => {
+  const openURL = async href => {
     if (submission.current) return;
+    const submitted = inputRef.current?.value;
     submission.current = true;
     setSubmitting(true);
     setFocused(false);
@@ -74,7 +89,7 @@ function AddressBar({frame, goToAddress, onNotice}) {
     onNotice("");
     try {
       const opened = await goToAddress(href);
-      if (opened && (rawToMatch === null || inputRef.current?.value.trim() === rawToMatch)) {
+      if (opened && inputRef.current?.value === submitted) {
         inputRef.current?.blur();
         setAddress(null);
       }
@@ -100,7 +115,7 @@ function AddressBar({frame, goToAddress, onNotice}) {
       setInvalid(true); onNotice(mobileText("请输入有效的 HTTP 或 HTTPS 网址。"));
       return;
     }
-    await openURL(url.href, raw);
+    await openURL(url.href);
   };
 
   return <div className="remote-address-wrap" ref={wrapRef}>
@@ -148,7 +163,10 @@ function RemoteKeyboard({frame, busy, send, onClose}) {
   const insert = async event => {
     event.preventDefault();
     if (!draft || !frame.focus || busy || new TextEncoder().encode(draft).length > 8192) return;
-    if (await send({type: "text", focus: frame.focus, text: draft}, frame)) setDraft("");
+    if (await send({type: "text", focus: frame.focus, text: draft}, frame)) {
+      // The user can keep editing while the previous write awaits a receipt.
+      setDraft(current => current === draft ? "" : current);
+    }
   };
   const tooLong = new TextEncoder().encode(draft).length > 8192;
   return <form className="remote-keyboard" onSubmit={insert}>
@@ -225,7 +243,7 @@ function readDesktopQuality() {
   }
 }
 
-export function RemoteDisplay({visible, onBack, onReopen, id, tool, start, initialURL, controls, addressSlot}) {
+export function RemoteDisplay({visible, covered, drawerOpen, onBack, onReopen, id, tool, start, initialURL, controls, addressSlot}) {
   const desktop = tool === "desktop";
   const name = desktop ? "Claude Desktop" : tool === "claude" ? "Claude.ai" : mobileText("远程浏览器");
   const [reading, setReading] = useState(false);
@@ -239,6 +257,8 @@ export function RemoteDisplay({visible, onBack, onReopen, id, tool, start, initi
   const [addressNotice, setAddressNotice] = useState("");
   const [favorites, setFavorites] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [sourceVersion, setSourceVersion] = useState(0);
+  const sourcesChanged = () => setSourceVersion(version => version + 1);
   const overlayOpen = favorites || historyOpen;
   const surface = useRef(null);
   const stage = useRef(null);
@@ -246,7 +266,33 @@ export function RemoteDisplay({visible, onBack, onReopen, id, tool, start, initi
   const [state, setState] = useState({});
   const [keyboard, setKeyboard] = useState("");
   const preview = location.protocol === "cage-preview:";
-  const frame = visible ? state.frame : null;
+  const frame = visible && !covered ? state.frame : null;
+  const hidden = useRef(covered);
+  hidden.current = covered;
+  useEffect(() => {
+    controls.current?.visibility(!covered && !document.hidden);
+  }, [controls, covered]);
+  const showingFrame = Boolean(frame) && !drawerOpen;
+  useEffect(() => {
+    const sync = () => {
+      deviceCommand("remoteDisplay", {
+        active: remoteDisplayActive({ visible: showingFrame, covered, overlayOpen, documentHidden: document.hidden }),
+      });
+    };
+    const clear = () => {
+      deviceCommand("remoteDisplay", { active: false });
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    window.addEventListener("pagehide", clear);
+    window.addEventListener("pageshow", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      window.removeEventListener("pagehide", clear);
+      window.removeEventListener("pageshow", sync);
+      clear();
+    };
+  }, [showingFrame, covered, overlayOpen]);
   // The guest identifies each editable element within its document. The
   // separate frame token changes on resize and protects input coordinates.
   const login = desktop && frame?.window === "login";
@@ -265,7 +311,7 @@ export function RemoteDisplay({visible, onBack, onReopen, id, tool, start, initi
     controls.current = session;
     const visibility = () => {
       gesture.current = null; setKeyboard("");
-      session.visibility(!document.hidden);
+      session.visibility(!hidden.current && !document.hidden);
     };
     const pageHide = () => {gesture.current = null; setKeyboard(""); session.visibility(false);};
     document.addEventListener("visibilitychange", visibility);
@@ -301,7 +347,10 @@ export function RemoteDisplay({visible, onBack, onReopen, id, tool, start, initi
         if (photoAbort.current === controller) setPhotoUpload(next);
       },
     });
-    if (photoAbort.current === controller) photoAbort.current = null;
+    // An aborted batch may finish after a new selection or a session switch.
+    // Only its current owner may clear progress or refresh the display.
+    if (photoAbort.current !== controller) return;
+    photoAbort.current = null;
     if (result.completed > 0) controls.current?.nudge?.();
     if (!result.error) setPhotoUpload(null);
   };
@@ -369,18 +418,18 @@ export function RemoteDisplay({visible, onBack, onReopen, id, tool, start, initi
     const input = {x:location.x, y:location.y, dx:delta(event.deltaX), dy:delta(event.deltaY)};
     controls.current.scroll(frame, input);
   };
-  return <section className="remote-browser" aria-label={name}>
+  return <section className="remote-browser" aria-label={name} hidden={covered}>
     {!desktop && addressSlot && frame && (showAddress
-      ? createPortal(<AddressBar frame={frame} goToAddress={async url => {const opened = await controls.current.navigate(url); if (opened) { setFavorites(false); setHistoryOpen(false); } return opened;}} onNotice={setAddressNotice} />, addressSlot)
+      ? createPortal(<AddressBar frame={frame} sourceVersion={sourceVersion} goToAddress={async url => {const opened = await controls.current.navigate(url); if (opened) { setFavorites(false); setHistoryOpen(false); } return opened;}} onNotice={setAddressNotice} />, addressSlot)
       : hostname && hostname !== "claude.ai" && createPortal(<span className="remote-domain" title={hostname}><Globe2 size={14} />{hostname}</span>, addressSlot))}
     {frame && state.homeNotice && <p className="remote-home-note" role="status">{state.homeNotice}</p>}
     {frame && showAddress && addressNotice && <p className="remote-note" role="alert">{addressNotice}</p>}
     <div ref={stage} className={frame && !overlayOpen ? "remote-stage interactive" : "remote-stage"} onPointerDown={down} onPointerMove={move} onPointerUp={up}
       onPointerCancel={() => {gesture.current = null; controls.current?.cancelScroll();}} onWheel={wheel} onContextMenu={e => {if (!overlayOpen) e.preventDefault();}}>
-      {frame && favorites ? <PhoneFavorites frame={frame} navigate={url => controls.current.navigate(url)} onClose={() => setFavorites(false)}/> :
-       frame && historyOpen ? <PhoneHistory navigate={url => controls.current.navigate(url)} onClose={() => setHistoryOpen(false)} /> :
+      {frame && favorites ? <PhoneFavorites frame={frame} onChanged={sourcesChanged} navigate={url => controls.current.navigate(url)} onClose={() => setFavorites(false)}/> :
+       frame && historyOpen ? <PhoneHistory onChanged={sourcesChanged} navigate={url => controls.current.navigate(url)} onClose={() => setHistoryOpen(false)} /> :
        frame ? <div className={reading ? "display-surface reading" : "display-surface"} ref={surface}>
-        <img className="remote-screen" alt={desktop ? mobileText("远程 Desktop 画面") : mobileText("远程浏览器画面")} src={frame.image} draggable={false} />
+        <img className="remote-screen" alt={desktop ? mobileText("远程 Desktop 画面") : mobileText("远程浏览器画面")} src={frame.image} draggable={false} onDragStart={e => e.preventDefault()} />
       </div> :
         <div className="remote-empty" role={state.error ? "alert" : "status"}>
           {preview ? <><Globe2 aria-hidden="true" /><p>{mobileText("连接真实电脑后，即可使用{0}。", name)}</p></> :

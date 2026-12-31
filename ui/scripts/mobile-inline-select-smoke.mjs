@@ -64,14 +64,21 @@ try {
     canvas.width = 390; canvas.height = 600;
     return canvas.toDataURL("image/jpeg").split(",")[1];
   });
-  let frame, writes = 0;
-  const favorites = { folders: [{ id: "work", title: "工作" }, { id: "reference", title: "资料" }], items: [] };
+  let frame, favoritesFailure;
+  const writes = [];
+  const favorites = {
+    folders: [{ id: "work", title: "工作" }, { id: "reference", title: "资料" }],
+    items: [{ id: "old", title: "旧网页", url: "https://old.example/", folder_id: "" }],
+  };
   await phone.route("**/api/**", route => {
     const request = route.request(), path = new URL(request.url()).pathname, body = request.postDataJSON();
     if (path.endsWith("/projects")) return route.fulfill({ json: { host: "隔离测试电脑", ready: true, projects: [] } });
     if (path.endsWith("/sessions")) return route.fulfill({ json: { sessions: [] } });
     if (path.endsWith("/favorites")) {
-      if (body) { writes++; favorites.items.push({ id: "saved", ...body }); }
+      if (body) writes.push(body);
+      if (favoritesFailure) return route.fulfill(favoritesFailure);
+      if (body?.action === "delete") favorites.items = favorites.items.filter(item => item.id !== body.id);
+      else if (body) favorites.items.push({ id: "saved", ...body });
       return route.fulfill({ json: favorites });
     }
     if (path.endsWith("/open")) {
@@ -85,13 +92,62 @@ try {
   await phone.getByRole("dialog", { name: "工作区侧栏" }).getByRole("button", { name: "浏览器", exact: true }).click();
   await phone.getByRole("img", { name: "远程浏览器画面" }).waitFor();
   await phone.getByRole("button", { name: "收藏夹", exact: true }).tap();
-  await phone.getByRole("button", { name: "收藏此页", exact: true }).tap();
-  await phone.getByRole("combobox", { name: "保存到", exact: true }).tap();
-  await phone.getByRole("combobox", { name: "保存到", exact: true }).tap();
-  await phone.getByRole("button", { name: "保存收藏", exact: true }).tap();
-  await phone.getByRole("button", { name: "取消此页收藏", exact: true }).waitFor();
-  assert.equal(writes, 1, "one tap after closing the folder selector must save exactly once");
+  const add = phone.getByRole("button", { name: "收藏此页", exact: true });
+  const saved = phone.getByRole("button", { name: "取消此页收藏", exact: true });
+  const folder = phone.getByRole("combobox", { name: "保存到", exact: true });
+  const save = phone.getByRole("button", { name: "保存收藏", exact: true });
+  const refresh = phone.getByRole("button", { name: "刷新收藏夹", exact: true });
+  await add.tap();
+  await folder.tap();
+  await phone.getByRole("option", { name: "资料", exact: true }).tap();
+  favoritesFailure = { status: 400, contentType: "text/plain", body: "收藏未能保存，请检查磁盘空间和权限后重试" };
+  await save.tap();
+  await phone.getByText(favoritesFailure.body, { exact: true }).waitFor();
+  assert.deepEqual(await folder.allTextContents(), ["资料"], "a rejected save keeps the folder for retry");
+  favoritesFailure = { status: 400, contentType: "text/plain", body: "无法读取收藏，请检查配置目录权限" };
+  await refresh.tap();
+  await phone.getByText(favoritesFailure.body, { exact: true }).waitFor();
+  assert.equal(await save.count(), 0, "a failed read must hide stale actions");
+  favoritesFailure = null;
+  await refresh.tap();
+  await folder.waitFor();
+  assert.equal(await folder.textContent(), "资料");
+  const remove = phone.getByRole("button", { name: "取消收藏 旧网页", exact: true });
+  await folder.tap();
+  await remove.tap();
+  await remove.waitFor({ state: "detached" });
+  assert.deepEqual(await folder.allTextContents(), ["资料"], "removing another bookmark keeps the selected folder");
+  assert.equal(await folder.getAttribute("aria-expanded"), "false");
+
+  const loseReply = async () => {
+    favoritesFailure = { status: 502 };
+    await save.tap();
+    await phone.getByText("保存结果待确认，请刷新收藏夹。", { exact: true }).waitFor();
+    assert.equal(await save.count(), 0, "a lost reply requires a refresh before retrying");
+    favoritesFailure = null;
+  };
+  await loseReply();
+  await refresh.tap();
+  await folder.waitFor();
+  assert.equal(await folder.textContent(), "资料");
+  await folder.tap();
+  await folder.tap();
+  await save.tap();
+  await saved.waitFor();
+  const bookmark = { action: "save", title: frame.title, url: frame.url, folder_id: "reference" };
+  assert.deepEqual(writes, [bookmark, { action: "delete", id: "old" }, bookmark, bookmark], "one write per tap, including manual retries");
   await phone.screenshot({ path: join(output, `${engine}-saved-favorite.png`) });
+
+  await saved.tap();
+  await add.tap();
+  await loseReply();
+  favorites.items.push({ id: "confirmed", ...writes.at(-1) });
+  const attempts = writes.length;
+  await refresh.tap();
+  await saved.waitFor();
+  assert.equal(writes.length, attempts, "a confirmed bookmark must not be sent again");
+  await saved.tap();
+  await add.waitFor();
   assert.deepEqual(errors, []);
   console.log(`${engine}: floating layout, keyboard selection, Escape, focus restoration and session/favorite mutations passed.`);
 } finally {

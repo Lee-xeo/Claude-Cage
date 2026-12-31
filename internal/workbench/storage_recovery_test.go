@@ -228,11 +228,43 @@ func TestStorageRecoveryProductionStartupKeepsLoginAndDiagnostics(t *testing.T) 
 		}
 		return
 	}
+	t.Run("storage", func(t *testing.T) { testStorageRecoveryStartup(t, false) })
+	t.Run("storage and preferences", func(t *testing.T) { testStorageRecoveryStartup(t, true) })
+}
+
+func TestStorageRecoveryUnreadableJournalAndBrokenPreferences(t *testing.T) {
+	s := storageRecoveryServer(t)
+	journal := filepath.Join(s.profile, "environment-storage-pending.json")
+	// A loop produces a real lookup error even as a privileged test user.
+	if err := os.Symlink(journal, journal); err != nil {
+		t.Skipf("creating a symbolic link requires permission: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(s.profile, "workbench.json"), []byte("null"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareWorkbench(); err != nil || !s.storageRecoveryStatus().Required {
+		t.Fatalf("unreadable journal hid recovery: %v", err)
+	}
+}
+
+func testStorageRecoveryStartup(t *testing.T, damaged bool) {
 	s := storageRecoveryServer(t)
 	journal := storageRecoveryJournal(t, s)
 	original, err := os.ReadFile(journal)
 	if err != nil {
 		t.Fatal(err)
+	}
+	prefs := filepath.Join(s.profile, "workbench.json")
+	const broken = `{"balanced_display":true,"keyboard":`
+	if damaged {
+		if err := os.WriteFile(prefs, []byte(broken), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// The launcher must admit the recovery controller even with broken settings.
+		_, started, err := workloadLauncher.StartControllerExecutable(t.Context(), s.configPath, filepath.Join(s.profile, "missing"))
+		if started || err == nil || !strings.Contains(err.Error(), "missing") {
+			t.Fatalf("launcher blocked recovery before invoking the executable: %v", err)
+		}
 	}
 	if err := writePrivate(filepath.Join(s.profile, "initialization.json"), initializationRecord{Version: 1, Started: true}); err != nil {
 		t.Fatal(err)
@@ -328,10 +360,12 @@ func TestStorageRecoveryProductionStartupKeepsLoginAndDiagnostics(t *testing.T) 
 	call(http.MethodGet, "/api/account", "", http.StatusOK)
 	call(http.MethodGet, "/api/status", "", http.StatusLocked)
 	call(http.MethodPost, "/api/account/unlock", `{"password":"synthetic-recovery-password"}`, http.StatusOK)
-	var status struct {
+	type recoveryStatus struct {
 		Ready    bool                `json:"ready"`
 		Recovery storageRecoveryView `json:"storage_recovery"`
+		Job      Job                 `json:"job"`
 	}
+	var status recoveryStatus
 	if err := json.Unmarshal(call(http.MethodGet, "/api/status", "", http.StatusOK), &status); err != nil || status.Ready || !status.Recovery.Required || status.Recovery.Error == "" {
 		t.Fatal("startup did not retain the actual native failure", status, err)
 	}
@@ -350,6 +384,57 @@ func TestStorageRecoveryProductionStartupKeepsLoginAndDiagnostics(t *testing.T) 
 	}
 	if _, err := os.Stat(s.environmentDir()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("pending startup wrote environment data", err)
+	}
+	if !damaged {
+		return
+	}
+	if !strings.Contains(status.Recovery.Error, "workbench.json") {
+		t.Errorf("missing repair instruction: %+v", status.Recovery)
+	}
+	// Simulate the original runtime completing its pending transaction.
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	retry := func() {
+		t.Helper()
+		var accepted Job
+		if err := json.Unmarshal(call(http.MethodPost, "/api/environment/storage/recover", `{}`, http.StatusOK), &accepted); err != nil || accepted.ID == "" {
+			t.Fatalf("recovery job: %+v %v", accepted, err)
+		}
+		for {
+			status = recoveryStatus{}
+			if err := json.Unmarshal(call(http.MethodGet, "/api/status", "", http.StatusOK), &status); err != nil {
+				t.Fatal(err)
+			}
+			if status.Job.ID == accepted.ID && !status.Job.Running {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	retry()
+	if !status.Recovery.Required || !strings.Contains(status.Job.Error, "workbench.json") {
+		t.Fatalf("recovery proceeded with damaged settings: %+v", status)
+	}
+	if data, err := os.ReadFile(prefs); err != nil || string(data) != broken {
+		t.Fatalf("settings replaced before repair: %v", err)
+	}
+	if err := os.WriteFile(prefs, []byte(`{"balanced_display":true,"project_file_cache":false,"keyboard":"native","auto_timezone":false}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	retry()
+	if status.Recovery.Required || status.Job.Error != "" || status.Ready {
+		t.Fatalf("retry did not finish without starting a VM: %+v", status)
+	}
+	data, err := os.ReadFile(prefs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range [][]byte{data, call(http.MethodGet, "/api/settings", "", http.StatusOK)} {
+		var got Preferences
+		if err := json.Unmarshal(raw, &got); err != nil || !got.BalancedDisplay || got.ProjectFileCache || got.AutoTimezone || got.Keyboard != "native" || got.AutoLanguage {
+			t.Fatalf("repaired preferences not restored: %+v %v", got, err)
+		}
 	}
 }
 
@@ -397,6 +482,22 @@ func TestStorageRecoveryAllowsLocalRebuildAndBlocksQuickReset(t *testing.T) {
 		},
 	}
 
+	prefs := filepath.Join(s.profile, "workbench.json")
+	if err := os.WriteFile(prefs, []byte("null"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if w := desktopRequestForTest(s, http.MethodPost, "/api/environment/device-reset/execute", []byte(`{"mode":"rebuild","items":[]}`)); w.Code != http.StatusOK {
+		t.Fatalf("rebuild admission changed: %d", w.Code)
+	}
+	if job := waitDeviceResetJob(t, s); !strings.Contains(job.Error, "workbench.json") || stopCalled || startCalled {
+		t.Fatalf("rebuild proceeded with unreadable settings: %+v", job)
+	}
+	if _, err := os.Stat(journal); err != nil {
+		t.Fatal("rebuild moved the pending transaction before repair:", err)
+	}
+	if err := os.WriteFile(prefs, []byte(`{"balanced_display":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	w := desktopRequestForTest(s, http.MethodPost, "/api/environment/device-reset/execute", []byte(`{"mode":"rebuild","items":[]}`))
 	if w.Code != http.StatusOK {
 		t.Fatalf("rebuild during storage recovery returned %d: %s", w.Code, w.Body.String())
@@ -408,8 +509,8 @@ func TestStorageRecoveryAllowsLocalRebuildAndBlocksQuickReset(t *testing.T) {
 	if stopCalled {
 		t.Fatal("stopEnv should not run when VM is not running during storage recovery")
 	}
-	if !startCalled {
-		t.Fatal("startEnv was not invoked during recovery rebuild")
+	if !startCalled || !s.preferences.BalancedDisplay {
+		t.Fatal("recovery rebuild did not start with the repaired preferences")
 	}
 	if s.storageRecoveryStatus().Required {
 		t.Fatalf("storage recovery remained required after rebuild: %+v", s.storageRecoveryStatus())

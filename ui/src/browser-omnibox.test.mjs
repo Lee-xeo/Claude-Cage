@@ -45,6 +45,20 @@ test("favorites, history and open tabs merge and outrank generic sites", () => {
   assert.ok(!items.some(item => item.url.includes("127.0.0.1:18080")));
 });
 
+test("malformed rows do not hide valid suggestions or become clickable", () => {
+  const bad = { url: "https://sample.example/bad", title: { text: "sample" } };
+  const good = { url: "https://sample.example/good", id: 7, visitCount: "2", title: null };
+  const items = buildAddressSuggestions({
+    query: "sample",
+    favorites: [bad],
+    tabs: [{ ...bad, kind: "web" }],
+    history: [bad, { ...good, id: {}, url: bad.url }, good],
+    allowSearch: false,
+  });
+  assert.deepEqual(items.map(item => item.url), [good.url]);
+  assert.equal(items[0].title, "sample.example");
+});
+
 test("publicOnly mode filters private addresses and omits search fallback when disabled", () => {
   const items = buildAddressSuggestions({
     query: "local",
@@ -67,4 +81,52 @@ test("completeDotCom appends .com for bare host labels only", () => {
   assert.equal(completeDotCom("youtube.com"), null);
   assert.equal(completeDotCom("hello world"), null);
   assert.equal(completeDotCom("https://youtube"), null);
+});
+
+test("explicit secure URL is not replaced by a different saved destination", () => {
+  const favorites = [
+    { id: "old-http", url: "http://example.test/docs", title: "Old HTTP" },
+    { id: "www", url: "https://www.example.test/docs", title: "WWW site" },
+    { id: "slash", url: "https://example.test/docs/", title: "Trailing slash" },
+  ];
+  const options = {query: "https://example.test/docs", favorites, publicOnly: true, allowSearch: false};
+  const suggestions = buildAddressSuggestions(options);
+  assert.equal(suggestions[0].kind, "url");
+  assert.equal(suggestions[0].url, "https://example.test/docs");
+  assert.ok(suggestions.some(item => item.url === "http://example.test/docs"));
+  assert.ok(suggestions.some(item => item.url === "https://www.example.test/docs"));
+  assert.ok(suggestions.some(item => item.url === "https://example.test/docs/"));
+});
+
+test("a hostname with a numeric port is suggested as a URL, not a scheme", () => {
+  const query = "example.test:8443/docs";
+  assert.equal(looksLikeURLInput(query, {publicOnly: true}), "https://example.test:8443/docs");
+  assert.equal(buildAddressSuggestions({query, publicOnly: true, allowSearch: false})[0]?.url, "https://example.test:8443/docs");
+  assert.equal(looksLikeURLInput("localhost.example.test:8443", {publicOnly:true}), "https://localhost.example.test:8443/");
+  assert.equal(looksLikeURLInput("example.test:99999", {publicOnly:true}), null);
+  assert.equal(looksLikeURLInput("localhost:3000", {publicOnly:true}), null);
+  assert.equal(looksLikeURLInput("127.0.0.1:18080", {publicOnly:true}), null);
+  assert.equal(looksLikeURLInput("javascript:123", {publicOnly:true}), null);
+});
+
+test("the same destination still merges after normalizing host and default port", () => {
+  const suggestions = buildAddressSuggestions({
+    query: "https://example.test/docs",
+    favorites: [{id:"favorite", url:"https://EXAMPLE.test:443/docs", title:"Saved"}],
+    history: [{id:"history", url:"https://example.test/docs", title:"Visited", visitCount:1}],
+    publicOnly:true, allowSearch:false,
+  });
+  assert.equal(suggestions.length, 1);
+  assert.equal(new URL(suggestions[0].url).href, "https://example.test/docs");
+});
+
+test("the exact visited destination wins over a similarly displayed bookmark", () => {
+  const suggestions = buildAddressSuggestions({
+    query: "https://example.test/docs",
+    favorites: [{id:"old", url:"http://example.test/docs", title:"Docs"}],
+    history: [{id:"new", url:"https://example.test/docs", title:"Docs"}],
+    publicOnly:true, allowSearch:false,
+  });
+  assert.equal(suggestions[0].url, "https://example.test/docs");
+  assert.deepEqual(suggestions.map(item => item.displayURL), ["https://example.test/docs", "http://example.test/docs"]);
 });

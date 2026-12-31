@@ -86,7 +86,7 @@ func (s *Server) removeProject(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		if err = writePrivate(filepath.Join(s.profile, "workbench.json"), preferences); err != nil {
+		if err = s.savePreferences(preferences); err != nil {
 			requestError(w, err)
 			return
 		}
@@ -195,7 +195,7 @@ func (s *Server) replaceRemovedWorkspace(removed []string, replacement string) e
 		return nil
 	}
 	preferences.Workspace = replacement
-	if err := writePrivate(filepath.Join(s.profile, "workbench.json"), preferences); err != nil {
+	if err := s.savePreferences(preferences); err != nil {
 		return err
 	}
 	s.mu.Lock()

@@ -1,7 +1,7 @@
 // Public downloads and metadata stay anonymous, including the manifest fallback.
 import { createHash } from 'node:crypto';
 import { createWriteStream, realpathSync } from 'node:fs';
-import { mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, writeFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Readable, Transform } from 'node:stream';
@@ -236,10 +236,13 @@ async function checksumText(release) {
 async function download(asset, digest, directory) {
   await mkdir(directory, { recursive: true });
   const path = join(directory, asset.name);
-  const response = await request(asset.browser_download_url, 15 * 60 * 1000);
+  // A download owns its staging directory, including on retry or concurrent use.
+  const stage = await mkdtemp(join(directory, '.cage-release-download-'));
+  const partial = join(stage, asset.name);
   const hash = createHash('sha256');
   let size = 0;
   try {
+    const response = await request(asset.browser_download_url, 15 * 60 * 1000);
     await pipeline(Readable.fromWeb(response.body), new Transform({
       transform(chunk, encoding, callback) {
         size += chunk.length;
@@ -247,12 +250,11 @@ async function download(asset, digest, directory) {
         hash.update(chunk);
         callback(null, chunk);
       },
-    }), createWriteStream(`${path}.part`, { flags: 'wx' }));
+    }), createWriteStream(partial, { flags: 'wx' }));
     if (size !== asset.size || hash.digest('hex') !== digest) throw new Error(`Downloaded bytes do not match SHA256SUMS: ${asset.name}`);
-    const { rename } = await import('node:fs/promises');
-    await rename(`${path}.part`, path);
+    await rename(partial, path);
   } finally {
-    await rm(`${path}.part`, { force: true });
+    await rm(stage, { recursive: true, force: true });
   }
   console.log(`Verified public download: ${asset.name} (${size} bytes)`);
 }

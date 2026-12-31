@@ -226,7 +226,10 @@ func (s *Server) synchronizeEnvironment() error {
 	if paused {
 		return nil
 	}
-	return s.runSafetyCheck()
+	if _, err := s.prepareEnvironmentProxy(false); err != nil {
+		return err
+	}
+	return s.checkNetworkIfWanted()
 }
 
 func (s *Server) toolsNetworkAllowedLocked() bool {

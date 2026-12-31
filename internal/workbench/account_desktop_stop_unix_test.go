@@ -5,6 +5,7 @@ package workbench
 import (
 	"bytes"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,6 +71,39 @@ func TestAccountDesktopScriptsParse(t *testing.T) {
 	}
 }
 
+func TestAccountWindowSwitchRequiresLiveSharedDisplay(t *testing.T) {
+	const id = "0123456789abcdef01234567"
+	dir := t.TempDir()
+	t.Chdir(dir) // Keep the Unix socket path short on macOS.
+	socket, err := net.Listen("unix", "account-browser.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	run := func(browser bool, prelude string) (string, error) {
+		script := strings.NewReplacer("/run/desktop-"+id, ".", "/usr/bin/python3", "./open").Replace(accountWindowScript(id, browser))
+		cmd := exec.Command("bash", "-c", "systemctl() { return 0; }\n"+prelude+"\n"+script)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "open"), []byte("#!/bin/sh\nprintf '%s' \"$4 $5\"\nexit \"${failure:-0}\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for browser, flag := range map[bool]string{true: "--stdin", false: "--show-desktop"} {
+		if out, err := run(browser, ""); err != nil || out != id+" "+flag {
+			t.Fatalf("wrong window for %s: %q %v", flag, out, err)
+		}
+	}
+	if _, err := run(false, "export failure=1"); err == nil {
+		t.Fatal("failed activation acknowledged")
+	}
+	for _, prelude := range []string{"systemctl() { return 3; }", "touch browser-only"} {
+		if out, err := run(false, prelude); err != nil || out != "cold" {
+			t.Fatalf("Desktop launch skipped: %q %v", out, err)
+		}
+	}
+}
+
 func TestAccountBrowserReadinessBelongsToSession(t *testing.T) {
 	dir := t.TempDir()
 	// A real session bus can notify systemd as soon as D-Bus starts.
@@ -83,7 +117,7 @@ exec "$@"
 	}
 	const busPath = "/usr/bin/dbus-run-session"
 	launcher := strings.ReplaceAll(linuxAccountDesktop, busPath, "./bus")
-	program, _, ok := strings.Cut(extractAccountDesktopSession(t), "if [[ $code == default ]]")
+	program, _, ok := strings.Cut(extractAccountDesktopSession(t), "prepare_display() {")
 	program = strings.ReplaceAll(program, busPath, "./bus")
 	if !ok {
 		t.Fatal("missing session program")
@@ -99,12 +133,50 @@ desktop_start() {
   while [[ $# -gt 0 && "$1" != ./bus && "$1" != /bin/bash ]]; do shift; done
   [[ $# -gt 0 ]]
   NOTIFY_SOCKET=/notify "$@"
-}
-` + launcher[strings.LastIndex(launcher, prelude)+len(prelude):]
+}` + launcher[strings.LastIndex(launcher, prelude)+len(prelude):]
 	cmd := exec.Command("bash", "-c", script)
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("browser readiness: %s (%v)", out, err)
+	}
+}
+
+func TestAccountBrowserInheritsDisplayInputBeforeOpening(t *testing.T) {
+	dir := t.TempDir()
+	bridge := filepath.Join(dir, "input-session")
+	if err := os.WriteFile(bridge, []byte(`#!/bin/bash
+set -eu
+[[ $DISPLAY == :93 && -z ${IBUS_ADDRESS:-} ]] || exit 1
+export IBUS_ADDRESS="unix:path=$HOME/.cache/input-method/bus"
+exec "$@"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Replace only display setup and the opener. Run the session's actual
+	// handoff so a bridge attached exclusively to Desktop fails this test.
+	program := extractAccountDesktopSession(t)
+	program = strings.ReplaceAll(program, "/usr/local/libexec/input-session", bridge)
+	program = strings.Replace(program, "  prepare_display\n", `  export HOME="$base/home" DISPLAY=:93 XDG_RUNTIME_DIR="$base"
+  unset IBUS_ADDRESS
+`, 1)
+	program, _, ok := strings.Cut(program, "  /usr/bin/python3 -I /usr/local/lib/desktop-auth-browser.py --serve")
+	if !ok {
+		t.Fatal("missing account browser opener")
+	}
+	program += `  [[ $IBUS_ADDRESS == "unix:path=$base/home/.cache/input-method/bus" && $notify == /notify ]]
+  exit
+fi
+exit 1
+`
+	path := filepath.Join(dir, "session")
+	if err := os.WriteFile(path, []byte(program), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"browser", "start"} {
+		cmd := exec.Command("bash", path, "--session", "/notify", dir, "default", "persistent", action)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s input: %s (%v)", action, out, err)
+		}
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -52,11 +53,23 @@ type deviceObservation struct {
 }
 
 type deviceSystemObservation struct {
-	Hostname         string `json:"hostname"`
-	Username         string `json:"username"`
-	Home             string `json:"home"`
-	AudioName        string `json:"audio_name"`
-	AudioDescription string `json:"audio_description"`
+	Hostname         string   `json:"hostname"`
+	Username         string   `json:"username"`
+	Home             string   `json:"home"`
+	AudioName        string   `json:"audio_name"`
+	AudioDescription string   `json:"audio_description"`
+	ProxyEnvKeys     []string `json:"proxy_env_keys,omitempty"`
+	ProxyPorts       []int    `json:"proxy_ports,omitempty"`
+	SysVendor        string   `json:"sys_vendor,omitempty"`
+	ProductName      string   `json:"product_name,omitempty"`
+	BIOSVendor       string   `json:"bios_vendor,omitempty"`
+	CPUModel         string   `json:"cpu_model,omitempty"`
+	DiskModel        string   `json:"disk_model,omitempty"`
+	CPUHypervisor    *bool    `json:"cpu_hypervisor,omitempty"`
+	HostsLima        *bool    `json:"hosts_lima,omitempty"`
+	BatteryStatus    string   `json:"battery_status,omitempty"`
+	ACOnline         string   `json:"ac_online,omitempty"`
+	OnBattery        *bool    `json:"on_battery,omitempty"`
 }
 
 type deviceCheckItem struct {
@@ -232,7 +245,8 @@ func evaluateDevice(p *guestprofile.Profile, v *deviceObservation) ([]deviceChec
 // Fixed local commands return only public fields. No process arguments,
 // account files, application profiles or full PulseAudio properties leave it.
 const deviceSystemProbe = `python3 - <<'CAGE_DEVICE_SYSTEM'
-import json, os, pwd, socket, subprocess
+import glob, json, os, pwd, socket, subprocess
+from pathlib import Path
 account=pwd.getpwuid(os.getuid())
 result={'hostname':socket.gethostname(),'username':account.pw_name,'home':account.pw_dir,'audio_name':'','audio_description':''}
 try:
@@ -243,8 +257,166 @@ try:
         result['audio_description']=str(sinks[0].get('description',''))[:128]
 except Exception:
     pass
+proxy_keys=('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy')
+result['proxy_env_keys']=sorted(k for k in proxy_keys if os.environ.get(k))
+forbidden={1080,1081,7890,7891,7892,7893,7897,8080,8118,9050,10808,10809,15301,17890,17896,18961,18962,20170,20171}
+ports=set()
+for table in ('/proc/net/tcp','/proc/net/tcp6'):
+    try:
+        for line in Path(table).read_text().splitlines()[1:]:
+            fields=line.split()
+            if len(fields)>=4 and fields[3]=='0A':
+                try:
+                    port=int(fields[1].rsplit(':',1)[1],16)
+                except (IndexError,ValueError):
+                    continue
+                if port in forbidden:
+                    ports.add(port)
+    except OSError:
+        pass
+result['proxy_ports']=sorted(ports)
+for field,path in (('sys_vendor','/sys/class/dmi/id/sys_vendor'),('product_name','/sys/class/dmi/id/product_name'),('bios_vendor','/sys/class/dmi/id/bios_vendor')):
+    try:
+        result[field]=Path(path).read_text().strip()[:128]
+    except OSError:
+        pass
+try:
+    cpuinfo=Path('/proc/cpuinfo').read_text()
+    for line in cpuinfo.splitlines():
+        if line.startswith('model name'):
+            result['cpu_model']=line.split(':',1)[1].strip()[:128]
+            break
+    for line in cpuinfo.splitlines():
+        if line.startswith('flags'):
+            if 'hypervisor' in line.split(':',1)[1].split():
+                result['cpu_hypervisor']=True
+            else:
+                result['cpu_hypervisor']=False
+            break
+except OSError:
+    pass
+for p in sorted(glob.glob('/sys/block/*/device/model')):
+    dev=p.split('/')[3]
+    if dev.startswith(('loop','ram','sr')):
+        continue
+    try:
+        m=Path(p).read_text().strip()[:128]
+        if m:
+            result['disk_model']=m
+            break
+    except OSError:
+        pass
+try:
+    result['hosts_lima']=('host.lima.internal' in Path('/etc/hosts').read_text())
+except OSError:
+    pass
+bat_status=''
+ac_online=''
+for p in sorted(glob.glob('/sys/class/power_supply/BAT*/status')):
+    try:
+        bat_status=Path(p).read_text().strip()[:128]
+        break
+    except OSError:
+        pass
+for pat in ('/sys/class/power_supply/ADP*/online','/sys/class/power_supply/AC*/online'):
+    for p in sorted(glob.glob(pat)):
+        try:
+            ac_online=Path(p).read_text().strip()[:128]
+            break
+        except OSError:
+            pass
+    if ac_online:
+        break
+if bat_status:
+    result['battery_status']=bat_status
+if ac_online:
+    result['ac_online']=ac_online
+if bat_status or ac_online:
+    result['on_battery']=(bat_status=='Discharging' and ac_online=='0')
 print(json.dumps(result))
 CAGE_DEVICE_SYSTEM`
+
+var vmHardwareMarkers = []string{
+	"qemu", "bochs", "seabios", "edk ii", "ovmf", "lima",
+	"virtualbox", "vmware", "parallels", "xen", "red hat", "virtio",
+}
+
+func evaluateSystemChecks(p *guestprofile.Profile, sys *deviceSystemObservation) []deviceCheckItem {
+	if sys == nil {
+		return nil
+	}
+	items := []deviceCheckItem{}
+	if p != nil {
+		for _, item := range []struct{ id, title, observed, expected string }{
+			{"hostname", "客机主机名", sys.Hostname, p.Hostname},
+			{"username", "工作账户", sys.Username, p.Username},
+			{"home", "工作主目录", sys.Home, p.WorkHomePath()},
+			{"audio-model", "系统音频设备", sys.AudioDescription, p.AudioDescription},
+		} {
+			state := "passed"
+			if item.observed == "" {
+				state = "unknown"
+			} else if item.observed != item.expected && !(item.id == "hostname" && strings.EqualFold(item.observed, item.expected)) {
+				state = "failed"
+			}
+			items = append(items, deviceCheckItem{item.id, item.title, state, "实际值：" + item.observed})
+		}
+	}
+	if len(sys.ProxyEnvKeys) == 0 && len(sys.ProxyPorts) == 0 {
+		items = append(items, deviceCheckItem{"guest-proxy-absence", "客机内部代理痕迹", "passed", "未检出代理环境变量或常见代理监听端口"})
+	} else {
+		var details []string
+		if len(sys.ProxyEnvKeys) > 0 {
+			details = append(details, "环境变量："+strings.Join(sys.ProxyEnvKeys, ", "))
+		}
+		if len(sys.ProxyPorts) > 0 {
+			ports := make([]string, len(sys.ProxyPorts))
+			for i, port := range sys.ProxyPorts {
+				ports[i] = fmt.Sprintf("%d", port)
+			}
+			details = append(details, "监听端口："+strings.Join(ports, ", "))
+		}
+		items = append(items, deviceCheckItem{"guest-proxy-absence", "客机内部代理痕迹", "failed", strings.Join(details, "；")})
+	}
+	hwFields := []string{sys.SysVendor, sys.ProductName, sys.BIOSVendor, sys.CPUModel, sys.DiskModel}
+	anyHW := false
+	var hitMarker string
+	for _, field := range hwFields {
+		if strings.TrimSpace(field) != "" {
+			anyHW = true
+			lower := strings.ToLower(field)
+			for _, marker := range vmHardwareMarkers {
+				if strings.Contains(lower, marker) {
+					hitMarker = field
+					break
+				}
+			}
+		}
+		if hitMarker != "" {
+			break
+		}
+	}
+	switch {
+	case sys.HostsLima != nil && *sys.HostsLima:
+		items = append(items, deviceCheckItem{"hardware-identity", "硬件与固件特征", "failed", "检测到 /etc/hosts 含 host.lima.internal"})
+	case hitMarker != "":
+		items = append(items, deviceCheckItem{"hardware-identity", "硬件与固件特征", "failed", "检测到虚拟化特征：" + hitMarker})
+	case anyHW && sys.CPUHypervisor != nil && *sys.CPUHypervisor:
+		items = append(items, deviceCheckItem{"hardware-identity", "硬件与固件特征", "warning", "DMI/磁盘无虚拟化特征，但 CPUID 仍暴露 hypervisor 标志"})
+	case anyHW:
+		items = append(items, deviceCheckItem{"hardware-identity", "硬件与固件特征", "passed", strings.TrimSpace(sys.SysVendor + " " + sys.ProductName)})
+	default:
+		items = append(items, deviceCheckItem{"hardware-identity", "硬件与固件特征", "warning", "未读取到 DMI/CPU 硬件信息（可能为容器环境）"})
+	}
+	if sys.OnBattery != nil && *sys.OnBattery {
+		items = append(items, deviceCheckItem{"power-environment", "供电与电池环境", "passed", "电池放电中（AC 离线）"})
+	} else if sys.BatteryStatus != "" || sys.ACOnline != "" {
+		items = append(items, deviceCheckItem{"power-environment", "供电与电池环境", "warning", fmt.Sprintf("电池状态：%s，AC 在线：%s", sys.BatteryStatus, sys.ACOnline)})
+	} else {
+		items = append(items, deviceCheckItem{"power-environment", "供电与电池环境", "warning", "未检测到 ACPI 电池设备（可能为容器或台式机配置）"})
+	}
+	return items
+}
 
 func (s *Server) deviceCheck(w http.ResponseWriter, r *http.Request) {
 	if !s.hasTrustedView(r) {
@@ -280,21 +452,23 @@ func (s *Server) deviceCheck(w http.ResponseWriter, r *http.Request) {
 	report := deviceCheckReport{Target: in.Target, CheckedAt: time.Now(), Checks: []deviceCheckItem{}}
 	if data, e := s.guest(ctx, deviceSystemProbe); e == nil {
 		var machine deviceSystemObservation
-		if json.Unmarshal(data, &machine) == nil && publicDeviceText(machine.Hostname, 255) && publicDeviceText(machine.Username, 64) && publicDeviceText(machine.Home, 128) && publicDeviceText(machine.AudioName, 120) && publicDeviceText(machine.AudioDescription, 128) {
+		if json.Unmarshal(data, &machine) == nil &&
+			publicDeviceText(machine.Hostname, 255) &&
+			publicDeviceText(machine.Username, 64) &&
+			publicDeviceText(machine.Home, 128) &&
+			publicDeviceText(machine.AudioName, 120) &&
+			publicDeviceText(machine.AudioDescription, 128) &&
+			publicDeviceText(machine.SysVendor, 128) &&
+			publicDeviceText(machine.ProductName, 128) &&
+			publicDeviceText(machine.BIOSVendor, 128) &&
+			publicDeviceText(machine.CPUModel, 128) &&
+			publicDeviceText(machine.DiskModel, 128) &&
+			publicDeviceText(machine.BatteryStatus, 128) &&
+			publicDeviceText(machine.ACOnline, 128) {
 			report.System = &machine
 		}
 	}
-	if report.System != nil && p != nil {
-		for _, item := range []struct{ id, title, observed, expected string }{{"hostname", "客机主机名", report.System.Hostname, p.Hostname}, {"username", "工作账户", report.System.Username, p.Username}, {"home", "工作主目录", report.System.Home, p.WorkHomePath()}, {"audio-model", "系统音频设备", report.System.AudioDescription, p.AudioDescription}} {
-			state := "passed"
-			if item.observed == "" {
-				state = "unknown"
-			} else if item.observed != item.expected && !(item.id == "hostname" && strings.EqualFold(item.observed, item.expected)) {
-				state = "failed"
-			}
-			report.Checks = append(report.Checks, deviceCheckItem{item.id, item.title, state, "实际值：" + item.observed})
-		}
-	}
+	report.Checks = append(report.Checks, evaluateSystemChecks(p, report.System)...)
 	if in.Target == "desktop" {
 		state, err := s.deviceDesktopState(ctx)
 		if err == nil {

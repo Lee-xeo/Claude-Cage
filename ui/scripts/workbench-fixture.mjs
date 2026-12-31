@@ -2,6 +2,10 @@
 import { createRequire } from "node:module";
 import { defaultAppearance, presets } from "../src/appearance-state.mjs";
 const require = createRequire(import.meta.url);
+
+// Production workbenches allow frames only in the plugin view directory.
+export const importViewBase = "/plugin-views/environment-import/" + "0".repeat(32) + "/importer/";
+
 export async function createWorkbench({
   viewport = { width: 1280, height: 850 },
   recordVideo,
@@ -114,7 +118,7 @@ export async function createWorkbench({
     const path = new URL(request.url()).pathname.replace("/api", "");
     const body = request.headers()["content-type"]?.includes("application/json") ? request.postDataJSON() : undefined;
     state.requests.push({ path, method: request.method(), body: path.startsWith("/account") ? undefined : body });
-    if (clientRequest && path.startsWith("/client/")) return clientRequest(route, path, body);
+    if (clientRequest && path.startsWith("/client/") && path !== "/client/approvals/events") return clientRequest(route, path, body);
     if (path === "/client/context") return route.fulfill({ json: clientContext });
     if (path === "/environment/initialization") {
       if (body?.action === "install") state.initialization.started = true;
@@ -303,9 +307,11 @@ export async function createWorkbench({
     else if (path === "/browser/preferences") {
       if (request.method() === "POST") {
         if (state.failSave) return route.fulfill({ status: 500, body: "浏览器设置保存失败，请重试" });
-        state.settings.browser_home_url = body.browser_home_url;
+        Object.assign(state.settings, body);
+        return route.fulfill({ json: body });
       }
-      result = { browser_home_url: state.settings.browser_home_url };
+      result = { browser_home_url: state.settings.browser_home_url,
+        browser_engine: state.settings.browser_engine || "firefox", chrome_available: false };
     }
     else if (path === "/browser/settings") {
       let tab = state.tabs.find(tab => tab.kind === "browser-settings");
@@ -403,6 +409,20 @@ export async function createWorkbench({
   await page.goto(url || process.env.CAGE_UI_URL || "http://127.0.0.1:5198");
   if (waitForReady && !startupFailure && !state.status.vm_running && clientContext.mode !== "none") await page.getByRole("heading", { name: state.initialization.required ? state.initialization.started ? "安装并检查客机环境" : "为 Cage 准备独立环境" : /^(先启动 Cage 环境|Claude Cage)$/ }).waitFor();
   return { browser, context, page, state, errors };
+}
+
+// Move focus again before the next paint, as happens when the user starts
+// another shortcut before the previous reorder has restored its focus.
+export async function reorderThenFocus(source, key, destination) {
+  const next = await destination.elementHandle();
+  return source.evaluate(async (row, {key, next}) => {
+    row.focus();
+    row.dispatchEvent(new KeyboardEvent("keydown", { key, altKey: true, bubbles: true, cancelable: true }));
+    await Promise.resolve();
+    next.focus();
+    await new Promise(requestAnimationFrame);
+    return document.activeElement === next;
+  }, {key, next});
 }
 
 export async function chooseInline(picker, value) {

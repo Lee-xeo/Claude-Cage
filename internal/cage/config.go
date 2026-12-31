@@ -37,6 +37,10 @@ type Config struct {
 	// TLSClientHelloSplit is loaded from workbench.json beside this file so
 	// older versions with DisallowUnknownFields on config.json stay compatible.
 	TLSClientHelloSplit bool `json:"-"`
+	// BlockThirdPartyTelemetry is loaded from workbench.json for the same reason.
+	BlockThirdPartyTelemetry bool `json:"-"`
+	// DisableCLITelemetry is loaded from workbench.json for the same reason.
+	DisableCLITelemetry bool `json:"-"`
 }
 
 func DefaultConfig() Config {
@@ -67,8 +71,32 @@ func Load(path string) (Config, error) {
 		return c, err
 	}
 	c.TLSClientHelloSplit = loadTLSClientHelloSplit(filepath.Dir(path))
+	c.BlockThirdPartyTelemetry = loadBlockThirdPartyTelemetry(filepath.Dir(path))
+	c.DisableCLITelemetry = loadDisableCLITelemetry(filepath.Dir(path))
 	c.GuestProfile, err = guestprofile.Load(filepath.Dir(path))
 	return c, err
+}
+
+func loadDisableCLITelemetry(dir string) bool {
+	var prefs struct {
+		DisableCLITelemetry bool `json:"disable_cli_telemetry"`
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "workbench.json"))
+	if err != nil || len(data) > 1<<20 || json.Unmarshal(data, &prefs) != nil {
+		return false
+	}
+	return prefs.DisableCLITelemetry
+}
+
+func loadBlockThirdPartyTelemetry(dir string) bool {
+	var prefs struct {
+		BlockThirdPartyTelemetry bool `json:"block_third_party_telemetry"`
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "workbench.json"))
+	if err != nil || len(data) > 1<<20 || json.Unmarshal(data, &prefs) != nil {
+		return false
+	}
+	return prefs.BlockThirdPartyTelemetry
 }
 
 func loadTLSClientHelloSplit(dir string) bool {

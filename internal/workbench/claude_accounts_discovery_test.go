@@ -64,19 +64,19 @@ func TestClaudeDefaultDiscoveryJoinAndLiveIdentity(t *testing.T) {
 	join(a, 409)
 	current = a
 	join(a, 200)
-	choice, err := s.selectClaudeAccount("", false, "/p")
+	choice, err := s.selectClaudeAccount("auto", false, "/p")
 	if err != nil || choice.Subject != a.subject() || choice.GuestID != "default" || !validClaudeID(choice.ID) {
 		t.Fatal(choice, err)
 	}
 	current = b
-	if _, err = s.selectClaudeAccount("", false, "/p"); err == nil {
+	if _, err = s.selectClaudeAccount("auto", false, "/p"); err == nil {
 		t.Fatal("selected a default identity that was no longer present")
 	}
 	if v := panel(); len(v.Accounts) != 2 || v.Accounts[1].Email != b.Email || v.Accounts[1].Enabled || v.Accounts[0].Status != "changed" {
 		t.Fatal(v)
 	}
 	join(b, 200)
-	joined, err := s.selectClaudeAccount("", false, "/p")
+	joined, err := s.selectClaudeAccount("auto", false, "/p")
 	if err != nil || joined.ID == choice.ID || joined.Subject != b.subject() || choice.Subject != a.subject() {
 		t.Fatalf("selection lost the original snapshot: %+v %+v %v", choice, joined, err)
 	}
@@ -84,7 +84,7 @@ func TestClaudeDefaultDiscoveryJoinAndLiveIdentity(t *testing.T) {
 		t.Fatalf("inherited A's quota or registered B twice: %+v", v)
 	}
 	unavailable = true
-	if _, err = s.selectClaudeAccount("", false, "/p"); err == nil {
+	if _, err = s.selectClaudeAccount("auto", false, "/p"); err == nil {
 		t.Fatal("stale default identity passed a failed live check")
 	}
 	if v := panel(); v.DetectionStatus != "unavailable" || v.DetectionError == "" || v.Detected != nil {
@@ -579,6 +579,31 @@ func TestFailedBrowserLoginDoesNotConfirmPreviousCredentials(t *testing.T) {
 	if got := s.claudeAccounts.loginNotice; got != "" {
 		t.Fatalf("other account received this failure: %q", got)
 	}
+}
+
+func TestClaudeLoginProbeDeadlineIsLocal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slow, slowList := usageServer(t, 1)
+		normal, normalList := usageServer(t, 1)
+		slow.claudeAccounts.probeBudget = 2 * time.Minute
+		check := func(ctx context.Context, s *Server, id string, want time.Duration) {
+			t.Helper()
+			s.claudeAccounts.probe = func(ctx context.Context, _ string) (claudeGuestSnapshot, error) {
+				<-ctx.Done()
+				return claudeGuestSnapshot{}, ctx.Err()
+			}
+			start := time.Now()
+			err := s.confirmClaudeLogin(ctx, id)
+			if elapsed := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || elapsed != want {
+				t.Fatalf("login returned %v after %v, want deadline after %v", err, elapsed, want)
+			}
+		}
+		check(t.Context(), normal, normalList.Accounts[0].ID, 20*time.Second)
+		check(t.Context(), slow, slowList.Accounts[0].ID, 2*time.Minute)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		check(ctx, slow, slowList.Accounts[0].ID, time.Second)
+	})
 }
 
 func TestOlderClaudeLoginErrorPreservesNewLoginNotice(t *testing.T) {

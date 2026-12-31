@@ -2,6 +2,56 @@ import Cocoa
 import UniformTypeIdentifiers
 
 enum CageSharedClipboard {
+    enum Content {
+        case files([URL])
+        case text(String)
+        case png(Data)
+        case imageTooLarge
+    }
+
+    // AppKit can stop at a broken representation even if the same item
+    // contains a usable bitmap. Never inspect app-private data or take a
+    // different picture from another item to replace the first one.
+    private static let bitmapTypes = Set([UTType.png, .tiff, .jpeg, .gif, .bmp, .heic, .heif, .webP]
+        .map { NSPasteboard.PasteboardType($0.identifier) })
+
+    private static func bitmap(_ board: NSPasteboard, revision: Int) -> NSBitmapImageRep? {
+        guard board.changeCount == revision else { return nil }
+        if let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation,
+           let bitmap = NSBitmapImageRep(data: tiff) { return bitmap }
+        guard board.changeCount == revision, let items = board.pasteboardItems, items.count == 1 else { return nil }
+        let item = items[0]
+        let types = item.types.filter(bitmapTypes.contains)
+        guard types.count > 1 else { return nil }
+        for type in types {
+            guard board.changeCount == revision else { return nil }
+            if let data = item.data(forType: type), let bitmap = NSBitmapImageRep(data: data) { return bitmap }
+        }
+        return nil
+    }
+
+    // Lazy data providers may yield to a new copy while we read. A stale
+    // snapshot must not become an empty selection or paste the newer copy.
+    static func read(_ board: NSPasteboard, revision: Int) -> Content? {
+        guard board.changeCount == revision else { return nil }
+        let content: Content
+        if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+            content = .files(urls)
+        } else if let text = text(board) {
+            content = .text(text)
+        } else if let bitmap = bitmap(board, revision: revision) {
+            if bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0,
+               bitmap.pixelsWide <= 40_000_000 / bitmap.pixelsHigh,
+               let png = bitmap.representation(using: .png, properties: [:]), png.count <= 20 * 1024 * 1024 {
+                content = .png(png)
+            } else { content = .imageTooLarge }
+        } else {
+            guard board.changeCount == revision else { return nil }
+            content = .text(board.string(forType: .string) ?? "")
+        }
+        return board.changeCount == revision ? content : nil
+    }
+
     // Spreadsheet and Office cell formats that publish a rendered image preview
     // (TIFF/PNG/PDF) alongside the cell text. Reading the image preview would
     // materialize lazy NSPasteboardItemDataProviders and replace the host copy

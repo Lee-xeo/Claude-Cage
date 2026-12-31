@@ -7,7 +7,7 @@ import "testing"
 
 func TestWHPXMachineCompatibility(t *testing.T) {
 	for _, accel := range []string{"whpx", "kvm", "hvf", "nvmm"} {
-		want := "q35,accel=" + accel
+		want := "q35,accel=" + accel + ",vmport=off"
 		if accel == "whpx" {
 			want += ",kernel-irqchip=off"
 		}

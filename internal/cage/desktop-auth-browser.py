@@ -4,17 +4,14 @@ from contextlib import closing
 import json
 import os
 import re
-import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
-LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
-POSIX_LOCALE_RE = re.compile(r"^([A-Za-z]{2,3})_([A-Za-z]{2,3})(?:\.[^@\s]+)?(?:@[^\s]+)?$")
 DESKTOP_UPDATE_LOCALE_RE = re.compile(r"^[A-Za-z0-9-]+$")
 DESKTOP_UPDATE_OPENER = "/usr/local/bin/xdg-open"
 
@@ -61,85 +58,205 @@ def request_workbench(*args):
     return False
 
 
-def valid_language(value):
-    value = (value or "").strip()
-    return value if LANG_RE.match(value) else ""
-
-
-def language_from_locale(value):
-    match = POSIX_LOCALE_RE.match((value or "").strip())
-    if not match:
-        return ""
-    return valid_language(f"{match.group(1).lower()}-{match.group(2).upper()}")
-
-
-def read_env_file_language(path):
-    try:
-        for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
-            key, sep, val = line.partition("=")
-            if sep and key.strip() == "BROWSER_LANG":
-                lang = valid_language(val.strip().strip("'\""))
-                if lang:
-                    return lang
-    except OSError:
-        pass
-    return ""
-
-
-def resolve_language(env=None, runtime_dir="", env_file="/etc/workbench/browser.env"):
-    env = os.environ if env is None else env
-    runtime_dir = runtime_dir or env.get("XDG_RUNTIME_DIR", "")
-    if runtime_dir:
-        try:
-            lang = valid_language(Path(runtime_dir, "browser-language").read_text(encoding="utf-8", errors="replace"))
-            if lang:
-                return lang
-        except OSError:
-            pass
-    for candidate in (
-        valid_language(env.get("BROWSER_LANG", "")),
-        read_env_file_language(env_file),
-        language_from_locale(env.get("LC_ALL", "")),
-        language_from_locale(env.get("LANG", "")),
-    ):
-        if candidate:
-            return candidate
-    return "en-US"
-
-
 def firefox_profile():
     return Path.home() / ".mozilla/firefox/default"
 
 
-def save_language_prefs(profile_dir, lang, tabs=False):
-    profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    prefs = {
-        "intl.accept_languages": ",".join(dict.fromkeys([lang, lang.split("-")[0]])),
-        "intl.locale.requested": lang,
-        "browser.shell.checkDefaultBrowser": False,
-        "browser.aboutwelcome.enabled": False,
-        "browser.startup.homepage_override.mstone": "ignore",
-        "browser.startup.page": 0,
-        "browser.startup.couldRestoreSession.count": -1,
-        "browser.sessionstore.resume_from_crash": False,
-        "network.trr.mode": 5,
-        "network.http.http3.enable": False,
-        "media.peerconnection.enabled": False,
-    }
-    if tabs:
-        prefs["toolkit.legacyUserProfileCustomizations.stylesheets"] = True
-        prefs["browser.tabs.closeWindowWithLastTab"] = False
-        prefs["browser.tabs.warnOnClose"] = False
-    # Keep unrelated user preferences, including any existing user.js entries.
-    path = profile_dir / "user.js"
-    existing = path.read_text() if path.exists() else ""
-    lines = [line for line in existing.splitlines()
-             if not any(line.startswith('user_pref("' + key + '",') for key in prefs)]
-    lines.extend(f'user_pref("{key}", {json.dumps(value)});' for key, value in prefs.items())
-    import tempfile
-    with tempfile.NamedTemporaryFile(mode="w", dir=profile_dir, delete=False) as out:
-        out.write("\n".join(lines) + "\n")
-    os.replace(out.name, path)
+OLD_TOOLBAR = "#TabsToolbar, #nav-bar, #PersonalToolbar { visibility: collapse !important; }"
+FIREFOX = "firefox-esr"
+CHROME = "/usr/bin/google-chrome-stable"
+CRASH_RESTORE = "browser.sessionstore.resume_from_crash"
+
+# Only for upgrading profiles. Firefox copies user.js entries to prefs.js.
+# Match the former values, never erase a preference by name alone.
+OLD_STARTUP = {
+    "browser.shell.checkDefaultBrowser": False,
+    "browser.aboutwelcome.enabled": False,
+    "browser.startup.homepage_override.mstone": "ignore",
+    "browser.startup.page": 0,
+    "browser.startup.couldRestoreSession.count": -1,
+    CRASH_RESTORE: False,
+    "network.trr.mode": 5,
+    "network.http.http3.enable": False,
+    "media.peerconnection.enabled": False,
+    "focusmanager.testmode": False,
+    "extensions.startupScanScopes": 8,
+    "extensions.enabledScopes": 13,
+    "browser.tabs.closeWindowWithLastTab": False,
+    "browser.tabs.warnOnClose": False,
+}
+
+# A terminated WebDriver session can leave Firefox ESR's automation
+# preferences on disk, including disabled security checks. This frozen
+# migration list only applies with Firefox's own "applied" marker present.
+OLD_AUTOMATION = {
+    "app.normandy.api_url": "",
+    "app.update.disabledForTesting": True,
+    "apz.axis_lock.mode": 0,
+    "apz.content_response_timeout": 60000,
+    "browser.backup.enabled": False,
+    "browser.contentblocking.introCount": 99,
+    "browser.discovery.enabled": False,
+    "browser.dom.window.dump.enabled": True,
+    "browser.download.panel.shown": True,
+    "browser.http.blank_page_with_error_response.enabled": True,
+    "browser.ml.enable": False,
+    "browser.newtabpage.activity-stream.asrouter.userprefs.cfr.features": False,
+    "browser.newtabpage.activity-stream.showSponsoredTopSites": False,
+    "browser.newtabpage.activity-stream.testing.shouldInitializeFeeds": False,
+    "browser.pagethumbnails.capturing_disabled": True,
+    "browser.region.network.url": "",
+    "browser.safebrowsing.blockedURIs.enabled": False,
+    "browser.safebrowsing.downloads.enabled": False,
+    "browser.safebrowsing.malware.enabled": False,
+    "browser.safebrowsing.phishing.enabled": False,
+    "browser.search.update": False,
+    CRASH_RESTORE: False,
+    "browser.shell.checkDefaultBrowser": False,
+    "browser.startup.couldRestoreSession.count": -1,
+    "browser.startup.homepage_override.mstone": "ignore",
+    "browser.tabs.remote.unloadDelayMs": 0,
+    "browser.tabs.unloadOnLowMemory": False,
+    "browser.tabs.warnOnClose": False,
+    "browser.tabs.warnOnCloseOtherTabs": False,
+    "browser.tabs.warnOnOpen": False,
+    "browser.toolbars.bookmarks.visibility": "never",
+    "browser.topsites.contile.enabled": False,
+    "browser.translations.enable": False,
+    "browser.urlbar.merino.endpointURL": "",
+    "browser.urlbar.merino.ohttpConfigURL": "",
+    "browser.urlbar.merino.ohttpRelayURL": "",
+    "browser.urlbar.suggest.searches": False,
+    "browser.usedOnWindows10.introURL": "",
+    "browser.warnOnQuit": False,
+    "datareporting.healthreport.documentServerURI": "http://%(server)s/dummy/healthreport/",
+    "datareporting.healthreport.logging.consoleEnabled": False,
+    "datareporting.healthreport.service.enabled": False,
+    "datareporting.healthreport.service.firstRun": False,
+    "datareporting.healthreport.uploadEnabled": False,
+    "datareporting.policy.dataSubmissionEnabled": False,
+    "datareporting.policy.dataSubmissionPolicyAccepted": False,
+    "datareporting.policy.dataSubmissionPolicyBypassNotification": True,
+    "datareporting.usage.uploadEnabled": False,
+    "dom.disable_open_during_load": False,
+    "dom.file.createInChild": True,
+    "dom.input_events.security.minNumTicks": 0,
+    "dom.input_events.security.minTimeElapsedInMS": 0,
+    "dom.ipc.processPriorityManager.enabled": False,
+    "dom.ipc.reportProcessHangs": False,
+    "dom.max_chrome_script_run_time": 0,
+    "dom.max_script_run_time": 0,
+    "dom.navigation.navigationRateLimit.count": 0,
+    "dom.permissions.testing.enabled": True,
+    "dom.push.connection.enabled": False,
+    "dom.screenorientation.allow-lock": True,
+    "dom.successive_dialog_time_limit": 0,
+    "extensions.autoDisableScopes": 0,
+    "extensions.blocklist.detailsURL": "http://%(server)s/extensions-dummy/blocklistDetailsURL",
+    "extensions.blocklist.itemURL": "http://%(server)s/extensions-dummy/blocklistItemURL",
+    "extensions.enabledScopes": 5,
+    "extensions.formautofill.addresses.enabled": False,
+    "extensions.formautofill.creditCards.enabled": False,
+    "extensions.getAddons.cache.enabled": False,
+    "extensions.getAddons.discovery.api_url": "data:, ",
+    "extensions.getAddons.get.url": "http://%(server)s/extensions-dummy/repositoryGetURL",
+    "extensions.getAddons.search.browseURL": "http://%(server)s/extensions-dummy/repositoryBrowseURL",
+    "extensions.hotfix.url": "http://%(server)s/extensions-dummy/hotfixURL",
+    "extensions.installDistroAddons": False,
+    "extensions.systemAddon.update.enabled": False,
+    "extensions.update.background.url": "http://%(server)s/extensions-dummy/updateBackgroundURL",
+    "extensions.update.enabled": False,
+    "extensions.update.notifyUser": False,
+    "extensions.update.url": "http://%(server)s/extensions-dummy/updateURL",
+    "focusmanager.testmode": True,
+    "general.useragent.updates.enabled": False,
+    "geo.prompt.open_system_prefs": False,
+    "geo.provider.network.url": "",
+    "geo.provider.testing": True,
+    "geo.wifi.scan": False,
+    "identity.fxaccounts.auth.uri": "https://{server}/dummy/fxa",
+    "mousewheel.allow_scrolling_more_than_one_page": True,
+    "network.captive-portal-service.enabled": False,
+    "network.connectivity-service.enabled": False,
+    "network.http.prompt-temp-redirect": False,
+    "network.manage-offline-status": False,
+    "network.sntp.pools": "%(server)s",
+    "permissions.isolateBy.userContext": True,
+    "places.semanticHistory.featureGate": False,
+    "privacy.trackingprotection.enabled": False,
+    "privacy.trackingprotection.pbmode.enabled": False,
+    "remote.prefs.recommended.applied": True,
+    "security.certerrors.mitm.priming.enabled": False,
+    "security.fileuri.strict_origin_policy": False,
+    "security.notification_enable_delay": 0,
+    "security.remote_settings.intermediates.enabled": False,
+    "security.webauthn.related_origin_requests_mode": 1,
+    "services.settings.loglevel": "off",
+    "services.settings.server": "data:,#remote-settings-dummy/v1",
+    "signon.autofillForms": False,
+    "signon.management.page.breach-alerts.enabled": False,
+    "signon.management.page.vulnerable-passwords.enabled": False,
+    "signon.rememberSignons": False,
+    "startup.homepage_welcome_url": "about:blank",
+    "startup.homepage_welcome_url.additional": "",
+    "telemetry.fog.test.localhost_port": -1,
+    "termsofuse.bypassNotification": True,
+    "threads.lower_mainthread_priority_in_background.enabled": False,
+    "toolkit.startup.max_resumed_crashes": -1,
+    "toolkit.telemetry.server": "https://%(server)s/telemetry-dummy/",
+    "widget.windows.window_occlusion_tracking.enabled": False,
+}
+
+
+def pref_lines(values):
+    return {f'user_pref("{key}", {json.dumps(value)});' for key, value in values.items()}
+
+
+def prepare_profile(profile):
+    import runpy
+    prefs = runpy.run_path(str(Path(__file__).with_name("firefox-profile.py")))
+    replace_prefs = prefs["replace_prefs"]
+    startup = profile / "user.js"
+    saved = profile / "prefs.js"
+    original = startup.read_text() if startup.exists() else ""
+    entries = set(original.splitlines())
+    # Retire only our exact rule. Keep user styles, bookmarks and sessions.
+    sheet = profile / "chrome/userChrome.css"
+    if sheet.is_file():
+        css = sheet.read_text()
+        replace_prefs(sheet, css, [line for line in css.splitlines(keepends=True)
+                                    if line.strip() != OLD_TOOLBAR])
+    manifest = Path.home() / ".mozilla/native-messaging-hosts/desktop.tabs.json"
+    if profile == firefox_profile() and manifest.is_file() and "tabs@desktop.local" in manifest.read_text():
+        manifest.unlink()
+    legacy = set()
+    if ('user_pref("browser.startup.page", 0);' in entries and
+            'user_pref("network.trr.mode", 5);' in entries):
+        legacy = pref_lines(OLD_STARTUP)
+        locale = re.search(r'^user_pref\("intl\.locale\.requested", "([A-Za-z0-9-]+)"\);$', original, re.M)
+        if locale:
+            lang = locale[1]
+            legacy.update(pref_lines(prefs["language_prefs"](lang)))
+        legacy.intersection_update(entries)
+
+    # Update prefs.js before removing the old startup entries, so a failed
+    # migration can safely run again. Never replace the Firefox profile.
+    if saved.exists() and legacy:
+        content = saved.read_text()
+        obsolete = legacy.copy()
+        if 'user_pref("remote.prefs.recommended.applied", true);' in content:
+            obsolete.update(pref_lines(OLD_AUTOMATION))
+        replace_prefs(saved, content, [line for line in content.splitlines(keepends=True)
+                                       if line.strip() not in obsolete])
+
+    # Firefox defers interrupted sessions for manual restore instead of
+    # opening a recovery tab alongside the homepage. Keep explicit choices.
+    defaults = {CRASH_RESTORE: False}
+    if not saved.exists() and not original:
+        defaults.update({"browser.shell.checkDefaultBrowser": False,
+                         "browser.aboutwelcome.enabled": False,
+                         "browser.startup.homepage_override.mstone": "ignore"})
+    prefs["prepare"](profile, defaults=defaults, legacy=legacy)
 
 
 def clean_environment(env=None):
@@ -177,6 +294,7 @@ def sign_in(url):
 
 
 MAX_ADDRESS = 8192
+CONTROLLER_OPEN_TIMEOUT = 20
 
 
 def browser_address(address):
@@ -199,7 +317,20 @@ def send_account_address(path, address, login_id="", action="open"):
             data = (login_id + "\0" + action + "\0").encode("ascii") + data
         connection.sendall(data)
         connection.shutdown(socket.SHUT_WR)
+        # Desktop can start the browser on demand.
+        if action != "--finish-login" and not path.with_name("browser-only").is_file():
+            connection.settimeout(CONTROLLER_OPEN_TIMEOUT + 1)
         return 0 if connection.recv(1) == b"1" else 1
+
+
+def browser_failure_time(account):
+    # A failed unit loses its runtime directory. Only a new failure
+    # of this display counts, even if it happened during request_workbench.
+    marker = Path.home() / ".local/share/desktop-profiles" / account / "browser-start.failed"
+    try:
+        return marker.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
 
 
 def account_opener(args):
@@ -207,6 +338,12 @@ def account_opener(args):
         return 2
     account, *args = args
     login_id = ""
+    desktop_pid = ""
+    if args[0] == "--desktop-pid":
+        if len(args) != 3 or not re.fullmatch(r"[1-9][0-9]*", args[1]) or args[2] != "--stdin":
+            return 2
+        desktop_pid = args[1]
+        args = args[2:]
     if args[0] == "--login-id":
         if len(args) < 3 or not re.fullmatch(r"[a-f0-9]{24}", args[1]):
             return 2
@@ -219,6 +356,8 @@ def account_opener(args):
     if not login_id and not args[0].startswith(("-", "http://", "https://", "about:")):
         os.execv(DESKTOP_UPDATE_OPENER, [DESKTOP_UPDATE_OPENER, args[0]])
     path = Path("/run", "desktop-" + account, "account-browser.sock")
+    if args == ["--show-desktop"] and not login_id:
+        return send_account_address(path, "", "0" * 24, "--show-desktop")
     if args[0] in ("--finish-login", "--resume-login"):
         if not login_id:
             return 2
@@ -226,16 +365,54 @@ def account_opener(args):
             return 0
         return send_account_address(path, "", login_id, args[0])
     data = sys.stdin.buffer.read(MAX_ADDRESS + 1).decode("utf-8") if args[0] == "--stdin" else args[0]
+    # Interactive Code uses the same one-shot handoff as shell links. The
+    # workbench resolves the live PTY to its account, even if the browser has
+    # a different display ID. Never put the authorization URL in sudo argv.
+    if (args[0] != "--stdin" and not login_id and re.fullmatch("[a-f0-9]{32}", os.getenv("TERM_SESSION_ID", ""))
+            and urlsplit(data).path.rstrip("/") in ("/oauth/authorize", "/cai/oauth/authorize") and sign_in(urlsplit(data))):
+        browser_address(data)
+        return subprocess.run([DESKTOP_UPDATE_OPENER, "--account-id", account, "--stdin"],
+                              input=data.encode()).returncode
     # The host has already started a browser for explicit logins and stdin
     # opens. An interactive /login can outlive that browser by hours.
     if args[0] != "--stdin" and (not path.exists() or not login_id and sign_in(urlsplit(data))):
         browser_address(data)
+        previous_failure = browser_failure_time(account)
         requested = request_workbench("--account-id", account, "--account-browser")
         if requested and not path.exists():
             deadline = time.monotonic() + 45
             while not path.exists() and time.monotonic() < deadline:
+                failure = browser_failure_time(account)
+                if failure is not None and failure != previous_failure:
+                    return 1
                 time.sleep(0.1)
+    if desktop_pid and path.with_name("browser-only").is_file() and sign_in(urlsplit(data)):
+        import tempfile
+        # Only this display may hand the login back. The service's runtime
+        # directory disappears when Firefox stops. Never persist the URL.
+        marker = path.with_name("login-desktop")
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
+            out.write(desktop_pid)
+        os.replace(out.name, marker)
+        result = 1
+        try:
+            result = send_account_address(path, data, login_id)
+            return result
+        finally:
+            if result:
+                marker.unlink(missing_ok=True)
     return send_account_address(path, data, login_id)
+
+
+def client_windows(connection):
+    from Xlib import X
+    root = connection.screen().root
+    # Prefer the topmost window when a process has several open.
+    for name in ("_NET_CLIENT_LIST_STACKING", "_NET_CLIENT_LIST"):
+        clients = root.get_full_property(connection.intern_atom(name), X.AnyPropertyType)
+        if clients:
+            return [connection.create_resource_object("window", wid) for wid in reversed(clients.value)]
+    return root.query_tree().children
 
 
 def close_browser_windows(children):
@@ -244,15 +421,11 @@ def close_browser_windows(children):
     from Xlib import X, display, error, protocol
     try:
         with closing(display.Display()) as connection:
-            root = connection.screen().root
-            clients = root.get_full_property(connection.intern_atom("_NET_CLIENT_LIST"), X.AnyPropertyType)
-            windows = ([connection.create_resource_object("window", wid) for wid in clients.value]
-                       if clients else root.query_tree().children)
             pids = {child.pid for child in children}
             wm_pid = connection.intern_atom("_NET_WM_PID")
             protocols = connection.intern_atom("WM_PROTOCOLS")
             close = connection.intern_atom("WM_DELETE_WINDOW")
-            for window in windows:
+            for window in client_windows(connection):
                 try:
                     owner = window.get_full_property(wm_pid, X.AnyPropertyType)
                     if owner and owner.value[0] in pids and close in (window.get_wm_protocols() or []):
@@ -265,51 +438,165 @@ def close_browser_windows(children):
         pass
 
 
-def serve_account_browser(browser_only, tabs=False):
-    # This process inherits the selected Desktop display, keyring and network
-    # namespace. Only its workspace user can reach this filesystem socket.
+def handoff(address):
+    # Keep authorization parameters out of ps and service diagnostics. A
+    # loopback redirect is consumed once and expires even on startup failure.
+    if not address.startswith(("http://", "https://")):
+        return address
+    # The homepage may wait behind a first-run dialog. Simple origins
+    # have no credentials or path data and need no temporary redirect.
+    parts = urlsplit(address)
+    if parts.path in ("", "/") and not parts.query and not parts.fragment:
+        return address
+    # Window activation also invokes this module in a fresh interpreter.
+    # Only actual link handoffs need the HTTP server and its dependencies.
+    import secrets
+    import threading
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import TCPServer
+    path = "/" + secrets.token_urlsafe(24)
+
+    class Redirect(BaseHTTPRequestHandler):
+        timeout = 2
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path != path:
+                self.send_error(404)
+                return
+            self.send_response(302)
+            self.send_header("Location", quote(address, safe=":/?#[]@!$&'()*+,;=%~"))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.server.used = True
+
+    # HTTPServer resolves a hostname synchronously on bind. A slow resolver
+    # must not block the account opener or the launch of a loopback redirect.
+    server = TCPServer(("127.0.0.1", 0), Redirect)
+    server.used = False
+
+    def deliver():
+        with server:
+            deadline = time.monotonic() + CONTROLLER_OPEN_TIMEOUT
+            while not server.used and time.monotonic() < deadline:
+                server.timeout = max(0, deadline - time.monotonic())
+                server.handle_request()
+
+    threading.Thread(target=deliver, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_address[1]}{path}"
+
+
+def activate(pid):
+    import select
+    try:
+        from Xlib import X, Xatom, display, error, protocol
+    except ImportError:
+        # Older installations may have xdotool without python3-xlib.
+        return activate_legacy(pid)
+
+    try:
+        with closing(display.Display()) as connection:
+            root = connection.screen().root
+            active = connection.intern_atom("_NET_ACTIVE_WINDOW")
+            owner = connection.intern_atom("_NET_WM_PID")
+
+            def belongs_to_app(window):
+                try:
+                    prop = window.get_full_property(owner, Xatom.CARDINAL)
+                    return (prop and len(prop.value) == 1 and prop.value[0] == pid
+                            and window.get_attributes().map_state == X.IsViewable)
+                except error.BadWindow:
+                    return False
+
+            # Subscribe before raising the window. Openbox can clear the
+            # active property briefly between the old and new focus events.
+            root.change_attributes(event_mask=X.PropertyChangeMask)
+            target = next((w for w in client_windows(connection) if belongs_to_app(w)), None)
+            if target is None:
+                raise OSError("No visible window for this application")
+            root.send_event(protocol.event.ClientMessage(
+                window=target, client_type=active, data=(32, [2, X.CurrentTime, 0, 0, 0])),
+                event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+            deadline = time.monotonic() + 3
+            while True:
+                prop = root.get_full_property(active, Xatom.WINDOW)
+                if prop and len(prop.value) == 1 and prop.value[0] == target.id and belongs_to_app(target):
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or (not connection.pending_events() and
+                                      not select.select([connection], [], [], remaining)[0]):
+                    raise OSError("Application window did not become active")
+                for _ in range(connection.pending_events()):
+                    connection.next_event()
+    except (error.DisplayError, error.ConnectionClosedError, error.XError) as exc:
+        raise OSError("Application display unavailable") from exc
+
+
+def activate_legacy(pid):
+    # With --pid alone, xdotool search consumes the next command as its
+    # pattern. Resolve the ID separately on this account's private display.
+    windows = subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(pid)],
+                             timeout=3, capture_output=True).stdout.splitlines()
+    if not windows:
+        raise OSError("No visible window for this application")
+    result = subprocess.run(["xdotool", "windowactivate", "--sync", windows[0],
+                             "getactivewindow", "getwindowpid"], timeout=3, capture_output=True)
+    if result.returncode or result.stdout.strip() != str(pid).encode():
+        raise OSError("Application window did not become active")
+
+
+def browser_options(home):
+    settings = home.parent / "browser.json"
+    options = json.loads(settings.read_text()) if settings.is_file() else {}
+    imported = settings.with_name('browser-state.json')
+    if imported.is_symlink():
+        raise ValueError('Unexpected imported browser settings')
+    if imported.is_file():
+        engine = json.loads(imported.read_text())['engine']
+        if engine not in ('firefox', 'chrome'):
+            raise ValueError('Unsupported imported browser')
+        if engine == 'chrome' and not os.access(CHROME, os.X_OK):
+            raise RuntimeError('Install Chrome to open the imported browser login data')
+        options['engine'] = engine
+    return options
+
+
+def serve_account_browser(browser_only):
     runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    options = browser_options(Path.home())
+    home = browser_address(options.get("home", "about:newtab"))
+    chrome = options.get("engine") == "chrome" and os.access(CHROME, os.X_OK)
     profile = firefox_profile()
-    browser = shutil.which("firefox-esr")
-    if not browser:
-        return 1
-    lang = resolve_language(os.environ, str(runtime))
     env = clean_environment()
     env.pop("CLAUDE_CONFIG_DIR", None)
-    flags = browser_flags(profile)
     children = []
-    if tabs:
-        # Only the opener can submit a saved login URL. It stays off argv and
-        # never enters the display's tab stream.
-        save_language_prefs(profile, lang, tabs=True)
-        controller = subprocess.Popen(
-            ["/usr/bin/node", str(Path(__file__).with_name("account-tabs.mjs")),
-             "browser" if browser_only else "desktop"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
-        )
-        children.append(controller)
 
     def open_address(address):
         nonlocal children
         address = browser_address(address)
-        if tabs:
-            import select
-            controller.stdin.write((json.dumps(address) + "\n").encode())
-            controller.stdin.flush()
-            if not select.select([controller.stdout], [], [], 20)[0] or controller.stdout.readline() != b"1\n":
-                raise OSError("browser could not open the page")
-            return
         children = [child for child in children if child.poll() is None]
-        if not children:
-            save_language_prefs(profile, lang)
-        elif not address and browser_only:
+        if not address and children:
+            if not browser_only:
+                activate(children[0].pid)
             return
-        child = subprocess.Popen(
-            [browser, *flags, "--new-tab" if children else "--new-window", address or "about:newtab"], env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        # Firefox normally forwards a new tab to its profile's existing
-        # process and exits. Report an immediate startup or forwarding error.
+        if not address or address == "about:newtab":
+            address = home
+        if chrome:
+            command = [CHROME, "--user-data-dir=" + str(Path.home() / ".config/google-chrome"),
+                       "--no-default-browser-check"]
+        else:
+            if not children:
+                prepare_profile(profile)
+            command = [FIREFOX, *browser_flags(profile), "--new-tab" if children else "--new-window"]
+        session_restore = Path.home().parent / 'browser-session.pending'
+        if not children and session_restore.is_file():
+            command.append('--restore-last-session')
+        already_open = bool(children)
+        child = subprocess.Popen([*command, handoff(address)], env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             code = child.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
@@ -317,6 +604,10 @@ def serve_account_browser(browser_only, tabs=False):
         else:
             if code:
                 raise OSError("browser could not open the page")
+        session_restore.unlink(missing_ok=True)
+        # On cold launch Openbox focuses the new window when it is mapped.
+        if already_open and not browser_only:
+            activate(children[0].pid)
 
     # Only an explicit Code login may be resumed. Never write its URL to a
     # workbench event, profile metadata or log. The CLI releases it on exit.
@@ -329,6 +620,10 @@ def serve_account_browser(browser_only, tabs=False):
         key, action, address = message.split("\0", 2)
         if not re.fullmatch("[a-f0-9]{24}", key):
             raise ValueError("invalid login")
+        if action == "--show-desktop" and not browser_only:
+            if any(child.poll() is None for child in children):
+                activate(int((runtime / "app-pid").read_text()))
+            return
         if action == "--finish-login":
             pending.pop(key, None)
             return
@@ -352,15 +647,18 @@ def serve_account_browser(browser_only, tabs=False):
 
     path = runtime / "account-browser.sock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
-        server.bind(str(path))
+        bound = False
         try:
+            signal.signal(signal.SIGTERM, stop)
+            # Publish the opener only after starting the standalone browser.
+            if browser_only:
+                open_address("")
+            server.bind(str(path))
+            bound = True
             path.chmod(0o600)
             server.listen(8)
             server.settimeout(0.5)
-            signal.signal(signal.SIGTERM, stop)
-            if browser_only:
-                open_address("")
-            while (not tabs and not browser_only) or any(child.poll() is None for child in children):
+            while not browser_only or any(child.poll() is None for child in children):
                 for key, (_, deadline) in list(pending.items()):
                     if deadline <= time.monotonic():
                         del pending[key]
@@ -374,19 +672,17 @@ def serve_account_browser(browser_only, tabs=False):
                         with connection.makefile("rb") as incoming:
                             handle_request(incoming.read(MAX_ADDRESS + 64).decode("utf-8"))
                         connection.sendall(b"1")
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
                         # A failed open closes this request without exposing its URL.
                         pass
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            path.unlink(missing_ok=True)
+            if bound:
+                path.unlink(missing_ok=True)
             running = [child for child in children if child.poll() is None]
             if running:
                 try:
-                    if tabs:
-                        controller.stdin.close()
-                    else:
-                        close_browser_windows(running)
+                    close_browser_windows(running)
                     deadline = time.monotonic() + 3
                     for child in running:
                         child.wait(timeout=max(0, deadline - time.monotonic()))
@@ -413,34 +709,31 @@ def main(address):
         return 2
     if claude_desktop_update(url) and request_workbench("--desktop-update"):
         return 0
-    browser = shutil.which("firefox-esr")
-    if not browser:
-        return 1
+    browser = FIREFOX
     temporary = os.environ["XDG_RUNTIME_DIR"]
-    lang = resolve_language(os.environ, temporary)
     env = clean_environment(os.environ)
     regular = firefox_profile()
     if Path(temporary, "account-browser").is_file():
         return send_account_address(Path(temporary, "account-browser.sock"), address)
     try:
-        save_language_prefs(regular, lang)
+        prepare_profile(regular)
     except OSError:
         pass
-    os.execve(browser, [browser, *browser_flags(regular), address], env)
+    os.execvpe(browser, [browser, *browser_flags(regular), address], env)
 
 
 if __name__ == "__main__":
     try:
         args = sys.argv[1:]
-        if len(args) == 2 and args[0] in ("--serve", "--serve-tabs") and args[1] in ("browser", "start"):
-            sys.exit(serve_account_browser(args[1] == "browser", args[0] == "--serve-tabs"))
+        if len(args) == 2 and args[0] == "--serve" and args[1] in ("browser", "start"):
+            sys.exit(serve_account_browser(args[1] == "browser"))
         if args and args[0] == "--account-id":
             result = account_opener(args[1:])
             if result == 1:
-                print("账号浏览器未能打开页面，请先打开此配置。", file=sys.stderr)
+                raise OSError("browser unavailable")
             sys.exit(result)
         sys.exit(main(args[0]) if len(args) == 1 else 2)
     except (OSError, ValueError):
         if len(sys.argv) > 1 and sys.argv[1] == "--account-id":
-            print("账号浏览器未能打开页面，请先打开此配置。", file=sys.stderr)
+            print("浏览器未能打开页面，请检查浏览器后重试。", file=sys.stderr)
         sys.exit(1)

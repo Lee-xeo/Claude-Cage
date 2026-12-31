@@ -1,3 +1,14 @@
+// Both default and account displays must leave keyboard focus on workbench
+// controls, including dialogs and menus rendered outside the sidebar.
+// A control that requested a switch may hand off its own focus, but not
+// the focus of another control selected while the switch was pending.
+export function workbenchHasFocus(trigger) {
+  const active = document.activeElement;
+  return active !== trigger && Boolean(active?.closest(
+    ".chrome, .account-desktop-nav, .terminal-divider, .project-heading, [data-browser-dialog], [role=dialog], [role=menu], #terminal-create-menu",
+  ));
+}
+
 // SSH can accept the socket but never forward the RFB greeting. Disconnect
 // just that attempt so the existing retry path can open a fresh stream.
 // An established display can stay idle indefinitely.
@@ -85,7 +96,9 @@ export function displaySizeSync(resize, { onError = () => {}, onSuccess = () => 
   const schedule = (ms) => { clearTimeout(timer); timer = setTimeout(apply, ms); };
   async function apply() {
     timer = null;
-    if (disposed || busy || !desired || key(desired) === applied) return;
+    if (disposed || busy || !desired) return;
+    // A failed resize can be undone by restoring the last applied size.
+    if (key(desired) === applied) { onSuccess(); return; }
     const target = desired;
     let retryDelay;
     busy = true;

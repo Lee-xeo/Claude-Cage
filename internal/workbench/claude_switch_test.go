@@ -19,6 +19,15 @@ import (
 	"github.com/google/uuid"
 )
 
+// These serial tests run SSH, the login shell and Python on the CI host.
+// A busy Intel runner can exceed the guest deadline even during installation.
+func allowSlowHostCLIChannel(t *testing.T) {
+	t.Helper()
+	previous := cliChannelTimeout
+	cliChannelTimeout = 2 * time.Minute
+	t.Cleanup(func() { cliChannelTimeout = previous })
+}
+
 func TestClaudeSwitchUnopenedSessionWhenSourceLoggedOut(t *testing.T) {
 	s, _, project := metadataFixture(t)
 	s.ready = true
@@ -50,14 +59,8 @@ func TestClaudeSwitchUnopenedSessionWhenSourceLoggedOut(t *testing.T) {
 	mobileTestSSHRewrite(t, s, home, guestEnv, func(cmd string) string {
 		return strings.ReplaceAll(cmd, "/usr/local/libexec/claude-account", stubPath)
 	})
-	// The fake guest is this host: the helper runs on its python3 through a
-	// login shell. A real guest answers in a second or two, but a loaded CI
-	// host can take longer than the product's per-attempt deadline, so the
-	// test gives each attempt more time. The interpreter is started once
-	// first, outside any deadline; each step is logged for failure diagnosis.
-	previousTimeout := cliChannelTimeout
-	cliChannelTimeout = 2 * time.Minute
-	t.Cleanup(func() { cliChannelTimeout = previousTimeout })
+	allowSlowHostCLIChannel(t)
+	// Log interpreter startup separately from the channel attempts.
 	for _, step := range [][]string{
 		{"/usr/bin/python3", "-I", "-c", ""},
 		{"/usr/bin/python3", "-I", "-c", ""},

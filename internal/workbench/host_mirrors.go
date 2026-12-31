@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"time"
@@ -199,7 +198,7 @@ func (s *Server) chooseDebianMirror(w http.ResponseWriter, r *http.Request) {
 	next := s.preferences
 	s.mu.Unlock()
 	next.DebianMirror = input.Preference
-	if err := writePrivate(filepath.Join(s.profile, "workbench.json"), next); err != nil {
+	if err := s.savePreferences(next); err != nil {
 		requestError(w, errors.New("保存软件源选择失败，请重试"))
 		return
 	}

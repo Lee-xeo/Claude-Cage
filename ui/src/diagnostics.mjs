@@ -1,3 +1,15 @@
+// Translate each summary as a unit so the catalog controls word order and spacing.
+export function diagnosticSummary(info, remote, language, tr) {
+  if (!Number.isFinite(info.bytes) || !Number.isFinite(info.files)) return "";
+  const size = (info.bytes / 1024 ** 2).toLocaleString(language, {
+    minimumFractionDigits: 1, maximumFractionDigits: 1,
+  });
+  const files = info.files.toLocaleString(language);
+  return remote
+    ? tr("服务器日志 {0} MiB · {1} 个文件", size, files)
+    : tr("本机日志 {0} MiB · {1} 个文件", size, files);
+}
+
 // Error reports deliberately omit request bodies, arguments, page URLs and DOM.
 let windowStarted = 0;
 let sent = 0;

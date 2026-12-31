@@ -134,10 +134,20 @@ async function checkLocalCountdown() {
   assert.equal(scheduleUpdates().length, updatesBefore, "discovering a new default identity during polling cannot enroll it");
   assert.equal(usageRequests.filter((r) => r.action === "usage_panel").length, wavesBefore, "12-second panel polling cannot start another usage query");
   assert.ok(usageRequests.some((r) => !r.action && r.visible), "a visible panel keeps the existing queue alive via GET");
+  const visible = value => page.evaluate(value => {
+    window.cageWindowVisible = value;
+    window.dispatchEvent(new Event("cage-window-visibility"));
+  }, value);
+  await visible(false);
+  const hiddenAt = usageRequests.length;
   await page.clock.runFor(47_000);
+  assert.ok(!usageRequests.slice(hiddenAt).some(r => r.visible), "an occluded window must not keep the usage queue running");
+  await visible(true);
   await row.getByText("1 分钟前", { exact: true }).waitFor();
   await page.clock.runFor(240_000);
   await row.getByText("5 分钟前", { exact: true }).waitFor();
+  assert.ok(usageRequests.slice(hiddenAt).some(r => r.visible), "resume polling the visible panel");
+  assert.equal(usageRequests.filter(r => r.action === "usage_panel").length, wavesBefore, "resuming must not start another upstream query");
 }
 
 async function checkManualUsage() {
@@ -260,7 +270,7 @@ try {
     if (body?.action === "refresh" && heldRefresh) await heldRefresh.promise;
     const refreshed = body?.action === "refresh" && profiles.find(a => a.id === body.id);
     if (refreshed?.source === "default") Object.assign(refreshed, { usage_status: "unavailable", usage_checked_at: now });
-    return route.fulfill({ json: { accounts: profiles, scheduling, detection_status: offlineUsage ? "offline" : detectionError ? "unavailable" : defaultLogin ? "ready" : "signed_out",
+    return route.fulfill({ json: { accounts: profiles, default_account: profiles.find(a => a.id === "one")?.id, scheduling, detection_status: offlineUsage ? "offline" : detectionError ? "unavailable" : defaultLogin ? "ready" : "signed_out",
       detection_error: detectionError, login_notice: lastLoginNotice, usage_panel_running: panelWorker,
       usage_unavailable_reason: usageUnavailable } });
   });
@@ -290,24 +300,35 @@ try {
     await page.getByRole("menuitem", { name: /Claude 终端$/ }).press("Enter");
     const picker = page.getByRole("combobox", {name:"启动账号"});
     const worktree = page.getByRole("checkbox", {name:"在独立 Git 工作树中启动"});
+    const checkbox = page.getByRole("checkbox", {name:"额度用尽后自动接续"});
+    const create = page.getByRole("button", {name:"创建 Claude Code 终端"});
+    const [handoffBox, worktreeBox, submitBox] = await Promise.all(
+      [checkbox, worktree, create].map(control => control.boundingBox()),
+    );
+    const rowSpacing = worktreeBox.y - handoffBox.y;
+    const submitGap = submitBox.y - worktreeBox.y - worktreeBox.height;
+    assert.ok(rowSpacing >= handoffBox.height && rowSpacing <= 44, "keep terminal options one control row apart");
+    assert.ok(submitGap > 0 && submitGap <= 20, "keep submit close to the worktree option");
     if (expectedDefault) {
-      const before = await worktree.boundingBox();
+      const before = worktreeBox;
       await picker.press("ArrowDown");
       await page.getByRole("option", { selected: true }).and(page.locator(`[data-value="${expectedDefault}"]`)).waitFor();
       assert.deepEqual(await worktree.boundingBox(), before);
-      assert.equal(await page.getByRole("option", { name: "自动选择账号" }).getAttribute("aria-disabled"), String(expectedDefault !== "auto"));
+      // The default stays selected even if another window revoked allocation.
+      // Wait for the refreshed participation state independently of selection.
+      const unavailable = !profiles.some(a => a.enabled && a.status === "ready");
+      await page.getByRole("option", { name: "自动选择账号" })
+        .and(page.locator('[aria-disabled="' + unavailable + '"]')).waitFor();
       await picker.press("Escape");
       assert.equal(await picker.evaluate(node => node === document.activeElement), true);
       assert.deepEqual(await worktree.boundingBox(), before);
     }
     if (account) await chooseInline(picker, account);
-    const checkbox = page.getByRole("checkbox", {name:"额度用尽后自动接续"});
     assert.equal(await checkbox.isChecked(), false);
     if (handoff) {
       await checkbox.check();
       await page.getByText(/目前没有同组备用账号/).waitFor();
     }
-    const create = page.getByRole("button", {name:"创建 Claude Code 终端"});
     assert.equal(await worktree.isChecked(), false);
     if (worktreeName !== undefined) {
       await worktree.check();
@@ -335,9 +356,14 @@ try {
   const desktopOnly = profileCard("Desktop 账号");
   await desktopOnly.getByText("Code 待授权", { exact: true }).waitFor();
   assert.ok(await allocation.isEnabled());
-  assert.ok(await desktopOnly.getByRole("button", { name: "检查状态" }).isDisabled());
+  const quotaHint = "授权 Code 后可查看剩余额度";
+  assert.ok(await desktopOnly.getByText(quotaHint, { exact: true }).isVisible());
+  assert.equal(await desktopOnly.getByText("暂无读数", { exact: true }).count(), 0);
+  assert.equal(await desktopOnly.getByRole("button", { name: "检查状态" }).count(), 0);
   assert.ok(await desktopOnly.getByRole("button", { name: "授权 Code", exact: true }).isEnabled());
   assert.equal(await desktopOnly.getByText("请用原账号重新登录。").count(), 0);
+  await desktopOnly.getByRole("button", { name: "设置", exact: true }).click();
+  assert.ok(await desktopOnly.getByRole("button", { name: "更换账号", exact: true }).isEnabled());
   await back();
   profiles.pop();
 
@@ -345,6 +371,8 @@ try {
   profiles.push({ id: "legacy", label: "草稿", status: "pending", enabled: true });
   await openAccounts();
   const draft = profileCard("草稿");
+  await draft.getByRole("button", { name: "设置", exact: true }).click();
+  assert.equal(await draft.getByRole("button", { name: "更换账号", exact: true }).count(), 0);
   await draft.getByRole("button", { name: "撤销添加" }).click();
   const confirmation = page.getByRole("dialog", { name: "撤销添加「草稿」？" });
   await confirmation.getByText(/沿用环境原有的登录/).waitFor();
@@ -417,7 +445,7 @@ try {
   await card.getByRole("checkbox", { name: "参与自动分配", checked: true }).waitFor();
   await back();
   revokeAtAutoLaunch = true;
-  await launchClaude(undefined, false, "auto");
+  await launchClaude("auto", false, "one");
   await page.getByText("没有可用 Claude 账号", { exact: true }).waitFor();
   assert.equal(await page.getByRole("tab", { name: /^终端 / }).count(), 1);
   await launchClaude("one", true, "one", "topic-a");
@@ -429,6 +457,8 @@ try {
   defaultLogin = identityA;
   await openAccounts();
   assert.equal(await card.getByRole("button", { name: "重新授权 Code" }).isEnabled(), false);
+  await card.getByRole("button", { name: "设置", exact: true }).click();
+  assert.ok(await card.getByRole("button", { name: "更换账号", exact: true }).isDisabled());
   const detectedA = profileCard(identityA.email);
   await detectedA.getByTitle("仅手动选择", { exact: true }).waitFor();
   const clawd = await readFile(new URL("../src/claude-account-crab.svg", import.meta.url), "utf8");
@@ -454,6 +484,7 @@ try {
   assert.equal(await usageStamp(detectedA).getAttribute("datetime"), new Date(now * 1000).toISOString(),
     "accounts without readings fall back to the latest query time");
   assert.equal(await detectedA.getByText("暂无读数", { exact: true }).count(), 2);
+  assert.equal(await detectedA.getByText(quotaHint, { exact: true }).count(), 0);
   assert.deepEqual(usageRequests.filter((r) => r.action === "refresh").at(-1), { action: "refresh", id: "default-" + identityA.identity, visible: false });
   await detectedA.getByRole("checkbox", {name:"参与自动分配"}).click();
   await detectedA.getByRole("checkbox", {checked:true}).waitFor();
@@ -468,7 +499,7 @@ try {
   await rename(identityA.email, "个人");
   await back();
   assignedProfile = 1;
-  await launchClaude(undefined, false, "auto");
+  await launchClaude("auto", false, "one");
   assert.equal(starts.at(-1).claude_account_id, "auto");
   await page.getByRole("tab", { name: "终端 5 · 个人", exact: true }).waitFor();
   defaultLogin = { identity: "b-in-org", email: "b@example.test", plan: "Pro" };

@@ -65,7 +65,7 @@ func TestVenusQEMUArguments(t *testing.T) {
 		guestPAT bool
 		accel    string
 	}{{false, "kvm"}, {true, "kvm,honor-guest-pat=on"}} {
-		want := []string{"-accel", tc.accel, "-machine", "q35,memory-backend=venus-ram",
+		want := []string{"-accel", tc.accel, "-machine", "q35,vmport=off,memory-backend=venus-ram",
 			"-object", "memory-backend-memfd,id=venus-ram,size=1610612736,share=on"}
 		if got := venusMachineArgs(tc.guestPAT, 1536<<20); !slices.Equal(got, want) {
 			t.Errorf("got %v, want %v", got, want)

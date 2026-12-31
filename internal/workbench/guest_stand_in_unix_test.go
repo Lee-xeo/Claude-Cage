@@ -91,15 +91,26 @@ func TestTokenUsageAndToolsEntryNeedOnlyAGuest(t *testing.T) {
 		t.Fatal(err)
 	}
 	added, err := os.ReadFile(profile)
-	if err != nil || !strings.Contains(string(added), "stand-in-token") {
-		t.Fatalf("the entry was not written: %v\n%s", err, added)
+	if err != nil || !strings.Contains(string(added), "mcp-relay/relay.py") || !strings.Contains(string(added), "computer.json") {
+		t.Fatalf("the relay entry was not written: %v\n%s", err, added)
+	}
+	if strings.Contains(string(added), "stand-in-token") || strings.Contains(string(added), "18962") {
+		t.Fatalf("profile leaked token or legacy TCP port: %s", added)
+	}
+	endpoint := filepath.Join(guest.home, ".config", "mcp-relay", "computer.json")
+	epData, err := os.ReadFile(endpoint)
+	if err != nil || !strings.Contains(string(epData), "stand-in-token") || !strings.Contains(string(epData), "tools.sock") {
+		t.Fatalf("the relay endpoint was not written: %v\n%s", err, epData)
 	}
 	if err := writeHostToolsConfig(ctx, guest, "", "remove"); err != nil {
 		t.Fatal(err)
 	}
 	removed, err := os.ReadFile(profile)
-	if err != nil || strings.Contains(string(removed), "stand-in-token") {
-		t.Fatalf("the entry was not removed: %v\n%s", err, removed)
+	if err != nil || strings.Contains(string(removed), "mcp-relay/relay.py") {
+		t.Fatalf("the relay entry was not removed: %v\n%s", err, removed)
+	}
+	if _, err := os.Stat(endpoint); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the relay endpoint was not removed: %v", err)
 	}
 	if guest.runs != 3 {
 		t.Fatal(fmt.Sprint("scripts run: ", guest.runs))

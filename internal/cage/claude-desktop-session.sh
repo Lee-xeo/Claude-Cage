@@ -40,7 +40,14 @@ if [ ! -s "$password" ]; then
   od -An -N4 -tx1 /dev/urandom | tr -d ' \n' > "$password"
 fi
 tigervncpasswd -f < "$password" > "$XDG_RUNTIME_DIR/vnc-password"
-Xtigervnc "$DISPLAY" -geometry 1600x1000 -depth 24 -rfbport -1 -rfbunixpath "$XDG_RUNTIME_DIR/vnc.sock" -rfbunixmode 0600 -nolisten tcp -auth "$XAUTHORITY" -SecurityTypes VncAuth -PasswordFile "$XDG_RUNTIME_DIR/vnc-password" -AlwaysShared &
+desktop_geometry=1600x1000
+if [ -r /etc/workbench/display-geometry ]; then
+  read -r configured_geometry < /etc/workbench/display-geometry || true
+  if [[ "$configured_geometry" =~ ^[0-9]+x[0-9]+$ ]]; then
+    desktop_geometry="$configured_geometry"
+  fi
+fi
+Xtigervnc "$DISPLAY" -geometry "$desktop_geometry" -depth 24 -rfbport -1 -rfbunixpath "$XDG_RUNTIME_DIR/vnc.sock" -rfbunixmode 0600 -nolisten tcp -auth "$XAUTHORITY" -SecurityTypes VncAuth -PasswordFile "$XDG_RUNTIME_DIR/vnc-password" -AlwaysShared &
 display_pid=$!
 trap 'kill "$display_pid" 2>/dev/null || true' EXIT
 for _ in $(seq 1 100); do
@@ -138,7 +145,7 @@ export GTK_USE_PORTAL=1
 # private, ephemeral runtime directory; no callback or cookie is inspected.
 history_args=()
 if [[ -s "$XDG_RUNTIME_DIR/account-scope" ]]; then
-  read -r _ _ code subject < "$XDG_RUNTIME_DIR/account-scope"
+  read -r _ _ code subject _ < "$XDG_RUNTIME_DIR/account-scope"
   if [[ $code =~ ^[a-f0-9]{24}$ ]]; then
     export CLAUDE_CONFIG_DIR="$HOME/.local/share/workbench/claude-accounts/$code/config"
     mkdir -p "$CLAUDE_CONFIG_DIR"
@@ -159,7 +166,24 @@ lang_args=()
 if [[ "$browser_lang" =~ ^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$ ]]; then
   lang_args=("--lang=${browser_lang}")
 fi
-DESKTOP_LOG_LEVEL=debug CLAUDE_ENABLE_LOGGING=1 DEBUG='*current-account*' /usr/local/libexec/input-session /usr/bin/python3 -I /usr/local/bin/client_runtime.py claude-desktop "${scale_args[@]}" ${lang_args[@]+"${lang_args[@]}"} --password-store=gnome-libsecret --xdg-portal-required-version=3 > >(/usr/bin/python3 -I /usr/local/lib/desktop-identity.py "$XDG_RUNTIME_DIR/account.json" "${history_args[@]}") &
+gpu_args=()
+if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+  gpu_args=(--use-gl=angle --use-angle=gl --enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist)
+fi
+# Enable account observation logging only on demand (login/unbound flow).
+# Desktop searches each message. A leading wildcard repeatedly scans large screenshots.
+if [ "${CAGE_DESKTOP_OBSERVE_ACCOUNT:-0}" = "1" ] || [ -f "$XDG_RUNTIME_DIR/observe-account" ] || ! find "$HOME/.local/state/desktop-identities" -mindepth 1 -maxdepth 1 -type f 2>/dev/null | grep -q .; then
+  DESKTOP_LOG_LEVEL=debug CLAUDE_ENABLE_LOGGING=1 DEBUG='current-account' \
+    /usr/local/libexec/input-session /usr/bin/python3 -I /usr/local/bin/client_runtime.py claude-desktop \
+    ${gpu_args[@]+"${gpu_args[@]}"} ${scale_args[@]+"${scale_args[@]}"} ${lang_args[@]+"${lang_args[@]}"} \
+    --password-store=gnome-libsecret --xdg-portal-required-version=3 \
+    > >(/usr/bin/python3 -I /usr/local/lib/desktop-identity.py "$XDG_RUNTIME_DIR/account.json" ${history_args[@]+"${history_args[@]}"}) &
+else
+  /usr/local/libexec/input-session /usr/bin/python3 -I /usr/local/bin/client_runtime.py claude-desktop \
+    ${gpu_args[@]+"${gpu_args[@]}"} ${scale_args[@]+"${scale_args[@]}"} ${lang_args[@]+"${lang_args[@]}"} \
+    --password-store=gnome-libsecret --xdg-portal-required-version=3 \
+    > >(/usr/bin/python3 -I /usr/local/lib/desktop-identity.py "$XDG_RUNTIME_DIR/account.json" ${history_args[@]+"${history_args[@]}"}) &
+fi
 app_pid=$!
 printf '%s\n' "$app_pid" > "$XDG_RUNTIME_DIR/app-pid"
 # The service becomes ready only after the application has opened a window,

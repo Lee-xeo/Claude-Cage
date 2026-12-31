@@ -177,6 +177,55 @@ try {
   console.log("PASS: persisted update failure remains visible while the startup check completes");
 } finally { await recovered.browser.close(); }
 
+// A failed installation start leaves "ready". The old confirmation must close,
+// and only a fresh one from the update button may stop or install again.
+const startCalls = [];
+const startReady = { phase: "ready", currentVersion: "0.1.0", latestVersion: "0.2.0", message: "" };
+const startFailed = { ...startReady, phase: "failed", message: "更新路径包含符号链接或目录联接", retryable: true };
+let startState = startReady;
+let completeState = startFailed;
+let startStops = 0;
+const start = await createWorkbench({ nativeRequest: async body => {
+  if (body.action !== "appUpdate") return null;
+  startCalls.push(body.operation);
+  if (body.operation === "install") startState = startReady;
+  if (body.operation === "complete") startState = completeState;
+  return startState;
+} });
+try {
+  const { page } = start;
+  const started = operation => startCalls.filter(value => value === operation).length;
+  await page.route("**/api/stop", route => route.fulfill({ json: { id: `start-stop-${++startStops}` } }));
+  await page.route("**/api/status", route => route.fulfill({ json: {
+    ...start.state.status, vm_running: false,
+    job: { id: `start-stop-${startStops}`, kind: "stop", running: false, error: "" },
+  } }));
+  const dialog = page.getByRole("dialog", { name: "停止环境并安装更新？" });
+  const confirm = dialog.getByRole("button", { name: "保存并停止环境后安装" });
+  const retry = page.getByRole("button", { name: "重试更新", exact: true });
+  await confirm.click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByRole("alert").filter({ hasText: /符号链接.*可点击更新按钮重试/ }).waitFor();
+  assert.deepEqual([startStops, started("complete"), started("install")], [1, 1, 0], "a failed start must not retry by itself");
+  await retry.click();
+  await confirm.waitFor();
+  assert.deepEqual([startStops, started("complete"), started("install")], [1, 1, 1], "the update button must ask again before stopping or installing");
+  // The host can also leave "ready" before its event reaches an open dialog.
+  startState = startFailed;
+  await confirm.click();
+  await dialog.waitFor({ state: "hidden" });
+  await retry.waitFor();
+  assert.deepEqual([startStops, started("complete"), started("install")], [1, 1, 1], "a stale confirmation must not stop, install or download");
+  completeState = { ...startReady, phase: "installing" };
+  await retry.click();
+  await confirm.click();
+  await page.getByRole("button", { name: "正在安装更新，完成后自动重启", exact: true }).waitFor();
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual([startStops, started("complete"), started("install")], [2, 2, 2], "a fresh confirmation must stop and install once");
+  assert.deepEqual(start.errors, []);
+  console.log("PASS: a failed installation start recovers through the update button with a fresh confirmation");
+} finally { await start.browser.close(); }
+
 // The desktop update must never stop the selected cloud environment.
 const remoteCalls = [];
 const remote = await createWorkbench({

@@ -31,7 +31,7 @@ typedef struct {
     WebKitWebContext *web_context;
     WebKitUserContentManager *content;
     GdkRGBA background_color;
-    char *backend, *profile, *token, *smoke_output, *web_data, *web_cache;
+    char *backend, *profile, *app_title, *token, *smoke_output, *web_data, *web_cache;
     const char *storage_phase, *storage_marker;
     int port, result;
     guint backend_commands;
@@ -584,7 +584,7 @@ static void language_refreshed(JsonObject *object, const GError *error, gpointer
         gtk_button_set_label(GTK_BUTTON(app.retry), ui_text("重试连接"));
         gtk_button_set_label(GTK_BUTTON(app.existing), ui_text("打开现有环境保存文件"));
         gtk_button_set_label(GTK_BUTTON(app.complete), ui_text("保存后停止环境并完成更新"));
-        gtk_window_set_title(GTK_WINDOW(app.window), app.needs_update ? ui_text("Cage（更新待完成）") : "Cage");
+        gtk_window_set_title(GTK_WINDOW(app.window), app.needs_update ? ui_text("Cage（更新待完成）") : app.app_title);
         reply_json(pending->reply, pending->context, "true");
     }
     pending_free(pending);
@@ -1152,7 +1152,7 @@ static gboolean start_smoke(gpointer data) {
         "const rendered=window.devicePixelRatio>0&&window.innerWidth>0&&window.innerHeight>0&&!!root&&root.innerText.trim().length>40&&root.querySelectorAll('button').length>3;"
         "const success=rendered&&accountResponse.ok&&account.unlocked===true&&stateResponse.ok&&settingsResponse.ok&&native.supported===false&&update.phase==='manual'&&unauthenticatedBridgeDenied&&storageMarkerMatched;"
         "return {success,nativeBridgeReady:true,authenticated:accountResponse.ok,accountUnlocked:account.unlocked===true,"
-        "workbenchRendered:rendered,workbenchReadyAcknowledged:true,statusReceived:stateResponse.ok,settingsReceived:settingsResponse.ok,unauthenticatedBridgeDenied,"
+        "allowVideoDecoderProbe:bridge.allowVideoDecoderProbe,workbenchRendered:rendered,workbenchReadyAcknowledged:true,statusReceived:stateResponse.ok,settingsReceived:settingsResponse.ok,unauthenticatedBridgeDenied,"
         "storageMarkerMatched,localStoragePersisted:phase==='verify'&&storageMarkerMatched};"
         "}catch(error){return {success:false,stage,errorName:error.name};}", phase, marker);
     webkit_web_view_call_async_javascript_function(app.web, body, -1, NULL, NULL, NULL, NULL, smoke_evaluated, NULL);
@@ -1513,10 +1513,11 @@ static void install_bridge(void) {
         "(()=>{'use strict';window.cageLinuxBridgeInit='injected';if(window!==window.top||location.protocol!=='http:'||location.hostname!=='localhost'||location.port!=='%d')return;"
         "window.cageLinuxBridgeInit='origin-valid';window.cageNativeIMEAvailable=true;window.cageHostDisplayScale=%s;try{"
         "const transport=window.webkit.messageHandlers.cageTransport;const token=%s;"
-        "const cage=Object.freeze({postMessage(request){return transport.postMessage({token,request});}});"
+        "const cage=Object.freeze({allowVideoDecoderProbe:%s,postMessage(request){return transport.postMessage({token,request});}});"
         "Object.defineProperty(window,'cageNativeBridge',{value:cage,writable:false,configurable:false});"
         "window.cageLinuxBridgeInit='ready';}catch(error){window.cageLinuxBridgeInit=error.name;}"
-        "})();", app.port, scale_buf, token);
+        "})();", app.port, scale_buf, token,
+        media_plugins_allow_video_probe(app.software_fallback) ? "true" : "false");
     /* The host allowlist narrows injection; the script and native receiver
      * both enforce the exact controller port. */
     char *origin = g_strdup("http://localhost/*");
@@ -1547,6 +1548,9 @@ static void bootstrapped(JsonObject *object, const GError *error, gpointer data)
         display_error(text_member(object, "message"));
         return;
     }
+    const char *clone_name = text_member(object, "clone_name");
+    g_free(app.app_title);
+    app.app_title = *clone_name ? g_strconcat("Cage · ", clone_name, NULL) : g_strdup("Cage");
     app.needs_update = strcmp(status, "ready") != 0;
     if (!strcmp(status, "upgrade_pending")) {
         gtk_label_set_text(GTK_LABEL(app.status), text_member(object, "message"));
@@ -1562,7 +1566,7 @@ static void bootstrapped(JsonObject *object, const GError *error, gpointer data)
     g_uri_unref(uri);
     app.ready = FALSE;
     install_bridge();
-    gtk_window_set_title(GTK_WINDOW(app.window), app.needs_update ? ui_text("Cage（更新待完成）") : "Cage");
+    gtk_window_set_title(GTK_WINDOW(app.window), app.needs_update ? ui_text("Cage（更新待完成）") : app.app_title);
     webkit_web_view_load_uri(app.web, url);
 }
 static void bootstrap(const char *option) {
@@ -1987,7 +1991,7 @@ int main(int argc, char **argv) {
     int status = g_application_run(G_APPLICATION(app.application), 1, argv);
     if (app.window) gtk_widget_destroy(app.window);
     g_object_unref(app.application);
-    g_free(app.backend); g_free(app.profile); g_free(app.token); g_free(app.smoke_output);
+    g_free(app.backend); g_free(app.profile); g_free(app.app_title); g_free(app.token); g_free(app.smoke_output);
     g_free(app.web_data); g_free(app.web_cache);
     g_clear_object(&app.web_context);
     g_clear_object(&app.content);

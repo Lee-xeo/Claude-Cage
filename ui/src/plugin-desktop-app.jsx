@@ -210,10 +210,7 @@ export function PluginDesktopApp({ plugin, app, titleId, autoStart = true, refre
               account={{ id: state.id, label: app.title }}
               claudeDesktop
               path={path}
-              heading={app.title}
-              showHeader={false}
               inputLabel={tr("{0} 输入", app.title)}
-              closeLabel="关闭应用"
               visible={visible}
               windowVisible={windowVisible}
               focused
@@ -223,8 +220,6 @@ export function PluginDesktopApp({ plugin, app, titleId, autoStart = true, refre
               onStatus={onStatus}
               onFallback={onFallback}
               onControl={handleDesktopControl}
-              busy={sessionBusy}
-              close={() => run("stop")}
             />
           </div>
         ) : (

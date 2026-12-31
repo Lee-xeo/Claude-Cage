@@ -109,7 +109,7 @@ func parseAPTFailure(log string) *aptEvidence {
 			break
 		}
 		if line := strings.TrimSpace(aptEndpointNote.ReplaceAllString(lines[i], "")); line != "" {
-			ev.tail = append([]string{clip(line, aptTailLineBytes)}, ev.tail...)
+			ev.tail = append([]string{line}, ev.tail...)
 		}
 	}
 	return ev
@@ -137,10 +137,16 @@ func packageInstallFailure(action string, cause error, log string) error {
 	if ev == nil {
 		return nil
 	}
+	// A long download URL can push the specific TLS error past the preview.
+	// Only the reason matcher needs the full lines. Keep the same limits for
+	// recovery decisions, package names, logs and the user-facing details.
+	lower := strings.ToLower(strings.Join(ev.tail, "\n"))
+	for i, line := range ev.tail {
+		ev.tail[i] = clip(line, aptTailLineBytes)
+	}
 	tail := strings.Join(ev.tail, "\n")
 	reason := "APT 命令以退出码 " + ev.exit + " 结束，输出中没有可识别的原因"
 	next := "请查看下方输出末尾；仍无法判断时，导出诊断包并附上这些信息。"
-	lower := strings.ToLower(tail)
 	matched := false
 	for _, rule := range []struct {
 		patterns     []string

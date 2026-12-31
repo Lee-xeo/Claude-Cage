@@ -346,7 +346,20 @@ func (s *Store) appendEvents(events []Event) error {
 					}
 					f = nil
 				}
-				next := filepath.Join(s.dir, fmt.Sprintf("events-%d-%d.jsonl", s.now().UnixNano(), os.Getpid()))
+				// Consecutive rotations can share a wall-clock tick. Reserve an
+				// unused timestamp under the existing store lock so renaming never
+				// overwrites an earlier rotation (and retain the time-based name).
+				stamp := s.now().UnixNano()
+				var next string
+				for {
+					next = filepath.Join(s.dir, fmt.Sprintf("events-%d-%d.jsonl", stamp, os.Getpid()))
+					if _, err := os.Lstat(next); os.IsNotExist(err) {
+						break
+					} else if err != nil {
+						return err
+					}
+					stamp++
+				}
 				if err := os.Rename(path, next); err != nil {
 					return err
 				}

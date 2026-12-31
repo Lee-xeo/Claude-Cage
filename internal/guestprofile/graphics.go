@@ -26,7 +26,7 @@ func validateHardwareOptions(o Options) error {
 		return errors.New("图形渲染后端无效")
 	}
 	switch o.GPUBackend {
-	case "", "default", "virgl", "venus":
+	case "", "default", "virgl", "host-gpu", "venus":
 	default:
 		return errors.New("虚拟 GPU 后端无效")
 	}
@@ -81,7 +81,7 @@ func (o Options) ValidatePlatform(platform string) error {
 	if o.GraphicsBackend == "vulkan" && platform != "linux" {
 		return errors.New("Vulkan 后端当前仅支持 Linux 客机")
 	}
-	if o.GPUBackend == "virgl" && platform != "linux" {
+	if (o.GPUBackend == "virgl" || o.GPUBackend == "host-gpu") && platform != "linux" {
 		return errors.New("VirGL 后端当前仅支持 Linux QEMU 客机")
 	}
 	if o.GPUBackend == "venus" && platform != "linux" {

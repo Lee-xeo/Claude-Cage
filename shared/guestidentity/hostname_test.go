@@ -23,7 +23,7 @@ func TestHardwareCatalogSnapshot(t *testing.T) {
 		vendors[profile.vendor]++
 		kinds[profile.kind]++
 	}
-	if len(profiles) < 1000 || len(prefixes) < 1000 || len(vendors) != 4 || len(kinds) != 4 {
+	if len(profiles) < 1000 || len(prefixes) < 1000 || len(vendors) < 13 || len(kinds) != 4 {
 		t.Fatal("hardware catalog lost its model diversity")
 	}
 	for _, model := range []string{"OptiPlex 7010", "ThinkCentre M70Q Gen 5", "HP Elite Mini 800 G9 Desktop PC", "B860M Steel Legend WiFi"} {

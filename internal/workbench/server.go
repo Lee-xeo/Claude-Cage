@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,12 +20,14 @@ import (
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/controlapi"
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 	"github.com/Lee-xeo/Claude-Cage/internal/exitpolicy"
 	"github.com/Lee-xeo/Claude-Cage/internal/guestos"
 	"github.com/Lee-xeo/Claude-Cage/internal/hostimage"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/storagepath"
 	"github.com/Lee-xeo/Claude-Cage/internal/usererror"
 	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
@@ -34,12 +37,16 @@ type Server struct {
 	shellLoginWatch         shellLoginWatchState
 	desktopCatalogRevision  atomic.Uint64
 	desktopLoginWatch       desktopWatchState
+	browserDelivery         func(context.Context, claudeAccount, browserLink) error
 	desktopAction           func(context.Context, string, claudeAccount, string) error
 	claudeDesktopHooks      *claudeDesktopTestHooks
 	desktopViews            displayViewDemand
 	desktopDisplayUpdate    func(bool) error
 	mobileDesktopGuestFiles func(context.Context, string, string, io.Reader, string) (map[string]any, error)
+	guestImageRun           func(context.Context, string, []byte) ([]byte, error)
 	browserViews            displayViewDemand
+	accountBrowserViews     sync.Map // desktop instance ID -> *accountBrowserView
+	accountBrowserUpdate    func(string, bool) error
 	desktopStatus           desktopStatusCache
 	clipboardSelections     clipboardSelections
 	clipboardCancel         context.CancelFunc
@@ -52,7 +59,6 @@ type Server struct {
 	clientOnly              bool
 	desktopEntry            bool
 	appUpdateConfigPath     string
-	windowOwners            map[int]bool
 	remote                  *desktopclient.Gateway
 	account                 *localAccount
 	identity                ControllerIdentity
@@ -84,13 +90,15 @@ type Server struct {
 	desktopOnboardingReleased                        bool
 	ready                                            bool
 	location                                         *Location
+	lastSettingsProbe                                *Location // diagnostics only, never used for policy evaluation
 	exitProbeError                                   string
 	locationError                                    string
 	networkIntentError                               string
 	credentials                                      guestCredentials
-	desktopFileOwners                                map[string]string
+	desktopFileOwners                                map[string]desktopFileBinding
 	terminals                                        terminalManager
 	notifications                                    notificationHub
+	mobileNotifications                              mobileNotificationHub
 	mobileCLI                                        mobileCLIStore
 	conversationMu                                   sync.Mutex
 	conversationDiscovered                           conversationDiscovery       // guarded by conversationMu
@@ -102,10 +110,14 @@ type Server struct {
 	mobileConnectMu                                  sync.Mutex
 	audioClients                                     int
 	audioInputClients                                int
+	baseShare                                        *projectShare
 	projectShares                                    map[string]*projectShare
 	hostCLIUses                                      map[*hostCLIUse]bool
 	hostCLIBrowser                                   hostCLIFocus
-	hostTools                                        *hostTools
+	localBrowser                                     *localBrowser // protected by hostPagesMu
+	hostPagesMu                                      sync.Mutex    // serialize page startup with plugin changes; lock after op (if needed), before mu
+	hostPages                                        *hostTools    // local page services, owned by the workbench
+	hostTools                                        *hostTools    // environment plugins and Claude connection
 	hostToolsRemoved                                 bool
 	hostMarket                                       hostMarketCache
 	hostMarketStats                                  hostMarketStatsCache
@@ -177,13 +189,32 @@ func ServeDesktop(fullConfigPath string) error {
 	return desktopclient.WithListener(desktopclient.DesktopConfigPath(fullConfigPath), func(l *desktopclient.Listener) error { return serve(l, fullConfigPath) })
 }
 
+func newPreferences() Preferences {
+	return Preferences{Keyboard: defaultKeyboard(), AutoTimezone: true, AutoLanguage: true, ProjectFileCache: true, HostPluginsOff: desktopclient.HostCommandsPlugin}
+}
+
+// A pending storage transaction still needs a local login and diagnostics.
+// Keep its write restrictions and journal until a manual retry can load the
+// repaired preferences. A settings error alone must not enable recovery.
+func (s *Server) prepareWorkbench() error {
+	if err := s.loadWorkbenchPreferences(); err != nil {
+		if required, _ := storagepath.NeedsRecovery(s.profile); !required {
+			return err
+		}
+		s.failStorageRecovery(err)
+	} else if err := cage.RecoverStorage(context.Background(), s.profile, nil); err != nil {
+		s.failStorageRecovery(err)
+	}
+	return nil
+}
+
 func serve(l *desktopclient.Listener, fullConfigPath string) (returned error) {
 	profile, configPath, exe := l.Profile, l.ConfigPath, l.Executable
 	if err := diagnostics.New(profile).ImportLegacy(profile); err != nil {
 		diagnostics.Log("warn", "diagnostics", "legacy log import failed: "+err.Error())
 	}
 	var err error
-	s := &Server{profile: profile, configPath: configPath, exe: exe, origin: l.Origin, token: l.Token, session: l.Session, preferences: Preferences{Keyboard: defaultKeyboard(), AutoTimezone: true, AutoLanguage: true, ProjectFileCache: true}}
+	s := &Server{profile: profile, configPath: configPath, exe: exe, origin: l.Origin, token: l.Token, session: l.Session, preferences: newPreferences()}
 	s.desktopEntry = fullConfigPath != ""
 	s.appUpdateConfigPath = configPath
 	if fullConfigPath != "" {
@@ -194,6 +225,7 @@ func serve(l *desktopclient.Listener, fullConfigPath string) (returned error) {
 		if err = importDesktopConnections(filepath.Dir(fullConfigPath), profile); err != nil {
 			return err
 		}
+		s.clientState.TrackInitialWindow()
 		s.remote = desktopclient.NewDesktopGateway(profile, NewDesktopLocalController(fullConfigPath, exe))
 	} else {
 		s.remote = desktopclient.NewGateway(profile)
@@ -202,8 +234,8 @@ func serve(l *desktopclient.Listener, fullConfigPath string) (returned error) {
 	defer s.clientState.UIApprovals.Close()
 	defer s.remote.Close()
 	if workload {
-		if err = cage.RecoverStorage(context.Background(), profile, nil); err != nil {
-			s.failStorageRecovery(err)
+		if err = s.prepareWorkbench(); err != nil {
+			return err
 		}
 		s.instanceID, err = ensureRemoteInstance(profile)
 		if err != nil {
@@ -215,13 +247,6 @@ func serve(l *desktopclient.Listener, fullConfigPath string) (returned error) {
 		}
 		defer s.account.lock()
 		defer func() { returned = errors.Join(returned, s.closeService()) }()
-		if b, e := os.ReadFile(filepath.Join(profile, "workbench.json")); e == nil {
-			// Existing profiles without this field used manual language settings.
-			s.preferences.AutoLanguage = false
-			_ = json.Unmarshal(b, &s.preferences)
-		} else if os.IsNotExist(e) {
-			s.preferences.HostPluginsOff = desktopclient.HostCommandsPlugin
-		}
 		if !s.storageRecoveryStatus().Required {
 			if err = s.prepareEnvironment(); err != nil {
 				return err
@@ -231,9 +256,6 @@ func serve(l *desktopclient.Listener, fullConfigPath string) (returned error) {
 		}
 		// Invalid intent keeps the gate paused and its error visible in status.
 		s.restoreNetworkIntent()
-		if s.preferences.Keyboard == "" {
-			s.preferences.Keyboard = defaultKeyboard()
-		}
 		if _, e := os.Stat(configPath); os.IsNotExist(e) {
 			if err = writePrivate(configPath, defaultConfig()); err != nil {
 				return err
@@ -276,7 +298,7 @@ func serve(l *desktopclient.Listener, fullConfigPath string) (returned error) {
 	var watch func(<-chan struct{})
 	if !workload {
 		defer os.Remove(filepath.Join(profile, "control.json"))
-		watch = s.watchDesktopOwners
+		watch = s.endpoint().WatchDesktopOwners
 	}
 	return l.Serve(func(shutdown func()) http.Handler {
 		s.shutdown = shutdown
@@ -300,9 +322,8 @@ func (s *Server) handler() http.Handler {
 		mux.HandleFunc("POST /api/desktop-local/trusted-login", s.localTrustedLogin)
 		mux.HandleFunc("POST /api/desktop-local/{action}", s.desktopLocalControl)
 	}
-	if s.desktopEntry {
-		mux.HandleFunc("POST /api/desktop-owner", s.registerDesktopOwner)
-	}
+	mux.HandleFunc("GET /api/app-clones", s.appClones)
+	mux.HandleFunc("POST /api/app-clones", s.appClones)
 	mux.HandleFunc("GET /api/status", s.status)
 	mux.HandleFunc("GET /api/host-cli", s.hostCLI)
 	mux.HandleFunc("GET /api/environment/initialization", s.initialization)
@@ -325,9 +346,12 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/account/{action}", s.accountAction)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("GET /api/host/interfaces", s.hostInterfaces)
+	mux.HandleFunc("GET "+controlapi.SSHImportPath, s.receiveSSHMigration)
+	mux.HandleFunc("POST "+controlapi.SSHImportPath, s.receiveSSHMigration)
+	mux.HandleFunc("GET "+desktopclient.HostBrowserPath, s.hostBrowser)
 	mux.HandleFunc("GET /api/host-tools", s.getHostTools)
 	mux.HandleFunc("POST /api/host-tools", s.setHostTools)
-	mux.HandleFunc("POST /api/host-tools/call", s.callHostTool)
+	mux.HandleFunc("POST "+controlapi.HostViewCallPath, s.callHostTool)
 	mux.HandleFunc("GET /api/host-tools/market", s.getHostMarket)
 	mux.HandleFunc("GET /api/host-tools/market/stats", s.getHostMarketStats)
 	mux.HandleFunc("GET /api/host-tools/drafts", s.getHostPluginDrafts)
@@ -378,12 +402,14 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/proxy/delay", s.proxyDelay)
 	mux.HandleFunc("GET /api/proxy/connections", s.proxyConnections)
 	mux.HandleFunc("GET /api/proxy/logs", s.proxyLogs)
+	mux.HandleFunc("GET /api/network/dns-observations", s.dnsObservations)
 	mux.HandleFunc("POST /api/proxy/{action}", s.proxyMutation)
 	mux.HandleFunc("POST /api/settings", s.saveSettings)
 	mux.HandleFunc("POST /api/restore", s.restore)
 	mux.HandleFunc("POST /api/start", s.start)
 	mux.HandleFunc("POST /api/stop", s.stop)
 	mux.HandleFunc("POST /api/safety/check", s.safetyCheck)
+	mux.HandleFunc("POST /api/safety/repair-share", s.repairShare)
 	mux.HandleFunc("POST /api/safety/close", s.pauseNetwork)
 	mux.HandleFunc("GET /api/safety/report", s.safetyExport)
 	mux.HandleFunc("GET /api/tailscale", s.tailnet)
@@ -421,6 +447,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/vnc", s.vnc)
 	mux.HandleFunc("GET /api/desktop-instances", s.desktopCatalog)
 	mux.HandleFunc("POST /api/desktop-instances", s.newAccountDesktop)
+	mux.HandleFunc("POST /api/desktop-instances/reopen-imported", s.reopenImportedDesktop)
 	mux.HandleFunc("POST /api/desktop-instances/restore-default", s.restoreDefaultDesktop)
 	mux.HandleFunc("DELETE /api/desktop-instances/{id}", s.deleteAccountDesktop)
 	mux.HandleFunc("POST /api/desktop-instances/{id}/metadata", s.updateAccountDesktopMetadata)
@@ -547,21 +574,20 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		jsonReply(w, state)
 		return
 	}
-	projects, err := s.projectPaths()
+	projects, groups, err := s.projectList()
 	if err != nil {
 		requestError(w, errors.New("无法读取项目列表，请检查项目配置"))
 		return
 	}
-	groups, err := s.projectGroups()
-	if err != nil {
-		requestError(w, err)
-		return
-	}
-	running := s.vmRunning()
+	directory := s.environmentDir()
+	running := vmAlive(s.profile, directory)
 	untrackedBuild := untrackedBaseBuild(s.profile)
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	_, e := os.Stat(filepath.Join(s.profile, "previous-profile.json"))
+	localStorage := s.localVMStorage()
+	identity := cage.EnvironmentIdentityDir(s.profile)
+	// Only snapshot in-memory state under the server lock. Disk access and
+	// writes to a slow window must not hold up other clients.
+	s.mu.Lock()
 	projectError := ""
 	if len(s.projectErrors) > 0 {
 		projectError = "部分项目文件夹尚未连接，环境和浏览器可继续使用。"
@@ -571,20 +597,20 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	view := map[string]any{
 		"account_desktops_supported": s.accountDesktopsSupported(),
+		"portable_browser_state":     1,
 		"account_networks_supported": s.accountNetworksSupported(),
-		"plugin_desktops_supported":  s.localVMStorage(),
+		"plugin_desktops_supported":  localStorage,
 		"desktop_catalog_revision":   s.desktopCatalogRevision.Load(),
 		"projects":                   projects, "project_groups": groups, "ready": s.ready, "vm_running": running,
-		"workspace": s.workspaceLocked(), "environment_directory": s.environmentDir(),
-		"environment_identity_directory": cage.EnvironmentIdentityDir(s.profile),
-		"local_vm_storage":               s.localVMStorage(), "project_error": projectError, "project_errors": s.projectErrors,
+		"workspace": s.workspaceLocked(), "environment_directory": directory,
+		"environment_identity_directory": identity,
+		"local_vm_storage":               localStorage, "project_error": projectError, "project_errors": slices.Clone(s.projectErrors),
 		"storage_recovery": s.storageRecoveryStatusLocked(),
 		"storage_missing":  s.missingStorageDirectory != "",
 		"keyboard":         s.preferences.Keyboard, "auto_timezone": s.preferences.AutoTimezone, "job": s.jobs.snapshot(),
 		"location": s.location, "network_error": s.currentNetworkErrorLocked(), "can_restore": e == nil,
 		"network_paused": s.networkPaused, "network_open": s.networkOpenLocked(time.Now()),
 		"safety": s.safety, "environment_update_required": s.guestUpdateRequired, "environment_update_error": s.guestUpdateError,
-		"abandoned_guests": s.abandonedGuestList(), "abandoned_environment": s.abandonedEnvironmentSystem(),
 	}
 	// environment_directory is the transfer folder used by existing layouts.
 	// The unlocked local agent needs the previous storage path for storage.set.
@@ -600,6 +626,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	if time.Now().Before(s.hostCLIBrowser.until) {
 		view["host_cli_browser"] = s.hostCLIBrowser
 	}
+	s.mu.Unlock()
+	view["abandoned_guests"] = s.abandonedGuestList()
+	view["abandoned_environment"] = s.abandonedEnvironmentSystem()
 	if system, err := s.installedLinuxSystem(); err != nil {
 		view["guest_system_error"] = err.Error()
 	} else if system != guestos.Debian13 {
@@ -650,7 +679,10 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	input.BrowserHomeURL = browserHomeURL(s.preferences)
 	input.InstallTLS12Compat = s.preferences.InstallTLS12Compat
 	input.TLSClientHelloSplit = s.preferences.TLSClientHelloSplit
+	input.BlockThirdPartyTelemetry = s.preferences.BlockThirdPartyTelemetry
+	input.DisableCLITelemetry = s.preferences.DisableCLITelemetry
 	input.LocationIPInfoFallback = s.preferences.LocationIPInfoFallback
+	input.LocationIP2LocationFallback = s.preferences.LocationIP2LocationFallback
 	input.AutoDismissHostTerminals = s.preferences.AutoDismissHostTerminals
 	input.EgressInterface = s.preferences.EgressInterface
 	s.mu.Unlock()
@@ -769,6 +801,14 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
+	// A preview may use an unsaved interface. Never put it in the live
+	// location cache or let a late reply overwrite a more recent preview.
+	s.mu.Lock()
+	if s.lastSettingsProbe == nil || loc.CheckedAt.After(s.lastSettingsProbe.CheckedAt) {
+		s.lastSettingsProbe = &Location{IP: loc.IP, CountryCode: loc.CountryCode, Source: loc.Source,
+			CheckedAt: loc.CheckedAt, Timezone: loc.Timezone, RetainedTimezone: loc.RetainedTimezone}
+	}
+	s.mu.Unlock()
 	loc.IPClassification = exitpolicy.LookupIPClassification(r.Context(), filepath.Join(s.profile, "IP2PROXY.BIN"), loc.IP)
 	jsonReply(w, loc)
 }
@@ -788,6 +828,7 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 	s.launchRequest(w, r, kind, func() error {
 		s.mu.Lock()
 		v.Preferences.BrowserHomeURL = s.preferences.BrowserHomeURL
+		v.Preferences.BrowserEngine = s.preferences.BrowserEngine
 		s.mu.Unlock()
 		return s.applyWithOptions(v, true, saveStaticDraft)
 	})
@@ -807,6 +848,8 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) {
 	// saved with it do. Without it a restored switch is written back while
 	// the environment keeps running with the other setting.
 	v.Config.TLSClientHelloSplit = v.Preferences.TLSClientHelloSplit
+	v.Config.BlockThirdPartyTelemetry = v.Preferences.BlockThirdPartyTelemetry
+	v.Config.DisableCLITelemetry = v.Preferences.DisableCLITelemetry
 	s.launchRequest(w, r, "restore", func() error {
 		if err := s.apply(v, false); err != nil {
 			return err

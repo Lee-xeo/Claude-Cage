@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { ArrowDownToLine, LoaderCircle } from "lucide-react";
 import { api, native, nativeAvailable } from "./api";
-import { reportDiagnostic } from "./diagnostics.mjs";
+import { diagnosticSummary, reportDiagnostic } from "./diagnostics.mjs";
 import { isRemoteClient, runtimeURL } from "./client-context.mjs";
-import { useTranslation, translate } from "./interface-language.mjs";
+import { activeInterfaceLanguage, useTranslation, translate } from "./interface-language.mjs";
 
 export function DiagnosticSettings() {
   const tr = useTranslation();
@@ -37,10 +37,11 @@ export function DiagnosticSettings() {
     } catch (error) { setError(error.message); }
     finally { setBusy(false); }
   };
+  const summary = info && diagnosticSummary(info, remote, activeInterfaceLanguage(), tr);
   return <section className="settings-group" aria-label={tr("日志与诊断")}>
     <h3>{tr("日志与诊断")}</h3>
     <p className="footnote">{tr("自动记录应用故障并脱敏，保留 14 天。每个后台日志上限 40 MiB，环境服务预算 10 MiB。诊断包会同时收集桌面连接与当前环境的记录，最大 96 MiB。采集范围限于故障日志与运行状态。")}</p>
-    {info && <p className="footnote">{remote ? tr("服务器") : tr("本机")}{tr("日志") + " "}{(info.bytes / 1024 / 1024).toFixed(1)} MiB · {info.files}{" " + tr("个文件")}</p>}
+    {summary && <p className="footnote">{summary}</p>}
     <button className="secondary-button" disabled={busy} onClick={save}>
       {busy ? <LoaderCircle size={14} className="spin" /> : <ArrowDownToLine size={14} />}
       {busy ? tr("正在导出…") : remote ? tr("导出服务器诊断包") : tr("导出诊断包")}

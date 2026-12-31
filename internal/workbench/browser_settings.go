@@ -1,30 +1,77 @@
 package workbench
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strings"
+	"time"
 )
+
+// Never execute a plugin-provided command inside an account profile.
+func (s *Server) chromeAvailable(ctx context.Context) bool {
+	t, ok := s.desktopAppTarget("chrome-app", "chrome")
+	if !ok || !s.localVMStorage() || !s.vmRunning() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := s.guestQuick(ctx, "test -x /usr/bin/google-chrome-stable && test -s /usr/local/lib/desktop-apps/"+t.id+"/app.json")
+	return err == nil
+}
 
 func (s *Server) browserPreferences(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		s.mu.Lock()
-		home := browserHomeURL(s.preferences)
+		prefs := s.preferences
 		s.mu.Unlock()
-		jsonReply(w, map[string]string{"browser_home_url": home})
+		chrome := s.chromeAvailable(r.Context())
+		engine := "firefox"
+		if chrome && prefs.BrowserEngine == "chrome" {
+			engine = "chrome"
+		}
+		jsonReply(w, map[string]any{"browser_home_url": browserHomeURL(prefs), "browser_engine": engine, "chrome_available": chrome})
 		return
 	}
 	var input struct {
-		Home string `json:"browser_home_url"`
+		Home   string `json:"browser_home_url"`
+		Engine string `json:"browser_engine"`
 	}
 	if !readJSON(w, r, &input) {
 		return
 	}
-	s.saveBrowserHome(w, r, input.Home)
+	if input.Engine == "" {
+		s.saveBrowserHome(w, r, input.Home)
+		return
+	}
+	if !s.op.TryLock() {
+		http.Error(w, "环境正在执行其他操作，请稍后保存", http.StatusConflict)
+		return
+	}
+	defer s.op.Unlock()
+	if input.Home != "" || input.Engine != "firefox" && (input.Engine != "chrome" || !s.chromeAvailable(r.Context())) {
+		requestError(w, errors.New("请选择 Firefox，或先启用 Google Chrome 插件并安装应用"))
+		return
+	}
+	s.mu.Lock()
+	next, closing := s.preferences, s.closing
+	s.mu.Unlock()
+	if closing {
+		http.Error(w, "服务正在关闭", http.StatusServiceUnavailable)
+		return
+	}
+	next.BrowserEngine = input.Engine
+	if err := s.savePreferences(next); err != nil {
+		requestError(w, errors.New("保存浏览器设置失败，请重试"))
+		return
+	}
+	s.mu.Lock()
+	s.preferences = next
+	s.mu.Unlock()
+	jsonReply(w, map[string]string{"browser_engine": next.BrowserEngine})
 }
 
 func validateBrowserHome(value string) (string, error) {
@@ -62,7 +109,7 @@ func (s *Server) saveBrowserHome(w http.ResponseWriter, r *http.Request, value s
 	}
 	next := previous
 	next.BrowserHomeURL = home
-	if err = writePrivate(filepath.Join(s.profile, "workbench.json"), next); err != nil {
+	if err = s.savePreferences(next); err != nil {
 		if ready {
 			_ = s.setBrowserHome(r.Context(), token, browserHomeURL(previous))
 		}

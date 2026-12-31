@@ -21,12 +21,15 @@ import (
 )
 
 const terminalLimit = 12
+const terminalLimitMessage = "最多同时运行 %d 个终端，请先关闭或归档不用的会话"
 
 var (
 	errTerminalsClosed  = errors.New("后台正在退出，请重新打开 Cage。")
+	errCodeUnlinked     = errors.New("请先在电脑上为此账号授权 Claude Code，再打开会话。")
+	errTerminalShell    = errors.New("Claude Code 已退出，原终端仍在运行。请在电脑上检查登录状态，关闭该终端后再连接。")
 	errTerminalBusy     = errors.New("环境正在执行其他操作")
 	errTerminalNotReady = errors.New("环境尚未就绪或正在重启")
-	errTerminalLimit    = fmt.Errorf("最多同时运行 %d 个终端，请先关闭或归档不用的会话", terminalLimit)
+	errTerminalLimit    = fmt.Errorf(terminalLimitMessage, terminalLimit)
 	errTerminalStart    = errors.New("无法创建终端连接")
 )
 
@@ -34,11 +37,13 @@ var (
 // true the ended session is removed instead of staying listed.
 type terminalRequest struct {
 	browserInstanceID string
-	programStatusID   string
+	sessionEnvID      string
+	observeProgram    bool
 	controlapi.TerminalRequest
 	loginDraft     *claudeSelection
 	afterLogin     *terminalSession
 	sharedID       string
+	automaticOpen  bool
 	requestContext context.Context
 	hostInput      bool
 	dismissOnExit  func() bool
@@ -89,7 +94,10 @@ func (m *terminalManager) startReplacing(input terminalRequest, cmd *exec.Cmd, w
 		title = "Claude 账号登录"
 	}
 	session := newTerminalSession(file)
-	session.programStatus.id = input.programStatusID
+	session.envID = input.sessionEnvID
+	if input.observeProgram {
+		session.programStatus.id = session.envID
+	}
 	session.hostInput = input.hostInput
 	session.hostStarted = input.hostInput
 	session.creationOrder = m.sequence
@@ -408,9 +416,16 @@ func (m *terminalManager) existingClaudeLogin(id string, login bool) (*terminalS
 	return m.existingProfileLogin(claudeSelection{ID: id}, login)
 }
 func (m *terminalManager) existingProfileLogin(selection claudeSelection, login bool) (*terminalSession, error) {
+	return m.profileLoginExcept(selection, login, nil)
+}
+
+func (m *terminalManager) profileLoginExcept(selection claudeSelection, login bool, origin *terminalSession) (*terminalSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, session := range m.sessions {
+		if origin != nil && (session == origin || (session.kind == "shell" || session.kind == "") && selection.ID == "") {
+			continue
+		}
 		sameAccount := session.accountID() == selection.ID
 		if !sameAccount && (selection.GuestID == "" || selection.GuestID != session.physicalProfile) {
 			continue
@@ -542,11 +557,17 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		// The guest can be unreadable or not yet started while its host PTY
 		// already owns this conversation. A stale snapshot cannot start a copy.
 		// A PTY that now serves another CLI session is neither reused nor removed.
-		if existing := s.recordTerminal(record); existing != nil && existing.ownsConversation() {
-			return existing, nil
-		}
-		if existing := s.recordTerminal(record); existing != nil && existing.ended() {
-			s.terminals.remove(record.TerminalID)
+		if existing := s.recordTerminal(record); existing != nil {
+			switch {
+			case existing.ownsConversation():
+				return existing, nil
+			case existing.ended():
+				s.terminals.remove(record.TerminalID)
+			case input.automaticOpen:
+				// The CLI has returned to a live user shell. A phone poll must
+				// neither type into it nor consume another terminal on each retry.
+				return nil, errTerminalShell
+			}
 		}
 	}
 	s.mu.Lock()
@@ -623,10 +644,11 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			launchCommand += " --add-dir " + shellescape.Quote(directory)
 		}
 	}
-	if input.Kind != "claude-login" && s.supportsAgentAwake() {
-		input.programStatusID = randomToken()[:32]
+	if input.Kind != "claude-login" {
+		input.observeProgram = s.supportsAgentAwake()
+		input.sessionEnvID = randomToken()[:32]
 	}
-	script := terminalScript(guestPath(workspace), input.Kind, launchCommand, input.programStatusID)
+	script := terminalScript(guestPath(workspace), input.Kind, launchCommand, input.sessionEnvID)
 	var selection claudeSelection
 	var finished func(*terminalSession)
 	if managed {
@@ -665,7 +687,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			if !login && selection.Subject == "" {
 				return nil, errors.New("Claude 账号状态已变化，请重试")
 			}
-			script = managedClaudeTerminalScript(guestPath(workspace), launchCommand, selection.GuestID, selection.Subject, login, input.programStatusID)
+			script = managedClaudeTerminalScript(guestPath(workspace), launchCommand, selection.GuestID, selection.Subject, login, input.sessionEnvID)
 			if login {
 				if s.accountDesktopsSupported() {
 					a, err := s.prepareAccountBrowser(selection.ID, selection.GuestID)
@@ -690,7 +712,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	}
 	var conversation *mobileRecord
 	if input.Kind == "claude" && sharedCLILauncher(command) {
-		script, conversation, err = s.prepareTerminalConversation(workspace, selection, input.sharedID, input.AutoHandoff, input.programStatusID, worktree)
+		script, conversation, err = s.prepareTerminalConversation(workspace, selection, input.sharedID, input.AutoHandoff, input.sessionEnvID, worktree)
 		if err != nil {
 			return nil, err
 		}
@@ -755,6 +777,9 @@ func (s *Server) selectTerminalClaudeAccount(command, requested string, login bo
 		}
 		return claudeSelection{}, nil
 	}
+	if !login && requested == "" {
+		return s.cliDefaultAccount(s.lifetimeContext(), workspace)
+	}
 	return s.selectClaudeAccount(requested, login, workspace)
 }
 
@@ -779,7 +804,9 @@ func (s *Server) readClaudeReportForSubject(ctx context.Context, id, subject, co
 	}
 	data, stderr, err := s.guestControlWithStderr(ctx, command)
 	if err != nil {
-		probeErr := classifyAccountProbeError(err, stderr)
+		// If the deadline stops a running SSH client, Wait returns its exit
+		// error. Keep the deadline too so the login panel can explain it.
+		probeErr := classifyAccountProbeError(errors.Join(ctx.Err(), err), stderr)
 		diagnostics.Log("warn", "accounts", fmt.Sprintf("guest account report exec failed: exit=%d err=%v stderr=%q", probeErr.exitCode, err, sanitizeAccountNetworkStderr(stderr)))
 		return snapshot, probeErr
 	}
@@ -963,6 +990,10 @@ func terminalEnvironment(workspace, terminalID string) string {
 func terminalScript(workspace, kind, command, terminalID string) string {
 	prefix := terminalEnvironment(workspace, terminalID)
 	if kind != "claude" {
+		if terminalID != "" && (kind == "" || kind == "shell") {
+			const profile = "/usr/local/libexec/terminal-tools/profile"
+			return prefix + "bash -c " + shellescape.Quote("if [ -r "+profile+" ]; then exec bash --rcfile "+profile+" -i; fi; exec bash -l")
+		}
 		return prefix + "bash -l"
 	}
 	return prefix + "TERMINAL_COMMAND=" + shellescape.Quote(command) + " bash -lic " + shellescape.Quote("eval \"$TERMINAL_COMMAND\"; unset TERMINAL_COMMAND; exec bash -il")

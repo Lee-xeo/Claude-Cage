@@ -13,6 +13,13 @@ import (
 	"testing"
 )
 
+func TestPortableBrowserAuthorization(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), findPythonForTest(t), "-I", "desktop-auth-import.test.py")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("browser authorization: %v\n%s", err, out)
+	}
+}
+
 func TestDesktopCallbackFocusAfterHandoff(t *testing.T) {
 	skipGuestScriptOnWindows(t)
 	node, err := exec.LookPath("node")
@@ -27,6 +34,8 @@ func TestDesktopCallbackFocusAfterHandoff(t *testing.T) {
 			{"callback", "claude://login?code=private-test-value", "/desktop-focus", "", false, false},
 			{"failed-callback", "claude://login?code=private-test-value", "", "", true, false},
 			{"web-link", "https://example.com/login", "/new", "", false, false},
+			{"shell", "https://claude.ai/oauth/authorize?state=private-test-value", "/new", "", false, false},
+			{"interactive", "https://claude.com/cai/oauth/authorize?state=private-test-value", "/new", "", false, false},
 			{"cli-login", "https://claude.ai/oauth/authorize?state=private-test-value", "/login-open", "1234567890abcdef", false, false},
 			{"finish-cli-login", "--finish-login", "/login-finish", "1234567890abcdef", false, false},
 			{"cli-login-argument", "https://claude.ai/oauth/authorize?state=private-test-value", "/login-open", strings.Repeat("a", 24), false, true},
@@ -34,15 +43,16 @@ func TestDesktopCallbackFocusAfterHandoff(t *testing.T) {
 		} {
 			t.Run(identity+"/"+tc.name, func(t *testing.T) {
 				dir := t.TempDir()
-				type request struct{ Path, Auth, URL, Login string }
+				type request struct{ Path, Auth, URL, Login, Terminal, Account string }
 				requests := make(chan request, 2)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					var body struct {
-						URL   string `json:"url"`
-						Login string `json:"login"`
+						URL               string `json:"url"`
+						Login             string `json:"login"`
+						Terminal, Account string
 					}
 					_ = json.NewDecoder(r.Body).Decode(&body)
-					requests <- request{r.URL.Path, r.Header.Get("Authorization"), body.URL, body.Login}
+					requests <- request{r.URL.Path, r.Header.Get("Authorization"), body.URL, body.Login, body.Terminal, body.Account}
 					w.Write([]byte(`{"ok":true}`))
 				}))
 				defer server.Close()
@@ -52,7 +62,7 @@ func TestDesktopCallbackFocusAfterHandoff(t *testing.T) {
 				}
 				// Preserve the production shell flow; sudo only substitutes the two
 				// guest identities and the app. Node performs the real HTTP request.
-				sudo := "#!/bin/sh\nshift\nuser=$1\nshift\nif [ \"$user\" = cage ]; then exit \"$CALLBACK_EXIT\"; fi\nif [ \"$TEST_IDENTITY\" = cage-browser ]; then echo 'sudo denied' >&2; exit 1; fi\nshift\nexec \"$TEST_NODE\" \"$@\"\n"
+				sudo := "#!/bin/sh\nshift\nuser=$1\nshift\nif [ \"$user\" = cage ]; then [ \"$#\" = 2 ] && [ \"$2\" = --stdin ] && [ \"$(cat)\" = 'claude://login?code=private-test-value' ] || exit 2; exit \"$CALLBACK_EXIT\"; fi\nif [ \"$TEST_IDENTITY\" = cage-browser ]; then echo 'sudo denied' >&2; exit 1; fi\nshift\nexec \"$TEST_NODE\" \"$@\"\n"
 				if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte(sudo), 0755); err != nil {
 					t.Fatal(err)
 				}
@@ -74,7 +84,17 @@ func TestDesktopCallbackFocusAfterHandoff(t *testing.T) {
 				}
 				args = append(args, tc.url)
 				cmd := exec.Command("sh", args...)
-				cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "TEST_NODE="+node, "TEST_IDENTITY="+identity, "CALLBACK_EXIT="+code, "LOGIN_ID="+login)
+				session, display := strings.Repeat("a", 32), ""
+				if tc.name == "interactive" {
+					display = strings.Repeat("b", 24)
+					opener := filepath.Join(dir, "xdg-open")
+					if err := os.WriteFile(opener, []byte(script), 0700); err != nil {
+						t.Fatal(err)
+					}
+					agent := strings.ReplaceAll(desktopAuthBrowser, "/usr/local/bin/xdg-open", opener)
+					cmd = exec.Command(findPythonForTest(t), "-I", "-c", agent, "--account-id", display, tc.url)
+				}
+				cmd.Env = append(os.Environ(), "TERM_SESSION_ID="+session, "PATH="+dir+":"+os.Getenv("PATH"), "TEST_NODE="+node, "TEST_IDENTITY="+identity, "CALLBACK_EXIT="+code, "LOGIN_ID="+login)
 				out, err := cmd.CombinedOutput()
 				if tc.fail {
 					if err == nil {
@@ -95,6 +115,12 @@ func TestDesktopCallbackFocusAfterHandoff(t *testing.T) {
 					wantURL := ""
 					if tc.path == "/new" || tc.path == "/login-open" {
 						wantURL = tc.url
+					}
+					if tc.name != "interactive" && tc.name != "shell" {
+						session = ""
+					}
+					if r.Terminal != session || r.Account != display {
+						t.Fatalf("wrong terminal or browser for %s", tc.name)
 					}
 					if r.Path != tc.path || r.Auth != "Bearer test-only" || r.URL != wantURL || r.Login != tc.login {
 						t.Fatalf("unexpected request: %+v", r)
@@ -220,13 +246,16 @@ func TestDesktopAuthBrowserHardeningAndNoIncognito(t *testing.T) {
 		}
 	}
 	scriptPath := filepath.Join(dir, "desktop-auth-browser.py")
+	if err := os.WriteFile(filepath.Join(dir, "firefox-profile.py"), []byte(firefoxProfile), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(scriptPath, []byte(desktopAuthBrowser), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	capture := filepath.Join(dir, "capture.json")
 	fakeFirefox := "#!" + py + "\nimport json, os, pathlib, sys\n" +
 		"profile = pathlib.Path(sys.argv[sys.argv.index('--profile')+1])\n" +
-		"prefs = (profile / 'user.js').read_text()\n" +
+		"prefs = (profile / 'user.js').read_text() if (profile / 'user.js').exists() else ''\n" +
 		"cage_keys = sorted(k for k in os.environ if k.upper().startswith('CAGE_'))\n" +
 		"pathlib.Path(os.environ['TEST_CAPTURE']).write_text(json.dumps({'args': sys.argv[1:], 'prefs': prefs, 'cage_keys': cage_keys, 'tz': os.environ.get('TZ', '')}), encoding='utf-8')\n"
 	if err := os.WriteFile(filepath.Join(bin, "firefox-esr"), []byte(fakeFirefox), 0o755); err != nil {
@@ -243,6 +272,7 @@ func TestDesktopAuthBrowserHardeningAndNoIncognito(t *testing.T) {
 			"XDG_RUNTIME_DIR=" + runtimeDir,
 			"LANG=en_US.UTF-8",
 			"TZ=Asia/Tokyo",
+			"BROWSER_LANG=de-DE",
 			"CAGE_LANGUAGE=en-US",
 			"CAGE_INTERNAL_MARKER=leak",
 			"TEST_CAPTURE=" + capture,
@@ -266,20 +296,10 @@ func TestDesktopAuthBrowserHardeningAndNoIncognito(t *testing.T) {
 		return got.Args, got.Prefs, got.CageKeys, got.TZ
 	}
 
-	// The default locale includes its base language.
-	languagePath := filepath.Join(runtimeDir, "browser-language")
-	if err := os.WriteFile(languagePath, []byte("en-US\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	fresh, initial, _, _ := runCase("https://claude.ai/login")
-	if !strings.Contains(initial, `"intl.accept_languages", "en-US,en"`) || strings.Contains(strings.Join(fresh, " "), "--lang=") {
-		t.Fatalf("default Firefox locale was overridden: %v %v", fresh, initial)
+	if !strings.Contains(initial, `user_pref("intl.accept_languages", "de-DE,de");`) || strings.Contains(strings.Join(fresh, " "), "--lang=") {
+		t.Fatalf("configured Firefox language was not applied through the profile: %v %v", fresh, initial)
 	}
-	if err := os.WriteFile(languagePath, []byte("ja-JP\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Keep the same persistent profile and network restrictions on both paths.
-	// The account browser is interactive and needs no Blink overrides.
 	args, prefs, cageKeys, tz := runCase("https://claude.ai/oauth/authorize?state=test")
 	joined := strings.Join(args, " ")
 	if !strings.Contains(joined, "--profile "+filepath.Join(home, ".mozilla/firefox/default")) || strings.Contains(joined, "--private") || strings.Contains(joined, "--remote-debugging") {
@@ -291,8 +311,8 @@ func TestDesktopAuthBrowserHardeningAndNoIncognito(t *testing.T) {
 	if tz != "Asia/Tokyo" {
 		t.Fatalf("TZ not preserved: %q", tz)
 	}
-	if !strings.Contains(prefs, `"intl.accept_languages", "ja-JP,ja"`) || !strings.Contains(prefs, `"network.trr.mode", 5`) {
-		t.Fatalf("unexpected Firefox preferences: %s", prefs)
+	if prefs != initial || !strings.Contains(prefs, `user_pref("browser.sessionstore.resume_from_crash", false);`) {
+		t.Fatalf("login changed the browser startup preferences: %s", prefs)
 	}
 	// Sign-in must not create any disposable profile.
 	matches, _ := filepath.Glob(filepath.Join(runtimeDir, "login-*"))
@@ -421,13 +441,24 @@ func TestGuestOpenRoutesClaudeDesktopUpdateLink(t *testing.T) {
 			case "/tmp/shell-session":
 				activeRuntime = filepath.Join(dir, "shell-session")
 			}
+			if err := os.WriteFile(filepath.Join(runtimeDir, "app-pid"), []byte("1234\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
 			type request struct{ Path, Auth, URL string }
 			var got []request
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var body struct {
-					URL string `json:"url"`
+					URL        string `json:"url"`
+					DesktopPID uint32 `json:"desktopPID"`
 				}
 				_ = json.NewDecoder(r.Body).Decode(&body)
+				var wantPID uint32
+				if r.URL.Path == "/new" && tc.runtimeDir != "/tmp/shell-session" {
+					wantPID = 1234
+				}
+				if body.DesktopPID != wantPID {
+					t.Errorf("desktop PID = %d, want %d", body.DesktopPID, wantPID)
+				}
 				got = append(got, request{r.URL.Path, r.Header.Get("Authorization"), body.URL})
 				if r.URL.Path == "/desktop-update" && tc.updateCode != http.StatusOK {
 					w.WriteHeader(tc.updateCode)

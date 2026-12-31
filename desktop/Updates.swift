@@ -885,7 +885,10 @@ final class CageAppUpdater {
     private func beginInstallation() {
         guard let prepared, installer == nil else { return }
         if CageUpdateProcess.hasOtherWindow(bundleURL) {
-            change(["phase": "waiting", "message": "此安装还有其他 Cage 工作台。请保存工作并退出其他窗口后重试更新。", "retryable": true])
+            let message = "此安装还有其他 Cage 工作台。请保存工作并退出其他窗口后重试更新"
+            // The workbench offers its retry button for "failed", not "waiting".
+            if headless { change(["phase": "waiting", "message": message + "。", "retryable": true]) }
+            else { failure(message) }
             return
         }
         change(["phase": "installing", "message": "正在准备安装更新", "retryable": false, "officialUpgrade": prepared.unsignedSource])

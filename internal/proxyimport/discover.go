@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,19 +25,21 @@ import (
 // Config exposes display metadata only. Data and subscription credentials stay
 // on the host; ID is a content-bound, session-specific handle, not a file path.
 type Config struct {
-	ID             string `json:"id"`
-	SourceID       string `json:"-"`
-	Client         string `json:"client"`
-	Name           string `json:"name"`
-	Current        bool   `json:"current"`
-	Nodes          int    `json:"nodes"`
-	Skipped        int    `json:"skipped"`
-	Warning        string `json:"warning,omitempty"`
-	Error          string `json:"error,omitempty"`
-	Refreshable    bool   `json:"refreshable"`
-	MigrationGuide bool   `json:"migration_guide,omitempty"`
-	Data           []byte `json:"-"`
-	URL            string `json:"-"`
+	ID                string `json:"id"`
+	SourceID          string `json:"-"`
+	Client            string `json:"client"`
+	Name              string `json:"name"`
+	Current           bool   `json:"current"`
+	Nodes             int    `json:"nodes"`
+	Skipped           int    `json:"skipped"`
+	Warning           string `json:"warning,omitempty"`
+	Error             string `json:"error,omitempty"`
+	Refreshable       bool   `json:"refreshable"`
+	OptionalRefreshID string `json:"optional_refresh_id,omitempty"`
+	MigrationGuide    bool   `json:"migration_guide,omitempty"`
+	CheckRequired     bool   `json:"check_required,omitempty"`
+	Data              []byte `json:"-"`
+	URL               string `json:"-"`
 }
 
 // Layout selects how a client directory is read. Plain scans top-level
@@ -149,6 +150,8 @@ func Locations(platform, home, dataHome, configHome string) []Location {
 		// Windows and Linux builds keep this client's files elsewhere and are
 		// not registered.
 		out = append(out, Location{"飞鸟加速", filepath.Join(dataHome, "com.fnjs.clash", "clash"), Plain, ""})
+		// The macOS client stores exported profiles separately from app state.
+		out = append(out, Location{"FlclashCClient", filepath.Join(dataHome, "com.cordc.client.cclient", "profiles"), Plain, ""})
 		out = append(out, Location{"Vortex (蓝天云 / SakuraCat)", filepath.Join(home, ".config", "com.vortex.helper"), VortexCache, ""})
 		out = append(out, surgeProfileDirectories(home)...)
 	}
@@ -167,7 +170,13 @@ func Locations(platform, home, dataHome, configHome string) []Location {
 	return out
 }
 
-func Discover(key []byte) ([]Config, error) {
+// Only an explicit check or a revalidation of its content-bound handle
+// needs to read the macOS shared cache.
+const sharedConfigPrefix = "shared-"
+
+func IsSharedConfig(id string) bool { return strings.HasPrefix(id, sharedConfigPrefix) }
+
+func Discover(key []byte, readShared bool) ([]Config, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, errors.New("无法读取当前用户的配置目录，请重新检测或手动导入文件")
@@ -179,10 +188,14 @@ func Discover(key []byte) ([]Config, error) {
 	if runtime.GOOS == "darwin" {
 		dataHome = ""
 	}
-	return Scan(Locations(runtime.GOOS, home, dataHome, os.Getenv("XDG_CONFIG_HOME")), key), nil
+	return scan(Locations(runtime.GOOS, home, dataHome, os.Getenv("XDG_CONFIG_HOME")), key, readShared), nil
 }
 
 func Scan(locations []Location, key []byte) []Config {
+	return scan(locations, key, false)
+}
+
+func scan(locations []Location, key []byte, readShared bool) []Config {
 	out := []Config{}
 	seen := map[string]bool{}
 	for _, loc := range locations {
@@ -236,11 +249,17 @@ func Scan(locations []Location, key []byte) []Config {
 					c.Skipped = len(preview.Sources[0].Skipped)
 				}
 			}
-			if u, err := url.Parse(remote); err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == "" {
+			if managedproxy.ValidSubscriptionURL(remote) {
 				c.URL = remote
 				c.Refreshable = true
 			}
 			signConfig(&c, identity, key)
+			if loc.Layout == FlClash && c.Error == "" && c.Refreshable {
+				// Bind both choices to the exact same file, metadata and URL.
+				// Old clients use ID and keep only the local copy.
+				c.OptionalRefreshID, c.Refreshable = c.ID, false
+				signConfig(&c, identity, key, "file-only")
+			}
 			return c, true, encrypted
 		}
 		add := func(file, providers, name, remote string, current bool) {
@@ -250,13 +269,19 @@ func Scan(locations []Location, key []byte) []Config {
 		}
 		switch loc.Layout {
 		case VortexCache:
-			// Check only the directory entry; a .yaml suffix is not evidence
-			// of a particular brand, encoding or importable node list.
+			// On first display, check only the directory entry.
 			info, err := os.Lstat(filepath.Join(root, "config.yaml"))
 			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			notice := Config{Client: loc.Client, Name: "本机配置", Error: "检测到共享配置目录。私有缓存不能直接导入；如有服务商提供的明文 YAML 或订阅链接，请使用“添加来源”。", MigrationGuide: true}
+			if readShared {
+				if c, ok, _ := build("config.yaml", "", "当前生效配置", "", true); ok && c.Error == "" {
+					c.ID = sharedConfigPrefix + c.ID
+					out = append(out, c)
+					continue
+				}
+			}
+			notice := Config{Client: loc.Client, Name: "本机配置", CheckRequired: !readShared, Error: "检测到共享配置目录。私有缓存不能直接导入；如有服务商提供的明文 YAML 或订阅链接，请使用“添加来源”。", MigrationGuide: true}
 			signConfig(&notice, filepath.Join(root, "config.yaml"), key)
 			out = append(out, notice)
 		case SakuraCat:
@@ -460,18 +485,29 @@ func Scan(locations []Location, key []byte) []Config {
 				if err != nil {
 					continue
 				}
-				count := 0
+				var names []string
 				for _, file := range files {
 					name := file.Name()
 					ext := strings.ToLower(filepath.Ext(name))
 					if file.IsDir() || flutterInternal[strings.ToLower(name)] || (ext != ".yaml" && ext != ".yml" && ext != ".json") {
 						continue
 					}
-					if count >= 32 {
+					names = append(names, name)
+					if len(names) == 32 {
 						break
 					}
-					count++
-					label := name
+				}
+				var profiles map[string]flClashProfile
+				if subdir == "profiles" {
+					profiles = flClashProfiles(root, names)
+				}
+				for _, name := range names {
+					ext := strings.ToLower(filepath.Ext(name))
+					profile := profiles[name]
+					label := profile.label
+					if label == "" {
+						label = name
+					}
 					isCurrent := subdir == "profiles" && current != "" && strings.TrimSuffix(name, filepath.Ext(name)) == current
 					if subdir == "" && (name == "config.yaml" || name == "config.json" || name == "gui-config.json") {
 						isCurrent = true
@@ -479,7 +515,7 @@ func Scan(locations []Location, key []byte) []Config {
 							label = "当前生效配置"
 						}
 					}
-					c, ok, _ := build(filepath.Join(subdir, name), subdir, label, "", isCurrent)
+					c, ok, _ := build(filepath.Join(subdir, name), subdir, label, profile.url, isCurrent)
 					// Other Flutter state can also be JSON. Only offer JSON files
 					// with importable nodes, as plain profiles may use this format.
 					if ok && (ext != ".json" || c.Error == "") {
@@ -763,7 +799,7 @@ func listWithin(root, subdir string) ([]os.DirEntry, error) {
 }
 
 func displayName(name string) string {
-	name = strings.TrimSpace(name)
+	name = managedproxy.SourceDisplayName(name)
 	for len(name) > 60 {
 		r := []rune(name)
 		name = string(r[:len(r)-1])
@@ -825,9 +861,11 @@ func providerPath(root, providers, path string) (string, bool) {
 
 func nodeData(root, providers string, data []byte) ([]byte, string, error) {
 	var input struct {
-		DNS       yaml.Node        `yaml:"dns"`
-		Proxies   []map[string]any `yaml:"proxies"`
-		Payload   []map[string]any `yaml:"payload"`
+		Hosts     managedproxy.NodeHosts `yaml:"hosts"`
+		DNS       yaml.Node              `yaml:"dns"`
+		Groups    yaml.Node              `yaml:"proxy-groups"`
+		Proxies   []map[string]any       `yaml:"proxies"`
+		Payload   []map[string]any       `yaml:"payload"`
 		Providers map[string]struct {
 			Path    string         `yaml:"path"`
 			Type    string         `yaml:"type"`
@@ -922,6 +960,32 @@ func nodeData(root, providers string, data []byte) ([]byte, string, error) {
 		}
 	}
 	output := map[string]any{"proxies": unique}
+	if len(input.Hosts) != 0 || input.Groups.Kind == yaml.SequenceNode {
+		nodes := unique
+		for _, provider := range inline {
+			payload, _ := provider["payload"].([]any)
+			for _, item := range payload {
+				if node, ok := item.(map[string]any); ok {
+					nodes = append(nodes, node)
+				}
+			}
+		}
+		var groups []map[string]any
+		if input.Groups.Kind == yaml.SequenceNode && input.Groups.Decode(&groups) == nil {
+			if kept := managedproxy.ReferencedDialerGroups(groups, nodes); len(kept) > 0 {
+				output["proxy-groups"] = kept
+			}
+		}
+		if len(input.Hosts) != 0 {
+			used := managedproxy.NodeHosts{}
+			for _, node := range nodes {
+				input.Hosts.Collect(node, used)
+			}
+			if len(used) > 0 {
+				output["hosts"] = used
+			}
+		}
+	}
 	if len(inline) > 0 {
 		output["proxy-providers"] = inline
 	}
