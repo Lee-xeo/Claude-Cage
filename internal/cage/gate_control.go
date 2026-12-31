@@ -187,7 +187,7 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 			controlMu.Lock()
 			defer controlMu.Unlock()
 			var cfg Config
-			if command.Action == "check" || command.Action == "grant" || command.Action == "renew" || command.Action == "proxy-revision" {
+			if command.Action == "check" || command.Action == "grant" || command.Action == "renew" || command.Action == "proxy-revision" || command.Action == "hot-reload-network" {
 				var e error
 				cfg, e = Load(configPath)
 				if e == nil {
@@ -204,6 +204,13 @@ func StartGateControl(configPath, instanceDir string, gate *EgressGate) (func(),
 				}
 			}
 			switch command.Action {
+			case "hot-reload-network":
+				operationError = gate.HotReloadNetwork(cfg)
+				if operationError == nil {
+					operationError = cfg.RecordRunningAt(instanceDir)
+				} else {
+					gate.Close("网络与 DNS 热更新失败，请停止并重新启动环境后检测")
+				}
 			case "proxy-revision":
 				operationError = gate.SyncProxyRevision(cfg)
 				if operationError == nil {
@@ -471,6 +478,10 @@ func (c *GateClient) Close(ctx context.Context, reason string) (GateStatus, erro
 }
 func (c *GateClient) SyncProxyRevision(ctx context.Context) (GateStatus, error) {
 	return c.request(ctx, &gateCommand{Action: "proxy-revision"})
+}
+
+func (c *GateClient) HotReloadNetwork(ctx context.Context) (GateStatus, error) {
+	return c.request(ctx, &gateCommand{Action: "hot-reload-network"})
 }
 
 func (c *GateClient) BeginMaintenance(ctx context.Context, hosts []string, ttl time.Duration) (string, error) {

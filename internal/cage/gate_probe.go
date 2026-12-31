@@ -843,12 +843,16 @@ func (g *EgressGate) serveDiagnostic(parent context.Context, conn net.Conn, faul
 		writeDiagnostic(conn, 429, map[string]string{"error": "probe_limit"})
 		return
 	}
+	if parent.Err() != nil {
+		g.mu.Unlock()
+		return
+	}
 	g.probeRequests++
-	g.mu.Unlock()
 	e := g.diagnostic
 	if fault {
 		e = g.failedDiagnostic
 	}
+	g.mu.Unlock()
 	if req.URL.Path == "/dns" {
 		err = probeDNS(ctx, e)
 		g.mu.Lock()
