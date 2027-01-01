@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { detachedHostTerminals, SESSION_PREVIEW_LIMIT, TERMINAL_LIMIT, endedTerminalTargets, liveTerminalCount, previewSessionRows, projectSessionRows, runningTerminalTargets, sessionKey, terminalCounts, terminalResultMatches, groupProjectSessions } from "./session-order.mjs";
+import { detachedHostTerminals, effectiveTerminalLimit, MAX_TERMINAL_LIMIT, MIN_TERMINAL_LIMIT, SESSION_PREVIEW_LIMIT, TERMINAL_LIMIT, endedTerminalTargets, terminalSlotCount, previewSessionRows, projectSessionRows, runningTerminalTargets, sessionKey, terminalCounts, terminalResultMatches, groupProjectSessions } from "./session-order.mjs";
 
 test("recovery lists only detached host terminals with a known generation", () => {
   const tab = { kind: "terminal", sessionId: "host", generation: 3, host_started: true, host_input: false };
@@ -109,14 +109,35 @@ test("a session opened from a completion notification stays in its collapsed pro
   const rows = projectSessionRows([tab], [{ id: "fresh" }, ...history], {}, undefined, baseline);
   assert.equal(previewSessionRows(rows, tab.id, true).length, rows.length, "expanded list is unchanged");
 });
-test("only running terminals count toward the host limit", () => {
+test("a login keeps one slot until it is replaced or verification ends", () => {
   const tabs = [
     { id: "terminal:a", kind: "terminal" },
     { id: "terminal:b", kind: "terminal", closed: true, cli_session_id: "ended" },
     { id: "editor", kind: "editor" },
   ];
-  assert.equal(liveTerminalCount(tabs), 1);
-  assert.equal(liveTerminalCount(Array.from({ length: TERMINAL_LIMIT }, (_, i) => ({ id: `t${i}`, kind: "terminal" }))), TERMINAL_LIMIT);
+  assert.equal(terminalSlotCount(tabs), 1);
+  const login = { kind: "terminal", sessionId: "login", terminalKind: "claude-login", login_pending: true };
+  assert.equal(terminalSlotCount([...tabs, login]), 2);
+  assert.equal(terminalSlotCount([...tabs, { ...login, closed: true }]), 2);
+  assert.equal(terminalSlotCount([...tabs, { ...login, closed: true, login_pending: false }]), 1);
+  assert.equal(terminalSlotCount(Array.from({ length: TERMINAL_LIMIT }, (_, i) => ({ id: `t${i}`, kind: "terminal" }))), TERMINAL_LIMIT);
+});
+test("background authorization counts each live PTY, including those without a browser", () => {
+  const login = { id: "a", kind: "claude-login", background_login: true, closed: false };
+  const second = { ...login, id: "b", browser_instance_id: "browser" };
+  const verifying = { ...second, closed: true, login_pending: false };
+  assert.equal(terminalSlotCount([], [verifying]), 0);
+  assert.equal(terminalSlotCount([], [login, verifying]), 1);
+  assert.equal(terminalSlotCount([], [login, second]), 2);
+  assert.equal(terminalSlotCount([{ kind: "terminal", closed: true, login_pending: true }], [login]), 2);
+});
+test("effectiveTerminalLimit accepts valid integers and falls back to the default", () => {
+  assert.equal(effectiveTerminalLimit(MIN_TERMINAL_LIMIT), MIN_TERMINAL_LIMIT);
+  assert.equal(effectiveTerminalLimit(20), 20);
+  assert.equal(effectiveTerminalLimit(MAX_TERMINAL_LIMIT), MAX_TERMINAL_LIMIT);
+  for (const invalid of [undefined, null, "", 0, -1, MAX_TERMINAL_LIMIT + 1, 12.5, "abc"]) {
+    assert.equal(effectiveTerminalLimit(invalid), TERMINAL_LIMIT);
+  }
 });
 test("terminal counts and bulk targets keep ended and running terminals apart", () => {
   const terminal = (id, fields) => ({ id: `terminal:${id}`, sessionId: id, kind: "terminal", generation: 1, ...fields });

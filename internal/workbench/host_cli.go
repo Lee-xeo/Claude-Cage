@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -45,8 +46,7 @@ type hostCLIRequest struct {
 	Cols, Rows uint16
 	TrueColor  bool `json:",omitempty"`
 	// CloseOnDisconnect ends this request's own interactive PTY when its host
-	// client goes away. Without it the session stays reconnectable from the
-	// workbench. Omitted when false so default requests are unchanged.
+	// client goes away. Without it the workbench preference applies.
 	CloseOnDisconnect bool `json:",omitempty"`
 }
 
@@ -344,6 +344,7 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 		}
 	}
 	if in.TTY {
+		s.terminals.setLimit(s.maxTerminals())
 		if err := s.terminals.canStart(); err != nil {
 			return nil, err
 		}
@@ -505,6 +506,20 @@ func (s *Server) autoDismissHostTerminals() bool {
 	return s.preferences.AutoDismissHostTerminals
 }
 
+// closeHostTerminalsOnDisconnect is read when the host CLI disconnects, so the
+// current preference applies to interactive sessions that were already running.
+func (s *Server) closeHostTerminalsOnDisconnect() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.preferences.CloseHostTerminalsOnDisconnect
+}
+
+func (s *Server) maxTerminals() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return effectiveTerminalLimit(s.preferences)
+}
+
 func hostCLISize(cols, rows uint16) bool { return cols > 1 && cols < 600 && rows > 1 && rows < 400 }
 
 func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIRequest) error {
@@ -515,7 +530,7 @@ func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIReque
 		return err
 	}
 	if p.session != nil {
-		return serveHostCLITerminal(ctx, c, p.session, in.CloseOnDisconnect)
+		return s.serveHostCLITerminal(ctx, c, p.session, in.CloseOnDisconnect)
 	}
 	cmd, stdin, use := p.cmd, p.stdin, p.use
 	defer s.releaseCLIProcess(use)
@@ -580,21 +595,23 @@ func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIReque
 	return result
 }
 
-func serveHostCLITerminal(ctx context.Context, c *hostCLIConn, t *terminalSession, closeOnDisconnect bool) error {
+func (s *Server) serveHostCLITerminal(ctx context.Context, c *hostCLIConn, t *terminalSession, forceClose bool) (result error) {
 	defer func() { t.mu.Lock(); t.hostInput = false; t.mu.Unlock() }()
 	// keep marks a detach the server chose while the client was still there;
 	// its session stays available to the workbench as the error message says.
 	keep := false
-	if closeOnDisconnect {
-		// This client owns the PTY it started. Stopping it leaves the session
-		// listed with its output history, and touches no other terminal. After
-		// the guest has exited this is a no-op.
-		defer func() {
-			if !keep {
-				t.stopPTY()
-			}
-		}()
-	}
+	defer func() {
+		if keep {
+			return
+		}
+		// The global setting excludes locks and our own write deadline.
+		// Preserve the per-run flag's original behavior on those disconnects.
+		epoch, _ := ctx.Value(accountEpochKey{}).(context.Context)
+		clientDisconnected := epoch != nil && epoch.Err() == nil && !os.IsTimeout(result)
+		if forceClose || (clientDisconnected && s.closeHostTerminalsOnDisconnect()) {
+			t.stopPTY()
+		}
+	}()
 	sub := t.subscribe()
 	defer sub.Close()
 	if err := c.event(hostCLIEvent{Type: "terminal"}); err != nil {

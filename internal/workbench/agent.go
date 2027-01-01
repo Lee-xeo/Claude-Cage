@@ -194,6 +194,9 @@ func (s *Server) agentSettings(w http.ResponseWriter, r *http.Request) {
 		if d.Decode(&input) != nil {
 			return savedProfile{}, errors.New("unknown setting or invalid value")
 		}
+		if input.MaxTerminals == 0 {
+			return savedProfile{}, errors.New(errInvalidTerminalLimit)
+		}
 		if _, err := validateBrowserHome(input.BrowserHomeURL); err != nil {
 			return savedProfile{}, err
 		}

@@ -359,6 +359,34 @@ func TestTerminalManagerReplacementIgnoresLiveLimit(t *testing.T) {
 	}
 }
 
+func TestTerminalManagerCustomLimitAndEviction(t *testing.T) {
+	var manager terminalManager
+	t.Cleanup(manager.close)
+	manager.setLimit(3)
+	for i := 0; i < 3; i++ {
+		startControlledTerminal(t, &manager, nil, false, "shell")
+	}
+	if err := manager.canStart(); !errors.Is(err, errTerminalLimit) || err.Error() != "最多同时运行 3 个终端，请先关闭或归档不用的会话" {
+		t.Fatalf("custom limit 3: %v", err)
+	}
+	// Raising the limit immediately permits more concurrent sessions.
+	manager.setLimit(16)
+	for i := 3; i < 16; i++ {
+		startControlledTerminal(t, &manager, nil, false, "shell")
+	}
+	if err := manager.canStart(); !errors.Is(err, errTerminalLimit) || err.Error() != "最多同时运行 16 个终端，请先关闭或归档不用的会话" {
+		t.Fatalf("custom limit 16: %v", err)
+	}
+	// Lowering the limit keeps existing sessions running while blocking new starts.
+	manager.setLimit(2)
+	if len(manager.snapshot()) != 16 {
+		t.Fatalf("lowering limit closed existing terminals: %d", len(manager.snapshot()))
+	}
+	if err := manager.canStart(); !errors.Is(err, errTerminalLimit) || err.Error() != "最多同时运行 2 个终端，请先关闭或归档不用的会话" {
+		t.Fatalf("lowered limit 2: %v", err)
+	}
+}
+
 type controlledTerminal struct {
 	reader      *io.PipeReader
 	writer      *io.PipeWriter

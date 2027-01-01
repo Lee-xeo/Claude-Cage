@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -95,10 +98,20 @@ func TestTerminalCountsAndBulkActionsTouchOnlyTheirState(t *testing.T) {
 
 func TestTerminalBulkActionsSkipLoginReplacement(t *testing.T) {
 	var manager terminalManager
+	manager.setLimit(1)
 	t.Cleanup(manager.close)
 	login, loginFile := startControlledRequest(t, &manager, terminalRequest{loginDraft: &claudeSelection{}}, "claude-login")
 	exitNormally(t, login, loginFile)
 	old := targetOf(login)
+	if err := manager.canStart(); !errors.Is(err, errTerminalLimit) {
+		t.Fatalf("pending login lost its slot: %v", err)
+	}
+	if got := manager.counts(); got != (terminalCounts{Ended: 1}) {
+		t.Fatalf("pending login counted as running: %+v", got)
+	}
+	if stopped, skipped, _ := manager.stopRunning([]terminalTarget{old}, time.Second); len(stopped) != 0 || !slices.Equal(skipped, []string{login.id}) {
+		t.Fatalf("pending login: stopped=%v skipped=%v", stopped, skipped)
+	}
 	if login.summary()["login_pending"] != true {
 		t.Fatal("the workbench must not offer to dismiss an ended login still waiting for its replacement")
 	}
@@ -179,6 +192,7 @@ func TestBulkStopDeadlineIncludesBlockedPTYClose(t *testing.T) {
 
 func TestBulkStopKeepsLoginTabWithoutAllowingReplacement(t *testing.T) {
 	var manager terminalManager
+	manager.setLimit(1)
 	t.Cleanup(manager.close)
 	login, _ := startControlledRequest(t, &manager, terminalRequest{loginDraft: &claudeSelection{}}, "claude-login")
 	stopped, skipped, failed := manager.stopRunning([]terminalTarget{targetOf(login)}, time.Second)
@@ -187,6 +201,9 @@ func TestBulkStopKeepsLoginTabWithoutAllowingReplacement(t *testing.T) {
 	}
 	if manager.get(login.id) != login || !login.ended() || login.replaceable() {
 		t.Fatal("a stopped login must keep its tab without opening a replacement")
+	}
+	if err := manager.canStart(); err != nil {
+		t.Fatalf("stopped login held its slot: %v", err)
 	}
 	if got := login.summary()["login_pending"]; got != false {
 		t.Fatalf("stopped login still protected from bulk cleanup: %v", got)
@@ -319,6 +336,148 @@ func TestHostTerminalAutoDismissPreferenceIsOptIn(t *testing.T) {
 	}
 }
 
+func TestHostTerminalCloseOnDisconnectAndMaxTerminalsPreferences(t *testing.T) {
+	s := testServer(t)
+	if s.closeHostTerminalsOnDisconnect() {
+		t.Fatal("close-on-disconnect enabled by default")
+	}
+	if got := s.maxTerminals(); got != terminalLimit {
+		t.Fatalf("default max terminals: got %d want %d", got, terminalLimit)
+	}
+	c, err := loadConfig(s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := settingsView(c, s.preferences)
+	if settings.MaxTerminals != terminalLimit || settings.CloseHostTerminalsOnDisconnect {
+		t.Fatalf("unexpected default settings view: %+v", settings.Preferences)
+	}
+	settings.CloseHostTerminalsOnDisconnect = true
+	settings.MaxTerminals = 24
+	data, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := httptest.NewRequest("POST", "/api/settings", bytes.NewReader(data))
+	save.Header.Set("Content-Type", "application/json")
+	next, ok := s.proposed(httptest.NewRecorder(), save)
+	if !ok {
+		t.Fatal("valid terminal preferences rejected")
+	}
+	if err := s.apply(next, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(s.profile, "workbench.json"))
+	var saved Preferences
+	if err != nil || json.Unmarshal(raw, &saved) != nil ||
+		!saved.CloseHostTerminalsOnDisconnect || !s.closeHostTerminalsOnDisconnect() ||
+		saved.MaxTerminals != 24 || s.maxTerminals() != 24 {
+		t.Fatalf("terminal preferences not saved: err=%v saved=%+v max=%d", err, saved, s.maxTerminals())
+	}
+	reloaded := &Server{profile: s.profile}
+	t.Cleanup(reloaded.terminals.close)
+	if err := reloaded.loadWorkbenchPreferences(); err != nil {
+		t.Fatal(err)
+	}
+	for range saved.MaxTerminals {
+		startControlledRequest(t, &reloaded.terminals, terminalRequest{}, "shell")
+	}
+	if err := reloaded.terminals.canStart(); !errors.Is(err, errTerminalLimit) {
+		t.Fatalf("reloaded limit was not enforced: %v", err)
+	}
+	// A client predating both fields preserves the saved values.
+	var legacy map[string]any
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	delete(legacy, "close_host_terminals_on_disconnect")
+	delete(legacy, "max_terminals")
+	legacyData, _ := json.Marshal(legacy)
+	r := httptest.NewRequest("POST", "/api/settings", bytes.NewReader(legacyData))
+	r.Header.Set("Content-Type", "application/json")
+	proposed, ok := s.proposed(httptest.NewRecorder(), r)
+	if !ok || !proposed.Preferences.CloseHostTerminalsOnDisconnect || proposed.Preferences.MaxTerminals != 24 {
+		t.Fatalf("legacy client reset terminal preferences: ok=%v prefs=%+v", ok, proposed.Preferences)
+	}
+	// Out-of-range explicit values are rejected.
+	for _, invalid := range []int{0, -1, 65} {
+		var bad map[string]any
+		if err := json.Unmarshal(data, &bad); err != nil {
+			t.Fatal(err)
+		}
+		bad["max_terminals"] = invalid
+		body, _ := json.Marshal(bad)
+		req := httptest.NewRequest("POST", "/api/settings", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		if _, ok := s.proposed(w, req); ok {
+			t.Fatalf("invalid max_terminals=%d was accepted", invalid)
+		}
+	}
+}
+
+func TestSettingsSaveKeepsConcurrentTerminalChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		value       any
+		wantLimit   int
+		wantClose   bool
+	}{
+		{"legacy", "", nil, 16, true},
+		{"disable", "close_host_terminals_on_disconnect", false, 16, false},
+		{"limit", "max_terminals", 1, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testServer(t)
+			view := parityDecode[map[string]any](t, parityUI(t, s, "GET", "/api/settings", nil, 200))
+			delete(view, "max_terminals")
+			delete(view, "close_host_terminals_on_disconnect")
+			view["clock_12_hour"] = true
+			if tc.field != "" {
+				view[tc.field] = tc.value
+			}
+			data := parityJSON(t, view)
+
+			// Let an Agent save finish after the desktop has started reading JSON.
+			reader, writer := io.Pipe()
+			defer writer.Close()
+			r := httptest.NewRequest("POST", "/api/settings", reader)
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer reader.Close()
+				s.saveSettings(w, r)
+			}()
+			if _, err := writer.Write(data[:1]); err != nil {
+				t.Fatal(err)
+			}
+			patch := map[string]any{"max_terminals": 16, "close_host_terminals_on_disconnect": true}
+			parityUI(t, s, "POST", "/api/agent/settings", map[string]any{"patch": patch}, 200)
+			if job := awaitJobIdle(t, &s.jobs); !job.SettingsSaved || job.Error != "" {
+				t.Fatalf("Agent save: saved=%t error=%q", job.SettingsSaved, job.Error)
+			}
+			if _, err := writer.Write(data[1:]); err != nil {
+				t.Fatal(err)
+			}
+			writer.Close()
+			awaitJobSignal(t, done)
+			if w.Code != http.StatusOK {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			if job := awaitJobIdle(t, &s.jobs); !job.SettingsSaved || job.Error != "" {
+				t.Fatalf("desktop save: saved=%t error=%q", job.SettingsSaved, job.Error)
+			}
+
+			got := parityDecode[Settings](t, parityUI(t, s, "GET", "/api/settings", nil, 200))
+			if !got.Clock12Hour || got.MaxTerminals != tc.wantLimit || got.CloseHostTerminalsOnDisconnect != tc.wantClose {
+				t.Fatalf("after desktop save: clock=%t, limit=%d, close=%t", got.Clock12Hour, got.MaxTerminals, got.CloseHostTerminalsOnDisconnect)
+			}
+		})
+	}
+}
+
 func TestTerminalBulkRoutesAndRuntimeStatusCounts(t *testing.T) {
 	s := agentTestController(t)
 	setHostCLILanguage(t, s, "zh-CN")
@@ -425,5 +584,187 @@ func TestTerminalOverviewInBrowser(t *testing.T) {
 	}
 	if s.terminals.get(pending.id) != pending || s.terminals.counts() != (terminalCounts{Ended: 1}) {
 		t.Fatal("cleanup should leave only the login still awaiting replacement")
+	}
+}
+
+func TestLoweringMaxTerminalsPreservesEndedHistoryAndOutput(t *testing.T) {
+	var manager terminalManager
+	t.Cleanup(manager.close)
+
+	// Finish three terminals with distinct outputs under the default limit.
+	var ended []*terminalSession
+	for i := range 3 {
+		session, file := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+		if _, err := file.writer.Write([]byte(fmt.Sprintf("history-output-%d\n", i))); err != nil {
+			t.Fatal(err)
+		}
+		exitNormally(t, session, file)
+		ended = append(ended, session)
+	}
+
+	// Lower concurrent live terminal limit to 1 and start a new terminal.
+	manager.setLimit(1)
+	live, liveFile := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+	defer exitNormally(t, live, liveFile)
+
+	// All three ended tabs and their recorded outputs must remain intact.
+	for i, session := range ended {
+		if got := manager.get(session.id); got != session {
+			t.Fatalf("ended tab %d was evicted when max_terminals dropped to 1", i)
+		}
+		want := fmt.Sprintf("history-output-%d\n", i)
+		sub := session.subscribe()
+		history := string(sub.History)
+		sub.Close()
+		if !strings.Contains(history, want) {
+			t.Fatalf("ended tab %d output lost: got %q, want substring %q", i, history, want)
+		}
+	}
+
+	// A second live terminal is rejected while 1 live terminal is running.
+	if err := manager.canStart(); err == nil {
+		t.Fatal("allowed a second live terminal above limit 1")
+	}
+}
+
+func TestLoweringHighMaxTerminalsPreservesUsedHistoryCapacity(t *testing.T) {
+	t.Run("settings change or failed start does not expand history cap", func(t *testing.T) {
+		var manager terminalManager
+		t.Cleanup(manager.close)
+		manager.setLimit(16)
+		if _, err := manager.startReplacing(terminalRequest{}, nil, "/project", "shell", claudeSelection{}, nil,
+			func() (terminalPTY, error) { return nil, errors.New("pty failed") }); err == nil {
+			t.Fatal("expected start failure")
+		}
+		manager.setLimit(1)
+		var ended []*terminalSession
+		for i := range 12 {
+			session, file := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+			if _, err := file.writer.Write([]byte(fmt.Sprintf("default-cap-%d\n", i))); err != nil {
+				t.Fatal(err)
+			}
+			exitNormally(t, session, file)
+			ended = append(ended, session)
+		}
+		live, liveFile := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+		defer exitNormally(t, live, liveFile)
+		if manager.get(ended[0].id) != nil {
+			t.Fatal("unused limit 16 unexpectedly expanded history retention above default 12")
+		}
+		if manager.get(ended[1].id) != ended[1] {
+			t.Fatal("evicted more than the oldest ended tab at default retention capacity")
+		}
+	})
+
+	t.Run("used high limit keeps all 13 ended tabs after lowering to 1", func(t *testing.T) {
+		var manager terminalManager
+		t.Cleanup(manager.close)
+		manager.setLimit(16)
+		var ended []*terminalSession
+		for i := range 13 {
+			session, file := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+			if _, err := file.writer.Write([]byte(fmt.Sprintf("high-cap-output-%d\n", i))); err != nil {
+				t.Fatal(err)
+			}
+			exitNormally(t, session, file)
+			ended = append(ended, session)
+		}
+		manager.setLimit(1)
+		live, liveFile := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+		defer exitNormally(t, live, liveFile)
+
+		for i, session := range ended {
+			if got := manager.get(session.id); got != session {
+				t.Fatalf("ended tab %d was evicted after lowering max_terminals from 16 to 1", i)
+			}
+			want := fmt.Sprintf("high-cap-output-%d\n", i)
+			sub := session.subscribe()
+			history := string(sub.History)
+			sub.Close()
+			if !strings.Contains(history, want) {
+				t.Fatalf("ended tab %d output lost: got %q, want %q", i, history, want)
+			}
+		}
+
+		// Releasing the live slot and filling past the previously used 16-tab
+		// capacity evicts the oldest ended tab in creation order.
+		exitNormally(t, live, liveFile)
+		for i := range 2 {
+			s, f := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+			exitNormally(t, s, f)
+			_ = i
+		}
+		last, lastFile := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+		defer exitNormally(t, last, lastFile)
+		if manager.get(ended[0].id) != nil {
+			t.Fatal("oldest ended tab was not evicted once used history capacity 16 was exceeded")
+		}
+		if manager.get(ended[1].id) != ended[1] {
+			t.Fatal("second ended tab should remain when only one slot over capacity 16 is needed")
+		}
+	})
+}
+
+func TestFullTerminalManagerRejectsNewLoginsBeforeAccountSetup(t *testing.T) {
+	s := testServer(t)
+	t.Cleanup(s.terminals.close)
+	markTestVMRunning(t, s)
+	s.ready = true
+	s.preferences.MaxTerminals = 1
+	s.terminals.setLimit(1)
+	startControlledTerminal(t, &s.terminals, nil, false, "shell")
+	s.desktopAction = func(context.Context, string, claudeAccount, string) error {
+		t.Error("full manager opened an account browser")
+		return nil
+	}
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.rememberSharedProject(project); err != nil {
+		t.Fatal(err)
+	}
+	// An account registered separately must survive a refused authorization.
+	named := parityDecode[desktopEntry](t, parityUI(t, s, "POST", "/api/claude-account-browsers", map[string]string{"label": "Personal"}, http.StatusOK))
+	for _, body := range []map[string]any{
+		{"kind": "claude-login", "background_login": true},
+		{"kind": "claude-login", "background_login": true, "claude_account_id": named.AccountID},
+		{"kind": "claude", "claude_account_id": "login", "workspace": project},
+	} {
+		for range 2 {
+			parityUI(t, s, "POST", "/api/terminals", body, http.StatusConflict)
+		}
+	}
+	list, err := s.loadClaudeAccounts()
+	if err != nil || len(list.Accounts) != 1 || list.find(named.AccountID) == nil || list.PendingLogin != "" {
+		t.Fatalf("after capacity rejection: accounts=%d pending=%t err=%v", len(list.Accounts), list.PendingLogin != "", err)
+	}
+}
+
+func TestTerminalEvictionSkipsPendingLoginAfterLoweringLimit(t *testing.T) {
+	var manager terminalManager
+	t.Cleanup(manager.close)
+	manager.setLimit(terminalLimit + 1)
+	login, file := startControlledRequest(t, &manager, terminalRequest{loginDraft: &claudeSelection{}}, "claude-login")
+	exitNormally(t, login, file)
+
+	// The oldest entry is awaiting replacement. Fill the rest with ended shells.
+	var history []*terminalSession
+	for range terminalLimit {
+		shell, file := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+		exitNormally(t, shell, file)
+		history = append(history, shell)
+	}
+	manager.setLimit(2)
+	startControlledTerminal(t, &manager, nil, false, "shell")
+	if manager.get(login.id) != login || manager.get(history[0].id) != nil || len(manager.snapshot()) != terminalLimit+1 {
+		t.Fatal("new shell must evict only the oldest finished shell")
+	}
+	if err := manager.canStart(); !errors.Is(err, errTerminalLimit) {
+		t.Fatalf("pending login and shell should fill both slots: %v", err)
+	}
+	startControlledTerminal(t, &manager, login, false, "claude")
+	if manager.counts().Running != 2 || manager.get(history[1].id) != history[1] {
+		t.Fatal("replacement must reuse its slot without evicting history")
 	}
 }

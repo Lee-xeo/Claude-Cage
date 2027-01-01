@@ -212,6 +212,7 @@ export const backendMessageKeys = [
   signInHistoryHint,
   // Terminal creation, Git worktrees and sign-in links.
   terminalLimitMessage,
+  "最大同时运行终端数须为 1 到 64 之间的整数",
   "后台正在退出，请重新打开 Cage。",
   "环境正在执行其他操作",
   "环境尚未就绪或正在重启",

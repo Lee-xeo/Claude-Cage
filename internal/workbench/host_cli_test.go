@@ -452,7 +452,8 @@ func TestHostCLIInitialBufferedStatusIsLive(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		if err := serveHostCLITerminal(r.Context(), &hostCLIConn{Conn: conn}, session, false); err != nil {
+		var s Server
+		if err := s.serveHostCLITerminal(r.Context(), &hostCLIConn{Conn: conn}, session, false); err != nil {
 			t.Error(err)
 		}
 	}))

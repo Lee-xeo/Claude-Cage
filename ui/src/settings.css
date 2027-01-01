@@ -283,6 +283,10 @@
   height: 34px;
   font-size: var(--s-sm);
 }
+.settings-page .settings-card .settings-row .settings-number-input {
+  width: 96px;
+  text-align: right;
+}
 .settings-page .settings-row #browser-home {
   flex: 1 1 0;
   min-width: 0;
@@ -1173,6 +1177,9 @@
 .settings-page .settings-footer .save-note {
   margin-right: auto;
   font-size: var(--s-sm);
+}
+.settings-page .settings-footer .save-note [role="alert"] {
+  color: var(--danger);
 }
 .settings-page .settings-footer button {
   min-height: 38px;

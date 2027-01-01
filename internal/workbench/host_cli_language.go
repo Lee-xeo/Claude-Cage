@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/uilocale"
@@ -41,9 +42,9 @@ func (m cliMessages) text(source string) string {
 	if translated, ok := m[source]; ok {
 		return translated
 	}
-	if source == errTerminalLimit.Error() {
+	if n, ok := parseTerminalLimitCount(source); ok {
 		if format, ok := m[terminalLimitMessage]; ok {
-			return fmt.Sprintf(format, terminalLimit)
+			return fmt.Sprintf(format, n)
 		}
 	}
 	if label, detail, ok := strings.Cut(source, "："); ok {
@@ -81,6 +82,26 @@ func (text CLIText) DisplayError(err error) error {
 		return cliDisplayError{err, translated}
 	}
 	return err
+}
+
+func parseTerminalLimitCount(source string) (int, bool) {
+	prefix, suffix, ok := strings.Cut(terminalLimitMessage, "%d")
+	if !ok {
+		return 0, false
+	}
+	rest, ok := strings.CutPrefix(source, prefix)
+	if !ok {
+		return 0, false
+	}
+	digits, ok := strings.CutSuffix(rest, suffix)
+	if !ok || digits == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(digits)
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return n, true
 }
 
 // cliDetail extracts the single %s field from a controller message. Match

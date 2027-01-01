@@ -20,8 +20,32 @@ import (
 	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
 )
 
-const terminalLimit = 12
+const (
+	minTerminalLimit     = 1
+	defaultTerminalLimit = 12
+	maxTerminalLimit     = 64
+	terminalLimit        = defaultTerminalLimit
+)
 const terminalLimitMessage = "最多同时运行 %d 个终端，请先关闭或归档不用的会话"
+
+type terminalLimitError struct {
+	limit int
+}
+
+func (e terminalLimitError) Error() string {
+	return fmt.Sprintf(terminalLimitMessage, e.limit)
+}
+
+func (e terminalLimitError) Is(target error) bool {
+	return target == errTerminalLimit
+}
+
+func normalizeTerminalLimit(limit int) int {
+	if limit < minTerminalLimit || limit > maxTerminalLimit {
+		return defaultTerminalLimit
+	}
+	return limit
+}
 
 var (
 	errTerminalsClosed  = errors.New("后台正在退出，请重新打开 Cage。")
@@ -44,6 +68,7 @@ type terminalRequest struct {
 	afterLogin     *terminalSession
 	sharedID       string
 	automaticOpen  bool
+	replaceEndedID string
 	requestContext context.Context
 	hostInput      bool
 	dismissOnExit  func() bool
@@ -53,12 +78,27 @@ type terminalRequest struct {
 // manager serializes process creation with closure so no process can be
 // published after shutdown has collected the sessions it needs to close.
 type terminalManager struct {
-	mu       sync.Mutex
-	sessions map[string]*terminalSession
-	sequence int
-	closed   bool
-	workers  sync.WaitGroup
-	exits    atomic.Uint64 // finished sessions, for cached session lists
+	mu         sync.Mutex
+	sessions   map[string]*terminalSession
+	sequence   int
+	limit      int
+	historyCap int
+	closed     bool
+	workers    sync.WaitGroup
+	exits      atomic.Uint64 // finished sessions, for cached session lists
+}
+
+func (m *terminalManager) setLimit(limit int) {
+	m.mu.Lock()
+	m.limit = normalizeTerminalLimit(limit)
+	m.mu.Unlock()
+}
+
+func (m *terminalManager) maxLimitLocked() int {
+	if m.limit == 0 {
+		return defaultTerminalLimit
+	}
+	return normalizeTerminalLimit(m.limit)
 }
 
 func (m *terminalManager) startSession(cmd *exec.Cmd, workspace, kind string, selection claudeSelection, finished func(*terminalSession)) (*terminalSession, error) {
@@ -120,8 +160,27 @@ func (m *terminalManager) startReplacing(input terminalRequest, cmd *exec.Cmd, w
 	if m.sessions == nil {
 		m.sessions = make(map[string]*terminalSession)
 	}
+	var replacedEnded *terminalSession
+	if input.replaceEndedID != "" {
+		if old := m.sessions[input.replaceEndedID]; old != nil && old.ended() {
+			old.mu.Lock()
+			old.dismissed = true
+			old.mu.Unlock()
+			delete(m.sessions, old.id)
+			replacedEnded = old
+		}
+	}
 	if previous == nil {
+		// Expand retained history capacity only after a new terminal actually
+		// starts under a higher concurrency limit, never on settings changes
+		// alone or failed starts.
+		if limit := m.maxLimitLocked(); limit > m.historyCap {
+			m.historyCap = limit
+		}
 		evicted = m.evictEndedLocked()
+	}
+	if replacedEnded != nil {
+		evicted = append(evicted, replacedEnded)
 	}
 	m.sessions[session.id] = session
 	m.workers.Add(1)
@@ -245,7 +304,7 @@ func (m *terminalManager) dismissEnded(targets []terminalTarget) (dismissed, kep
 			continue
 		}
 		session := m.targetLocked(target)
-		if session == nil || !session.ended() || session.replaceable() {
+		if session == nil || session.occupiesSlot() {
 			kept = append(kept, target.ID)
 			continue
 		}
@@ -305,6 +364,10 @@ func (m *terminalManager) stopRunning(targets []terminalTarget, wait time.Durati
 }
 
 func (m *terminalManager) admissionErrorLocked(previous *terminalSession) error {
+	return m.admissionErrorReplacingLocked(previous, nil)
+}
+
+func (m *terminalManager) admissionErrorReplacingLocked(previous, replacing *terminalSession) error {
 	if m.closed {
 		return errTerminalsClosed
 	}
@@ -314,12 +377,16 @@ func (m *terminalManager) admissionErrorLocked(previous *terminalSession) error 
 		}
 		return nil
 	}
+	limit := m.maxLimitLocked()
 	live := 0
 	for _, session := range m.sessions {
-		if !session.ended() {
+		if session == replacing {
+			continue
+		}
+		if session.occupiesSlot() {
 			live++
-			if live >= terminalLimit {
-				return errTerminalLimit
+			if live >= limit {
+				return terminalLimitError{limit: limit}
 			}
 		}
 	}
@@ -327,19 +394,22 @@ func (m *terminalManager) admissionErrorLocked(previous *terminalSession) error 
 }
 
 func (m *terminalManager) evictEndedLocked() []*terminalSession {
-	if len(m.sessions) < terminalLimit {
+	// Keep live concurrency limit separate from ended-tab history retention so
+	// lowering max_terminals never wipes previously finished tabs or output.
+	retentionCap := max(terminalLimit, m.historyCap)
+	if len(m.sessions) < retentionCap {
 		return nil
 	}
 	var ended []*terminalSession
 	for _, session := range m.sessions {
-		if session.ended() {
+		if !session.occupiesSlot() {
 			ended = append(ended, session)
 		}
 	}
 	sort.Slice(ended, func(i, j int) bool {
 		return ended[i].creationOrder < ended[j].creationOrder
 	})
-	evicted := ended[:min(len(ended), len(m.sessions)-terminalLimit+1)]
+	evicted := ended[:min(len(ended), len(m.sessions)-retentionCap+1)]
 	for _, session := range evicted {
 		session.mu.Lock()
 		session.dismissed = true
@@ -350,9 +420,13 @@ func (m *terminalManager) evictEndedLocked() []*terminalSession {
 }
 
 func (m *terminalManager) canStart() error {
+	return m.canStartReplacing(nil)
+}
+
+func (m *terminalManager) canStartReplacing(replacing *terminalSession) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.admissionErrorLocked(nil)
+	return m.admissionErrorReplacingLocked(nil, replacing)
 }
 
 func (m *terminalManager) snapshot() []map[string]any {
@@ -562,7 +636,9 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			case existing.ownsConversation():
 				return existing, nil
 			case existing.ended():
-				s.terminals.remove(record.TerminalID)
+				// Defer removing the ended tab until admission and PTY launch
+				// succeed so a rejected reopen preserves the tab and its output.
+				input.replaceEndedID = record.TerminalID
 			case input.automaticOpen:
 				// The CLI has returned to a live user shell. A phone poll must
 				// neither type into it nor consume another terminal on each retry.
@@ -599,6 +675,7 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	}
 	// Reject a full manager before opening project shares. start checks again
 	// atomically with process publication because shutdown can race this work.
+	s.terminals.setLimit(s.maxTerminals())
 	if input.Kind != "claude-login" && input.afterLogin == nil {
 		if err := s.terminals.canStart(); err != nil {
 			return nil, err
@@ -689,6 +766,11 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			}
 			script = managedClaudeTerminalScript(guestPath(workspace), launchCommand, selection.GuestID, selection.Subject, login, input.sessionEnvID)
 			if login {
+				// Reattaching above needs no new slot. A new login must fit
+				// before it can create a browser profile or open its window.
+				if err := s.terminals.canStart(); err != nil {
+					return nil, err
+				}
 				if s.accountDesktopsSupported() {
 					a, err := s.prepareAccountBrowser(selection.ID, selection.GuestID)
 					if err != nil {
@@ -751,6 +833,8 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		conversation.TerminalID = session.id
 		if saveErr := writePrivate(mobileRecordPath(s.profile, conversation.ID), conversation); saveErr != nil {
 			err = saveErr
+		} else if sharedRecord != nil && sharedRecord.TerminalID != "" && sharedRecord.TerminalID != session.id {
+			s.detachManualConversation(sharedRecord)
 		}
 		s.mobileCLI.mu.Unlock()
 		if err != nil {
@@ -779,6 +863,16 @@ func (s *Server) selectTerminalClaudeAccount(command, requested string, login bo
 	}
 	if !login && requested == "" {
 		return s.cliDefaultAccount(s.lifetimeContext(), workspace)
+	}
+	if login && requested == "" {
+		// Account selection can persist a pending ID. At capacity only a
+		// retry of an existing pending login may proceed to reattachment.
+		if err := s.terminals.canStart(); err != nil {
+			list, readErr := s.loadClaudeAccounts()
+			if readErr != nil || list.PendingLogin == "" || !s.claudeLoginActive(list.PendingLogin) {
+				return claudeSelection{}, err
+			}
+		}
 	}
 	return s.selectClaudeAccount(requested, login, workspace)
 }

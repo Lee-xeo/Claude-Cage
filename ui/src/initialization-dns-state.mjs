@@ -1,3 +1,5 @@
+import { withoutTerminalSettings } from "./session-order.mjs";
+
 export function isInstallDNSFailure(message = "") {
   const text = String(message || "");
   if (!text) return false;
@@ -64,7 +66,7 @@ export function dnsDraftEqual(a, b) {
 
 export function buildSettingsPayload(saved, draft) {
   return {
-    ...saved,
+    ...withoutTerminalSettings(saved),
     ...(draft.egress_interface !== undefined && { egress_interface: draft.egress_interface }),
     dns_url: (draft.dns_url || "").trim(),
     dns_fallback_urls: cleanFallbackLines(draft.dns_fallback_urls),

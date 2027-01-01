@@ -69,6 +69,10 @@ func (s *Server) updateSessionMetadata(id string, input sessionMetadataInput, re
 
 // Archive state belongs to the shared catalog and survives terminal exits.
 func (s *Server) setSessionArchived(id string, archived bool, requestContext context.Context) error {
+	return s.setSessionArchivedFrom(id, archived, requestContext, nil)
+}
+
+func (s *Server) setSessionArchivedFrom(id string, archived bool, requestContext context.Context, source *terminalSession) error {
 	if requestContext != nil && requestContext.Err() != nil {
 		return requestContext.Err()
 	}
@@ -91,6 +95,11 @@ func (s *Server) setSessionArchived(id string, archived bool, requestContext con
 	}
 	m.mu.Lock()
 	record, err := m.record(s.profile, id)
+	// A terminal DELETE can wait behind a handoff. If the session moved,
+	// let the caller close only the requested terminal.
+	if err == nil && source != nil && s.recordTerminal(record) != source {
+		err = os.ErrNotExist
+	}
 	if err != nil || record.Deleted {
 		m.mu.Unlock()
 		if requestContext != nil {
