@@ -38,13 +38,15 @@ test("dnsHostSummary returns only host without URL path or query parameters", ()
   assert.equal(dnsHostSummary(""), "");
 });
 
-test("dnsDraftEqual and buildSettingsPayload preserve non-DNS settings and normalize DNS fields", () => {
+test("DNS saves normalize DNS and preserve other settings without replaying terminal preferences", () => {
   const saved = {
     dns_url: "https://1.1.1.1/dns-query",
     dns_fallback_urls: ["https://dns.quad9.net/dns-query"],
     dns_public_fallback: false,
     keyboard: "mac",
     timezone: "UTC",
+    max_terminals: 1,
+    close_host_terminals_on_disconnect: true,
   };
   assert.equal(dnsDraftEqual(saved, {
     dns_url: "  https://1.1.1.1/dns-query ",

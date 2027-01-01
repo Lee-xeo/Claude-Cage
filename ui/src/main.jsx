@@ -62,7 +62,7 @@ import { SessionAccount } from "./session-account";
 import { accountCaption } from "./account-privacy";
 import { accountRedactor, anonymousDesktop, dialogTitle } from "./account-privacy-state.mjs";
 import { TerminalMenu } from "./terminal-menu";
-import { effectiveTerminalLimit, endedTerminalTargets, liveTerminalCount, runningTerminalTargets, terminalCounts, terminalResultMatches, terminalTabs } from "./session-order.mjs";
+import { effectiveTerminalLimit, endedTerminalTargets, terminalSlotCount, runningTerminalTargets, terminalCounts, terminalResultMatches, terminalTabs } from "./session-order.mjs";
 import { InitializationGate } from "./initialization";
 import { EnvironmentStorage } from "./environment-storage";
 import { ProjectRecovery } from "./project-recovery";
@@ -514,7 +514,7 @@ function App() {
   const loginReturn = useRef(null);
   const [terminalReturn, setTerminalReturn] = useState(null);
   const tabsBeforeLogin = useRef("");
-  const [backgroundBrowsers, setBackgroundBrowsers] = useState([]);
+  const [backgroundLogins, setBackgroundLogins] = useState([]);
   const [enrollmentID, setEnrollmentID] = useState("");
   const [enrollmentAccountID, setEnrollmentAccountID] = useState("");
   const lastHostCLIFocus = useRef("");
@@ -717,12 +717,28 @@ function App() {
   const desktopFiles = useDesktopFiles(Boolean(status?.ready), notify, nativeDesktops, windowVisible);
   const downloads = [...(browser.downloads || []), ...desktopFiles.downloads];
   useDownloadNotifications(downloads, notify, Boolean(browser.uploads?.length || desktopFiles.uploads.length));
-  const refreshSettings = async () => {
-    const results = await Promise.allSettled([api("/settings"), api("/proxy")]);
-    if (results[0].status === "fulfilled") setSettings(results[0].value);
-    else notify(results[0].reason.message);
-    if (results[1].status === "fulfilled") setProxy(results[1].value);
-    else setProxy(null);
+  const settingsRevisions = useRef({ requested: 0, applied: 0 });
+  const refreshSettings = async (terminalSettings = {}) => {
+    const revisions = settingsRevisions.current;
+    const revision = ++revisions.requested;
+    if (Object.keys(terminalSettings).length) {
+      // A confirmed save takes precedence over reads already in flight.
+      revisions.applied = revision;
+      setSettings(previous => ({ ...previous, ...terminalSettings }));
+    }
+    // Apply settings without waiting for the proxy. A failed read cannot supersede a successful one.
+    await Promise.all([
+      api("/settings").then(next => {
+        if (revision < revisions.applied) return;
+        revisions.applied = revision;
+        setSettings(next);
+      }, error => {
+        if (revision === revisions.requested) notify(error.message);
+      }),
+      api("/proxy").catch(() => null).then(next => {
+        if (revision === revisions.requested) setProxy(next);
+      }),
+    ]);
   };
   const displayDialog = (next) => {
     dialogRef.current = next;
@@ -1023,6 +1039,9 @@ function App() {
       ...(id && { claude_account_id: id }),
     });
     terminalListRevision.current++;
+    if (result.background_login) {
+      setBackgroundLogins(previous => [...previous.filter(item => item.id !== result.id), result]);
+    }
     accountLogin.current = result.id;
     loginAccount.current = result.claude_account_id || id || "";
     accountBrowserLogin.current = result.browser_instance_id || browserProfile ? result.id : "";
@@ -1117,7 +1136,7 @@ function App() {
     return terminalChoice && (terminalChoice.anchor?.dataset.terminalLocation ?? "workspace") === location && (
       <TerminalMenu choice={terminalChoice} suspended={settingsOpen} busy={busy} profiles={claudeProfiles}
         limit={limit}
-        atLimit={liveTerminalCount(tabs) + (enrollmentID ? 1 : 0) >= limit}
+        atLimit={terminalSlotCount(tabs, backgroundLogins) >= limit}
         usesOfficialCLI={(settings?.claude_terminal_command?.trim() || "claude") === "claude"}
         onClose={() => setTerminalChoice(null)}
         onSelect={(kind, accountId, autoHandoff, worktree) => createTerminal(terminalChoice.path, kind, accountId, autoHandoff, terminalChoice.split, worktree).catch((e) => notify(e.message))} />
@@ -1387,8 +1406,7 @@ function App() {
             }
           }
           const logins = t.filter(item => item.background_login);
-          const ids = logins.filter(item => !item.closed && item.browser_instance_id).map(item => item.browser_instance_id);
-          setBackgroundBrowsers(previous => sameState(previous, ids) ? previous : ids);
+          setBackgroundLogins(previous => sameState(previous, logins) ? previous : logins);
           const enrollment = accountLogin.current
             ? logins.find(item => item.id === accountLogin.current && (item.claude_account_id || "") === loginAccount.current)
             : logins.length === 1 ? logins[0] : undefined;
@@ -2196,6 +2214,7 @@ function App() {
     catch (error) { notify(error.message); }
     finally { setRecoveringEditor(false); }
   };
+  const backgroundBrowsers = backgroundLogins.filter(item => !item.closed && item.browser_instance_id).map(item => item.browser_instance_id);
   const loginBrowsers = backgroundBrowsers.concat(tabs.filter(t => t.terminalKind === "claude-login" && !t.closed).map(t => t.browser_instance_id));
   const loginWindows = (accountDesktops.catalog?.instances || []).filter(entry =>
     entry.running && entry.browser_profile && (loginBrowsers.includes(entry.id) ||

@@ -1718,6 +1718,15 @@ func TestStoppedUNCSessionHistory(t *testing.T) {
 }
 
 func TestPhoneOpenStopsWhenCodeReturnsToShell(t *testing.T) {
+	testResumeReturnedShell(t, false)
+}
+
+func TestClaudeSwitchReleasesReturnedShell(t *testing.T) {
+	testResumeReturnedShell(t, true)
+}
+
+func testResumeReturnedShell(t *testing.T, switchAccount bool) {
+	t.Helper()
 	s, id, project := metadataFixture(t)
 	home, _ := filepath.EvalSymlinks(t.TempDir())
 	if err := writePrivate(filepath.Join(s.profile, "environment.json"), map[string]string{"directory": project}); err != nil {
@@ -1737,7 +1746,7 @@ func TestPhoneOpenStopsWhenCodeReturnsToShell(t *testing.T) {
 	code := fmt.Sprintf(`import json,sys
 q=json.load(sys.stdin)
 print(json.dumps(dict(workspace=%q,connection=q.get("connection",""),
-    cli_id=q["cli_id"], running=False, has_history=True)))
+    cli_id=q["cli_id"], running=False, has_history=True, transcript="/guest/history.jsonl")))
 `, guestPath(project))
 	if err := os.WriteFile(helper, []byte(code), 0600); err != nil {
 		t.Fatal(err)
@@ -1759,18 +1768,62 @@ print(json.dumps(dict(workspace=%q,connection=q.get("connection",""),
 			t.Errorf("phone retry: %d %s", w.Code, w.Body.String())
 		}
 	}
-	if len(s.terminals.snapshot()) != 1 || s.terminals.get(tab.id) != tab || tab.closed {
+	if len(s.terminals.snapshot()) != 1 || s.terminals.get(tab.id) != tab || tab.closed || s.terminals.forConversation(record.Connection) != tab {
 		t.Fatalf("phone retries changed the shell or created new terminals: %d", len(s.terminals.snapshot()))
 	}
-	// An intentional desktop open can still resume alongside the user's shell.
-	w := request(s, "POST", "/api/cli/sessions/"+id+"/open", s.origin, "{}", true)
-	var view mobileSession
-	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &view) != nil || view.DesktopTerminalID == "" || view.DesktopTerminalID == tab.id {
-		t.Fatalf("manual resume: %d %s", w.Code, w.Body.String())
+	// Both explicit paths resume alongside the user's shell.
+	action, body := "open", "{}"
+	if switchAccount {
+		a, b := strings.Repeat("a", 24), strings.Repeat("b", 24)
+		if err := s.saveClaudeAccounts(claudeAccountList{Accounts: []claudeAccount{
+			{ID: a, Email: "a@example.test", Enabled: true, Status: "ready", HandoffGroup: "team"},
+			{ID: b, Email: "b@example.test", Enabled: true, Status: "ready", HandoffGroup: "team"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		s.claudeAccounts.probe = func(_ context.Context, guest string) (claudeGuestSnapshot, error) {
+			return claudeGuestSnapshot{LoggedIn: true, Email: guest[:1] + "@example.test"}, nil
+		}
+		record.Account = claudeSelection{a, a, claudeIdentityHash("a@example.test", "")}
+		record.Launcher, record.GuestConfig, record.GuestWorkspace = "claude", "/guest/config", guestPath(project)
+		if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(claudeSwitchInput{Action: "switch", Target: b, RequestID: uuid.NewString(), SourceID: record.CLIID, Confirm: true})
+		action, body = "account", string(data)
 	}
-	s.terminals.remove(view.DesktopTerminalID)
+	// A live shell stays in its slot even after Claude has exited.
+	path := "/api/cli/sessions/" + id + "/" + action
+	s.preferences.MaxTerminals = 1
+	w := request(s, "POST", path, s.origin, body, true)
+	blocked, err := s.mobileCLI.record(s.profile, id)
+	if err != nil || w.Code != http.StatusConflict || blocked.Switch != nil || s.recordTerminal(blocked) != tab || tab.ended() {
+		t.Fatalf("refused %s disturbed the shell: %d %s %v", action, w.Code, w.Body.String(), err)
+	}
+	s.preferences.MaxTerminals = 2
+	w = request(s, "POST", path, s.origin, body, true)
+	resumed, err := s.mobileCLI.record(s.profile, id)
+	if err != nil || w.Code != http.StatusOK || resumed.TerminalID == "" || resumed.TerminalID == tab.id {
+		t.Fatalf("resume via %s: %d %s %v", action, w.Code, w.Body.String(), err)
+	}
+	defer s.terminals.remove(resumed.TerminalID)
+	var view mobileSession
+	if !switchAccount && (json.Unmarshal(w.Body.Bytes(), &view) != nil || view.DesktopTerminalID != resumed.TerminalID) {
+		t.Fatalf("manual resume returned the wrong terminal: %s", w.Body.String())
+	}
+	if switchAccount && resumed.Account.ID == record.Account.ID {
+		t.Fatal("account switch did not reach the target")
+	}
 	if s.terminals.get(tab.id) != tab || tab.closed {
 		t.Fatal("manual resume closed the original shell")
+	}
+	if tab.summary()["cli_session_id"] != "" || s.terminals.forConversation(record.Connection) != nil {
+		t.Error("the old shell still owns the resumed session")
+	}
+	w = request(s, "DELETE", "/api/terminals/"+tab.id, s.origin, "", true)
+	current, err := s.mobileCLI.record(s.profile, id)
+	if err != nil || w.Code != http.StatusOK || s.terminals.get(tab.id) != nil || current.Archived || current.TerminalID != resumed.TerminalID || s.recordTerminal(current) == nil {
+		t.Fatal("closing the old shell affected the resumed session", w.Code, err)
 	}
 }
 

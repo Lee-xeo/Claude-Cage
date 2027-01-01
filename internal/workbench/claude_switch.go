@@ -201,6 +201,13 @@ func (s *Server) switchClaudeAccount(ctx context.Context, id string, input claud
 	if input.SourceID != record.CLIID && (record.Switch == nil || record.Switch.ID != input.RequestID || record.Switch.Source.CLIID != input.SourceID) {
 		return errors.New("会话账号已变化，请刷新后确认")
 	}
+	// After Claude exits the user's shell keeps its slot and its binding
+	// until the new terminal takes over. Only a replaced PTY frees a slot.
+	source := s.recordTerminal(record)
+	var shellID string
+	if source != nil && !source.ownsConversation() && !source.ended() {
+		shellID, source = source.id, nil
+	}
 	if record.Switch == nil || record.Switch.ID != input.RequestID {
 		if automatic {
 			policy := effectiveSwitchPolicy(record.SwitchPolicy, list.Scheduling.SwitchPolicy)
@@ -253,7 +260,7 @@ func (s *Server) switchClaudeAccount(ctx context.Context, id string, input claud
 		// the guest; only deduct the live terminal that this handoff will
 		// actually replace so an in-place switch at exact capacity still works.
 		s.terminals.setLimit(s.maxTerminals())
-		if err := s.terminals.canStartReplacing(s.recordTerminal(record)); err != nil {
+		if err := s.terminals.canStartReplacing(source); err != nil {
 			return err
 		}
 		record.Switch = &claudeAccountSwitch{ID: input.RequestID, Phase: "preparing", Source: claudeExecution{record.CLIID, record.Account, record.GuestConfig}, Target: selection, TargetLabel: a.Label, TargetID: uuid.NewString(), Connection: record.Connection, Continue: input.Continue}
@@ -293,7 +300,7 @@ func (s *Server) switchClaudeAccount(ctx context.Context, id string, input claud
 			record.bindTerminalWorktree(query)
 		}
 		s.terminals.setLimit(s.maxTerminals())
-		if err := s.terminals.canStartReplacing(s.recordTerminal(record)); err != nil {
+		if err := s.terminals.canStartReplacing(source); err != nil {
 			return fail(err)
 		}
 		err = s.runCLIChannel(ctx, "account-switch", query, &result)
@@ -306,12 +313,12 @@ func (s *Server) switchClaudeAccount(ctx context.Context, id string, input claud
 		if !strings.HasPrefix(result.Transcript, "/") {
 			return fail(errors.New("原会话历史未确认，未启动目标账号"))
 		}
-		if old := s.recordTerminal(record); old != nil {
-			s.terminals.remove(old.id)
+		if source != nil {
+			s.terminals.remove(source.id)
 		}
 		record.Executions = append(record.Executions, sw.Source)
 		record.CLIID, record.Account, record.AccountLabel, record.Launcher = sw.TargetID, sw.Target, sw.TargetLabel, "claude"
-		record.GuestConfig, record.Connection, record.TerminalID = "", "", ""
+		record.GuestConfig, record.Connection, record.TerminalID = "", "", shellID
 		record.Resume, record.TerminalRunning, record.Active, record.Paused = false, false, false, false
 		record.ResumeTranscript = result.Transcript
 		record.AccountFailure = ""

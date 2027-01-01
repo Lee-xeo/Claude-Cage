@@ -51,7 +51,7 @@ import { DiagnosticSettings } from "./diagnostics.jsx";
 import { AccountSettings } from "./account";
 import { AboutSettings } from "./about-settings";
 import { useTranslation } from "./interface-language.mjs";
-import { MAX_TERMINAL_LIMIT, MIN_TERMINAL_LIMIT, TERMINAL_LIMIT } from "./session-order.mjs";
+import { MAX_TERMINAL_LIMIT, MIN_TERMINAL_LIMIT, validTerminalLimit, withoutTerminalSettings } from "./session-order.mjs";
 
 function ExitIPDetails({ location, checked, tr }) {
   const { network, ip_classification: classification } = location;
@@ -134,7 +134,7 @@ export function SettingsPanel({
   const [proxyDirty, setProxyDirty] = useState(false);
   const [resourceDirty, setResourceDirty] = useState(false);
   const [savingResources, setSavingResources] = useState(false);
-  const [draft, setDraft] = useState({ ...current }),
+  const [draft, setDraft] = useState(() => withoutTerminalSettings(current)),
     [section, setSection] = useState(initialSection),
     [probe, setProbe] = useState(null),
     [probing, setProbing] = useState(false),
@@ -156,8 +156,24 @@ export function SettingsPanel({
   const hasSeparateDraft = homeChanged || accountDirty || proxyDirty || resourceDirty;
   const localDesktop = nativeAvailable() && !isRemoteClient();
   const localMacVM = Boolean(status.local_vm_storage) && !isRemoteClient() && getClientContext().server_platform === "darwin";
+  // Older hosts omit both controls and reject unknown fields on save.
+  const hasTerminalSettings = validTerminalLimit(current.max_terminals);
+  const terminalLimit = draft.max_terminals ?? current.max_terminals;
+  const savedDisconnect = Boolean(current.close_host_terminals_on_disconnect);
+  // Once the host matches an edit, a later refresh must not revive it as a draft.
+  const limitMatches = hasTerminalSettings && draft.max_terminals === current.max_terminals;
+  const disconnectMatches = draft.close_host_terminals_on_disconnect === savedDisconnect;
+  if (limitMatches || disconnectMatches) {
+    const next = { ...draft };
+    if (limitMatches) delete next.max_terminals;
+    if (disconnectMatches) delete next.close_host_terminals_on_disconnect;
+    setDraft(next);
+  }
+  const invalidLimit = hasTerminalSettings && !validTerminalLimit(terminalLimit);
   const settingsSnapshot = (value) => {
     const copy = {
+      // An initially omitted switch is appended last in the draft, unlike the saved response.
+      auto_dismiss_host_terminals: undefined,
       ...value,
       browser_home_url: undefined,
       exit_policy: canonicalExitPolicy(value.exit_policy),
@@ -166,11 +182,9 @@ export function SettingsPanel({
     if (!copy.location_ipinfo_fallback) delete copy.location_ipinfo_fallback;
     if (!copy.location_ip2location_fallback) delete copy.location_ip2location_fallback;
     if (!copy.auto_dismiss_host_terminals) delete copy.auto_dismiss_host_terminals;
-    if (!copy.close_host_terminals_on_disconnect) delete copy.close_host_terminals_on_disconnect;
-    if (copy.max_terminals === undefined || copy.max_terminals === null) copy.max_terminals = TERMINAL_LIMIT;
     return JSON.stringify(copy);
   };
-  const changed = settingsSnapshot(draft) !== settingsSnapshot(current);
+  const changed = settingsSnapshot(draft) !== settingsSnapshot(withoutTerminalSettings(current));
   const environmentChanged = [
     "dns_url",
     "dns_fallback_urls",
@@ -234,13 +248,18 @@ export function SettingsPanel({
   };
   useSubmittedJob(pendingJob, status.job, (job) => {
     setPendingJob(null);
-    if (job.error || job.canceled) {
-      if (job.settings_saved) onSaved();
+    const failed = job.error || job.canceled;
+    if (!failed || job.settings_saved) {
+      // A separate draft can keep the panel mounted after this save.
+      setDraft(withoutTerminalSettings);
+      // A replaced job confirms the save, but its values may no longer be current.
+      onSaved(job.superseded_by ? undefined : pendingJob.terminalSettings);
+    }
+    if (failed) {
       setStaticDraftOffer(job.recovery === "static-ip-draft-available");
       setError(job.error || job.message || tr("操作已取消，请核对状态后重试。"));
     } else {
       setStaticDraftOffer(false);
-      onSaved();
       if (restoring || !hasSeparateDraft) onClose();
     }
   }, (error) => {
@@ -276,14 +295,18 @@ export function SettingsPanel({
     try {
       const result = await api(path, payload);
       if (!result?.id) throw new Error(tr("操作未返回任务编号，请核对状态后重试。"));
-      setPendingJob({ path, id: result.id, previousId: status.job?.id });
+      const terminalSettings = {};
+      for (const key of ["max_terminals", "close_host_terminals_on_disconnect"]) {
+        if (payload[key] !== undefined) terminalSettings[key] = payload[key];
+      }
+      setPendingJob({ path, id: result.id, previousId: status.job?.id, terminalSettings });
     } catch (e) {
       setPendingJob(null);
       setError(e.message);
     }
   };
   const save = async ({ saveStaticDraft = false } = {}) => {
-    if (busy) return;
+    if (busy || invalidLimit) return;
     if (saveStaticDraft) {
       if (
         !(await onConfirm({
@@ -303,13 +326,7 @@ export function SettingsPanel({
       }))
     )
       return;
-    const rawLimit = draft.max_terminals === undefined || draft.max_terminals === null ? TERMINAL_LIMIT : draft.max_terminals;
-    const parsedLimit = rawLimit === "" ? NaN : Number(rawLimit);
-    if (!Number.isInteger(parsedLimit) || parsedLimit < MIN_TERMINAL_LIMIT || parsedLimit > MAX_TERMINAL_LIMIT) {
-      setError(tr("最大同时运行终端数须为 1 到 64 之间的整数"));
-      return;
-    }
-    const payload = { ...draft, max_terminals: parsedLimit };
+    const payload = { ...draft };
     delete payload.browser_home_url;
     if (saveStaticDraft) payload.save_static_draft = true;
     await submitJob("/settings", payload);
@@ -905,18 +922,18 @@ export function SettingsPanel({
                     <input type="checkbox" role="switch" checked={Boolean(draft.auto_dismiss_host_terminals)}
                       onChange={(event) => update("auto_dismiss_host_terminals", event.target.checked)} />
                   </label>
-                  <label className="settings-row settings-switch-row">
+                  {hasTerminalSettings && <label className="settings-row settings-switch-row">
                     <span className="settings-row-copy">
                       <strong>{tr("本机终端断开时关闭对应的 Cage 会话")}</strong>
-                      <small>{tr("默认关闭。开启后，关闭本机终端窗口会同步结束由它启动的交互式 Claude 进程，无需每次加 --cage-close-on-disconnect。")}</small>
+                      <small>{tr("关窗或意外断线会停止 Claude，保留标签和输出。已连接的终端也适用。锁定 Cage 时，仅带 --cage-close-on-disconnect 的会话会结束。")}</small>
                     </span>
-                    <input type="checkbox" role="switch" checked={Boolean(draft.close_host_terminals_on_disconnect)}
-                      onChange={(event) => update("close_host_terminals_on_disconnect", event.target.checked)} />
-                  </label>
-                  <div className="settings-row">
+                    <input type="checkbox" role="switch" checked={draft.close_host_terminals_on_disconnect ?? savedDisconnect}
+                      onChange={({ target: { checked } }) => update("close_host_terminals_on_disconnect", checked)} />
+                  </label>}
+                  {hasTerminalSettings && <div className="settings-row">
                     <span className="settings-row-copy">
                       <strong>{tr("最大同时运行终端数")}</strong>
-                      <small>{tr("默认 12，范围 1–64。调高后同时运行的终端会占用更多内存和 CPU。")}</small>
+                      <small>{tr("默认 12，范围 1–64。调低不会停止已有终端，调高可能增加内存和 CPU 占用。")}</small>
                     </span>
                     <div className="settings-row-control">
                       <input
@@ -926,14 +943,13 @@ export function SettingsPanel({
                         min={MIN_TERMINAL_LIMIT}
                         max={MAX_TERMINAL_LIMIT}
                         step="1"
-                        value={draft.max_terminals ?? TERMINAL_LIMIT}
-                        onChange={(event) => {
-                          const raw = event.target.value;
-                          update("max_terminals", raw === "" ? "" : Number(raw));
-                        }}
+                        aria-invalid={invalidLimit}
+                        aria-describedby={invalidLimit ? "terminal-limit-error" : undefined}
+                        value={terminalLimit}
+                        onChange={({ target }) => update("max_terminals", target.value === "" ? "" : target.valueAsNumber)}
                       />
                     </div>
-                  </div>
+                  </div>}
                 </div>
                 <h4>{tr("键盘习惯")}</h4>
                 <div className="choice-list choice-list--grid">
@@ -1099,7 +1115,7 @@ export function SettingsPanel({
                 Boolean(draft.exit_policy?.ip?.trim()) && (
                   <button
                     className="text-button"
-                    disabled={busy}
+                    disabled={busy || invalidLimit}
                     onClick={() => save({ saveStaticDraft: true })}
                   >
                     {tr("离线保存待验证的静态 IP 草稿")}
@@ -1111,7 +1127,9 @@ export function SettingsPanel({
         {(changed || proxyDirty || Boolean(status.job?.running)) && (
           <footer className="settings-footer">
             <span className="save-note">
-              {status.job?.running
+              {invalidLimit ? (
+                <span role="alert" id="terminal-limit-error">{tr("最大同时运行终端数须为 1 到 64 之间的整数")}</span>
+              ) : status.job?.running
                 ? localizeBackendMessage(status.job.message, tr)
                 : proxyDirty
                   ? tr("代理修改待应用，请点击「应用代理」")
@@ -1123,7 +1141,7 @@ export function SettingsPanel({
               <button
                 type="button"
                 onClick={() => {
-                  setDraft({ ...current });
+                  setDraft(withoutTerminalSettings(current));
                   setError("");
                   setProbeFailed(false);
                 }}
@@ -1134,7 +1152,7 @@ export function SettingsPanel({
             {changed && (
               <button
                 className="primary"
-                disabled={busy}
+                disabled={busy || invalidLimit}
                 onClick={() => save()}
               >
                 {busy ? (

@@ -105,10 +105,21 @@ func (t *terminalSession) activityLocked() (ended, claudeRunning bool) {
 	return ended, !ended && t.kind == "claude" && !t.conversationEnded
 }
 
+func (t *terminalSession) loginPendingLocked() bool {
+	return t.loginPending && !t.dismissed
+}
+
 func (t *terminalSession) replaceable() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.closed && !t.dismissed && t.loginPending
+	return t.closed && t.loginPendingLocked()
+}
+
+// A login keeps its slot between PTY exit and in-place replacement.
+func (t *terminalSession) occupiesSlot() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.endedLocked() || t.loginPendingLocked()
 }
 
 func (t *terminalSession) ownsConversation() bool {
@@ -132,7 +143,7 @@ func (t *terminalSession) summary() map[string]any {
 		// generation distinguishes a login tab from the terminal that later
 		// replaces it under the same ID; bulk actions name both values.
 		"host_started": t.hostStarted, "generation": t.creationOrder,
-		"claude_running": claudeRunning, "login_pending": t.loginPending}
+		"claude_running": claudeRunning, "login_pending": t.loginPendingLocked()}
 }
 
 func (t *terminalSession) cliStartupPendingLocked() bool {

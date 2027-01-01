@@ -118,6 +118,44 @@ func TestSessionArchiveWaitsForEnvironmentOperation(t *testing.T) {
 	}
 }
 
+func TestTerminalDeleteWaitsForSessionHandoff(t *testing.T) {
+	s, id, _ := metadataFixture(t)
+	t.Cleanup(s.terminals.close)
+	record, err := s.mobileCLI.record(s.profile, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := s.terminals.get(record.TerminalID)
+	old.closed, old.done, old.conversationEnded = false, nil, true
+	next := startControlledTerminal(t, &s.terminals, nil, false, "claude")
+
+	// DELETE sees the old binding, then waits for the in-flight handoff.
+	s.op.Lock()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- request(s, "DELETE", "/api/terminals/"+old.id, s.origin, "", true) }()
+	select {
+	case response := <-done:
+		s.op.Unlock()
+		t.Fatalf("delete bypassed the handoff: %d", response.Code)
+	case <-time.After(100 * time.Millisecond):
+	}
+	s.detachManualConversation(record)
+	next.mu.Lock()
+	next.sharedID = id
+	next.mu.Unlock()
+	record.TerminalID = next.id
+	err = writePrivate(mobileRecordPath(s.profile, id), record)
+	s.op.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := <-done
+	current, err := s.mobileCLI.record(s.profile, id)
+	if err != nil || response.Code != http.StatusOK || s.terminals.get(old.id) != nil || current.Archived || s.recordTerminal(current) != next || next.ended() {
+		t.Fatal("delete followed the session to a different terminal", response.Code, err)
+	}
+}
+
 func TestSessionArchiveDoesNotApplyCancelledRequest(t *testing.T) {
 	s, id, _ := metadataFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())

@@ -1,18 +1,26 @@
 export const sessionKey = tab => tab.cli_session_id ? `session:${tab.cli_session_id}` : tab.id;
 
-// Mirrors the host limit, which counts only terminals whose process is still running.
+// Mirrors the host’s default and permitted range.
 export const TERMINAL_LIMIT = 12;
 export const MIN_TERMINAL_LIMIT = 1;
 export const MAX_TERMINAL_LIMIT = 64;
-export function effectiveTerminalLimit(value) {
-  if (value === "" || value === null || value === undefined) return TERMINAL_LIMIT;
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < MIN_TERMINAL_LIMIT || parsed > MAX_TERMINAL_LIMIT) {
-    return TERMINAL_LIMIT;
-  }
-  return parsed;
+export function validTerminalLimit(value) {
+  return Number.isInteger(value) && value >= MIN_TERMINAL_LIMIT && value <= MAX_TERMINAL_LIMIT;
 }
-export const liveTerminalCount = tabs => tabs.filter(tab => tab.kind === "terminal" && !tab.closed).length;
+export function effectiveTerminalLimit(value) {
+  const parsed = Number(value);
+  return validTerminalLimit(parsed) ? parsed : TERMINAL_LIMIT;
+}
+
+// An open form must not replay terminal preferences changed by another client.
+export function withoutTerminalSettings({ max_terminals, close_host_terminals_on_disconnect, ...settings }) {
+  return settings;
+}
+
+// Only logins awaiting an in-place replacement keep a slot after PTY exit.
+const occupiesSlot = item => !item.closed || item.login_pending;
+export const terminalSlotCount = (tabs, backgroundLogins = []) =>
+  tabs.filter(tab => tab.kind === "terminal" && occupiesSlot(tab)).length + backgroundLogins.filter(occupiesSlot).length;
 
 // Listed terminal tabs only; history rows and background logins are not terminals.
 export const terminalTabs = tabs => tabs.filter(tab => tab.kind === "terminal" && tab.sessionId && !tab.historySession && !tab.background_login);

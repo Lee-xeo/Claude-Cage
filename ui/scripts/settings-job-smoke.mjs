@@ -15,6 +15,7 @@ for (const scenario of ["normal", "success", "canceled", "expired", "mismatch", 
   const { browser, page, errors, state } = await createWorkbench({
     beforeNavigate: async (page, state) => {
       state.status.job = previous;
+      if (scenario === "success") state.settings.max_terminals = 12;
       if (scenario === "late") {
         await page.addInitScript(() => {
           const fetch = window.fetch;
@@ -32,7 +33,11 @@ for (const scenario of ["normal", "success", "canceled", "expired", "mismatch", 
         state.saves.push(body);
         if (["normal", "success", "canceled"].includes(scenario)) Object.assign(state.settings, body);
         state.status.job = scenario === "normal" ? { ...submitted, running: false } : successor;
-        if (scenario === "success") await release.promise;
+        if (scenario === "success") {
+          state.status.job = { ...successor, kind: "settings" };
+          Object.assign(state.settings, { max_terminals: 64, close_host_terminals_on_disconnect: true });
+          await release.promise;
+        }
         return route.fulfill({ json: submitted });
       });
       await page.route("**/api/agent/jobs/**", async route => {
@@ -53,10 +58,19 @@ for (const scenario of ["normal", "success", "canceled", "expired", "mismatch", 
   const home = page.getByLabel("启动主页", { exact: true });
   const panel = page.locator(".settings-page");
   const save = button(panel, "保存设置");
+  const limit = panel.getByRole("spinbutton", { name: "最大同时运行终端数" });
   try {
     await button(page, "设置").click();
     await button(nav, "通用").click();
     if (scenario === "canceled") await home.fill(draft);
+    if (scenario === "success") {
+      await limit.fill("1");
+      // The successor's settings must reach the panel even while its proxy read is pending.
+      await page.route("**/api/proxy", async route => {
+        await release.promise;
+        return route.fallback();
+      }, { times: 1 });
+    }
     await page.getByRole("switch", { name: /本机启动的 Claude 正常退出后关闭标签/ }).click();
     const expected = scenario === "normal" ? submitted.id : successor.id;
     const updated = page.waitForResponse(async response =>
@@ -66,6 +80,9 @@ for (const scenario of ["normal", "success", "canceled", "expired", "mismatch", 
     await updated;
     if (scenario === "success") {
       // The next status can reach the renderer before the POST response.
+      await panel.getByRole("switch", { name: /本机终端断开时/, checked: true }).waitFor();
+      // A failed re-read must not let the old receipt replace the successor's limit.
+      await page.route("**/api/settings", route => route.fulfill({ status: 503, body: "暂时不可用" }));
       assert.deepEqual(reads, []);
       release.resolve();
     }
@@ -78,6 +95,11 @@ for (const scenario of ["normal", "success", "canceled", "expired", "mismatch", 
     }
     if (scenario === "normal" || scenario === "success") {
       await nav.waitFor({ state: "hidden" });
+      if (scenario === "success") {
+        await button(page, "设置").click();
+        await button(nav, "通用").click();
+        assert.equal(await limit.inputValue(), "64");
+      }
     } else {
       const expectedMessage = scenario === "canceled" ? canceled : scenario === "late" ? "保存失败，请重试" : changed;
       await panel.getByText(expectedMessage, { exact: true }).waitFor();

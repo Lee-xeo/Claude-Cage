@@ -69,6 +69,7 @@ func (s *Server) loadWorkbenchPreferences() error {
 	s.mu.Lock()
 	s.preferences = prefs
 	s.mu.Unlock()
+	s.terminals.setLimit(prefs.MaxTerminals)
 	return nil
 }
 

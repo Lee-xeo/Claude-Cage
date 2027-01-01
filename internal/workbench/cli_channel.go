@@ -895,7 +895,7 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 			record.AccountLabel = a.Label
 		}
 	}
-	record.TerminalID, record.TerminalRunning = "", true
+	record.TerminalRunning = true
 	record.Paused = false
 	record.Connection = uuid.NewString()
 	if record.ResumeTranscript != "" && record.Switch != nil {
@@ -928,8 +928,11 @@ func (s *Server) prepareTerminalConversation(workspace string, selection claudeS
 	record.ConnectionNotice = ""
 	body := "exec " + cliChannelCommand("terminal", string(data))
 	record.GuestWorkspace = directory
-	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
-		return "", nil, err
+	// Keep an existing binding durable until the replacement PTY starts.
+	if record.TerminalID == "" {
+		if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
+			return "", nil, err
+		}
 	}
 	script := terminalEnvironment(directory, terminalID) + "bash -lic " + shellescape.Quote(body)
 	return script, record, nil

@@ -1178,6 +1178,9 @@
   margin-right: auto;
   font-size: var(--s-sm);
 }
+.settings-page .settings-footer .save-note [role="alert"] {
+  color: var(--danger);
+}
 .settings-page .settings-footer button {
   min-height: 38px;
   padding: 6px 18px;

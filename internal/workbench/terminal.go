@@ -39,7 +39,7 @@ func (s *Server) newTerminal(w http.ResponseWriter, r *http.Request) {
 func (s *Server) closeTerminal(w http.ResponseWriter, r *http.Request) {
 	if terminal := s.terminals.get(r.PathValue("id")); terminal != nil && !terminal.ended() {
 		if id, _ := terminal.summary()["cli_session_id"].(string); id != "" {
-			if err := s.setSessionArchived(id, true, nil); errors.Is(err, os.ErrNotExist) {
+			if err := s.setSessionArchivedFrom(id, true, nil, terminal); errors.Is(err, os.ErrNotExist) {
 				s.terminals.remove(terminal.id)
 			} else if err != nil {
 				requestError(w, err)

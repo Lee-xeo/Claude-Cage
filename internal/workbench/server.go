@@ -237,7 +237,6 @@ func serve(l *desktopclient.Listener, fullConfigPath string) (returned error) {
 		if err = s.prepareWorkbench(); err != nil {
 			return err
 		}
-		s.terminals.setLimit(effectiveTerminalLimit(s.preferences))
 		s.instanceID, err = ensureRemoteInstance(profile)
 		if err != nil {
 			return err
@@ -665,11 +664,20 @@ func (s *Server) proposed(w http.ResponseWriter, r *http.Request) (savedProfile,
 	return v, ok
 }
 
-func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (savedProfile, bool, bool) {
+type settingsSaveOptions struct {
+	saveStaticDraft       bool
+	keepCloseOnDisconnect bool
+	keepTerminalLimit     bool
+}
+
+func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (savedProfile, settingsSaveOptions, bool) {
 	var input struct {
 		Settings
 		LegacyLoginPreference *bool `json:"reuse_claude_login,omitempty"` // Accept older clients without changing login isolation.
 		SaveStaticDraft       bool  `json:"save_static_draft"`
+		// Shadow these embedded preferences to distinguish omission from false or zero.
+		CloseOnDisconnect *bool `json:"close_host_terminals_on_disconnect"`
+		TerminalLimit     *int  `json:"max_terminals"`
 	}
 	// Older clients omit preferences introduced after their release.
 	s.mu.Lock()
@@ -698,11 +706,17 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 		input.DNSBootstrapURLs = current.DNS.BootstrapURLs()
 	}
 	if !readJSON(w, r, &input) {
-		return savedProfile{}, false, false
+		return savedProfile{}, settingsSaveOptions{}, false
+	}
+	if input.CloseOnDisconnect != nil {
+		input.CloseHostTerminalsOnDisconnect = *input.CloseOnDisconnect
+	}
+	if input.TerminalLimit != nil {
+		input.MaxTerminals = *input.TerminalLimit
 	}
 	if input.MaxTerminals == 0 {
 		requestError(w, errors.New(errInvalidTerminalLimit))
-		return savedProfile{}, false, false
+		return savedProfile{}, settingsSaveOptions{}, false
 	}
 	// The tools that act on this computer have their own route, open only to
 	// this computer's window; saving settings never changes them.
@@ -710,14 +724,18 @@ func (s *Server) proposedWithOptions(w http.ResponseWriter, r *http.Request) (sa
 	old, err := loadConfig(s.configPath)
 	if err != nil {
 		requestError(w, err)
-		return savedProfile{}, false, false
+		return savedProfile{}, settingsSaveOptions{}, false
 	}
 	c, p, err := proposedSettings(input.Settings, old, s.profile)
 	if err != nil {
 		requestError(w, err)
-		return savedProfile{}, false, false
+		return savedProfile{}, settingsSaveOptions{}, false
 	}
-	return savedProfile{c, p}, input.SaveStaticDraft, true
+	return savedProfile{c, p}, settingsSaveOptions{
+		saveStaticDraft:       input.SaveStaticDraft,
+		keepCloseOnDisconnect: input.CloseOnDisconnect == nil,
+		keepTerminalLimit:     input.TerminalLimit == nil,
+	}, true
 }
 
 var checkDNSFunc = cage.CheckDNS
@@ -822,7 +840,7 @@ func (s *Server) probe(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, loc)
 }
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
-	v, saveStaticDraft, ok := s.proposedWithOptions(w, r)
+	v, options, ok := s.proposedWithOptions(w, r)
 	if !ok {
 		return
 	}
@@ -838,8 +856,15 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		v.Preferences.BrowserHomeURL = s.preferences.BrowserHomeURL
 		v.Preferences.BrowserEngine = s.preferences.BrowserEngine
+		// Another client may have saved these while the body was being read.
+		if options.keepCloseOnDisconnect {
+			v.Preferences.CloseHostTerminalsOnDisconnect = s.preferences.CloseHostTerminalsOnDisconnect
+		}
+		if options.keepTerminalLimit {
+			v.Preferences.MaxTerminals = effectiveTerminalLimit(s.preferences)
+		}
 		s.mu.Unlock()
-		return s.applyWithOptions(v, true, saveStaticDraft)
+		return s.applyWithOptions(v, true, options.saveStaticDraft)
 	})
 }
 func (s *Server) restore(w http.ResponseWriter, r *http.Request) {

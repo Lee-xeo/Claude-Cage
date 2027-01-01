@@ -852,9 +852,10 @@ func TestHostCLIDebianPassiveProject(t *testing.T) {
 }
 
 func TestHostCLICloseOnDisconnectPreferenceEndsSessionWithoutFlag(t *testing.T) {
-	s := agentTestController(t)
+	s := testServer(t)
+	s.account = newTestAccount(t)
 	s.ready = true
-	s.preferences.CloseHostTerminalsOnDisconnect = true
+	serveAgentController(t, s)
 	s.claudeAccounts.probe = func(context.Context, string) (claudeGuestSnapshot, error) {
 		return claudeGuestSnapshot{LoggedIn: true, Email: "fixture@example.test"}, nil
 	}
@@ -874,14 +875,14 @@ func TestHostCLICloseOnDisconnectPreferenceEndsSessionWithoutFlag(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer c.Close()
-	dial := func() *websocket.Conn {
+	dial := func(path string) *websocket.Conn {
 		t.Helper()
 		u, _ := url.Parse(c.Origin)
 		headers := http.Header{"Origin": {c.Origin}, hostCLIHeader: {hostCLIProof(c.Record.Token)}}
 		for _, cookie := range c.HTTP.Jar.Cookies(u) {
 			headers.Add("Cookie", cookie.String())
 		}
-		ws, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(c.Origin, "http")+"/api/host-cli", headers)
+		ws, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(c.Origin, "http")+path, headers)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -889,7 +890,7 @@ func TestHostCLICloseOnDisconnectPreferenceEndsSessionWithoutFlag(t *testing.T) 
 		return ws
 	}
 	pidPattern := regexp.MustCompile(`guest-pid<(\d+)>`)
-	startPlain := func() (*websocket.Conn, *terminalSession, int) {
+	start := func(force bool) (*websocket.Conn, *terminalSession, int) {
 		t.Helper()
 		before := map[string]bool{}
 		s.terminals.mu.Lock()
@@ -897,9 +898,8 @@ func TestHostCLICloseOnDisconnectPreferenceEndsSessionWithoutFlag(t *testing.T) 
 			before[id] = true
 		}
 		s.terminals.mu.Unlock()
-		ws := dial()
-		// CloseOnDisconnect is intentionally omitted (false): the global preference governs.
-		if err := ws.WriteJSON(hostCLIRequest{Action: "run", Directory: dir, TTY: true, Cols: 80, Rows: 24}); err != nil {
+		ws := dial("/api/host-cli")
+		if err := ws.WriteJSON(hostCLIRequest{Action: "run", Directory: dir, TTY: true, Cols: 80, Rows: 24, CloseOnDisconnect: force}); err != nil {
 			t.Fatal(err)
 		}
 		_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -939,7 +939,11 @@ func TestHostCLICloseOnDisconnectPreferenceEndsSessionWithoutFlag(t *testing.T) 
 		}
 	}
 
-	ws, session, pid := startPlain()
+	ws, session, pid := start(false)
+	// A preference change affects this attachment on its next disconnect.
+	s.mu.Lock()
+	s.preferences.CloseHostTerminalsOnDisconnect = true
+	s.mu.Unlock()
 	if err := ws.WriteMessage(websocket.BinaryMessage, []byte("pref-disconnect\r")); err != nil {
 		t.Fatal(err)
 	}
@@ -956,4 +960,37 @@ func TestHostCLICloseOnDisconnectPreferenceEndsSessionWithoutFlag(t *testing.T) 
 	if !strings.Contains(history, "guest-saw<pref-disconnect>") {
 		t.Fatalf("closed session lost its history: %q", history)
 	}
+
+	// Locking Cage revokes access, but only the explicit, per-run option
+	// should end its guest. The preferences-only guest can be taken over.
+	_, kept, keptPID := start(false)
+	_, forced, forcedPID := start(true)
+	if w := request(s, "POST", "/api/account/lock", s.origin, "{}", true); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	awaitTerminalSignal(t, forced.done)
+	awaitGone(forcedPID)
+	path := "/api/terminals/" + kept.id + "/stream"
+	if w := request(s, "GET", path, "", "", true); w.Code != http.StatusLocked {
+		t.Fatalf("locked stream returned %d", w.Code)
+	}
+	for kept.summary()["host_input"] == true {
+		select {
+		case <-ctx.Done():
+			t.Fatal("lock left the terminal under host control")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if kept.ended() || !alive(keptPID) {
+		t.Fatal("locking Cage stopped a host terminal")
+	}
+	if w := request(s, "POST", "/api/account/unlock", s.origin, `{"password":"initial-test-password"}`, true); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	viewer := dial(path)
+	readTerminalViewerUntil(t, viewer, fmt.Sprintf("guest-pid<%d>", keptPID))
+	if err := viewer.WriteJSON(map[string]string{"type": "input", "data": "after-unlock\r"}); err != nil {
+		t.Fatal(err)
+	}
+	readTerminalViewerUntil(t, viewer, "guest-saw<after-unlock>")
 }

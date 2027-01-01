@@ -304,7 +304,7 @@ func (m *terminalManager) dismissEnded(targets []terminalTarget) (dismissed, kep
 			continue
 		}
 		session := m.targetLocked(target)
-		if session == nil || !session.ended() || session.replaceable() {
+		if session == nil || session.occupiesSlot() {
 			kept = append(kept, target.ID)
 			continue
 		}
@@ -383,7 +383,7 @@ func (m *terminalManager) admissionErrorReplacingLocked(previous, replacing *ter
 		if session == replacing {
 			continue
 		}
-		if !session.ended() {
+		if session.occupiesSlot() {
 			live++
 			if live >= limit {
 				return terminalLimitError{limit: limit}
@@ -402,7 +402,7 @@ func (m *terminalManager) evictEndedLocked() []*terminalSession {
 	}
 	var ended []*terminalSession
 	for _, session := range m.sessions {
-		if session.ended() {
+		if !session.occupiesSlot() {
 			ended = append(ended, session)
 		}
 	}
@@ -766,6 +766,11 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			}
 			script = managedClaudeTerminalScript(guestPath(workspace), launchCommand, selection.GuestID, selection.Subject, login, input.sessionEnvID)
 			if login {
+				// Reattaching above needs no new slot. A new login must fit
+				// before it can create a browser profile or open its window.
+				if err := s.terminals.canStart(); err != nil {
+					return nil, err
+				}
 				if s.accountDesktopsSupported() {
 					a, err := s.prepareAccountBrowser(selection.ID, selection.GuestID)
 					if err != nil {
@@ -828,6 +833,8 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		conversation.TerminalID = session.id
 		if saveErr := writePrivate(mobileRecordPath(s.profile, conversation.ID), conversation); saveErr != nil {
 			err = saveErr
+		} else if sharedRecord != nil && sharedRecord.TerminalID != "" && sharedRecord.TerminalID != session.id {
+			s.detachManualConversation(sharedRecord)
 		}
 		s.mobileCLI.mu.Unlock()
 		if err != nil {
@@ -856,6 +863,16 @@ func (s *Server) selectTerminalClaudeAccount(command, requested string, login bo
 	}
 	if !login && requested == "" {
 		return s.cliDefaultAccount(s.lifetimeContext(), workspace)
+	}
+	if login && requested == "" {
+		// Account selection can persist a pending ID. At capacity only a
+		// retry of an existing pending login may proceed to reattachment.
+		if err := s.terminals.canStart(); err != nil {
+			list, readErr := s.loadClaudeAccounts()
+			if readErr != nil || list.PendingLogin == "" || !s.claudeLoginActive(list.PendingLogin) {
+				return claudeSelection{}, err
+			}
+		}
 	}
 	return s.selectClaudeAccount(requested, login, workspace)
 }

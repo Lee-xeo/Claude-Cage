@@ -141,6 +141,9 @@ export function TerminalMenu({ choice, suspended = false, busy, atLimit = false,
     void profiles.load();
   };
   if (suspended) return null;
+  const limitNote = atLimit && <p id="terminal-limit-note" className="terminal-limit-note">
+    {tr(terminalLimitMessage, limit)}
+  </p>;
   if (configuring) {
     const eligible = eligibleAutoAccounts(accounts);
     const autoDisabled = autoSelectionUnavailable(accounts);
@@ -177,16 +180,16 @@ export function TerminalMenu({ choice, suspended = false, busy, atLimit = false,
         {worktreeError && <small role="alert">{tr("名称只能包含字母、数字、- 和 _，以字母或数字开头，最多 64 个字符，且不能全为数字")}</small>}
         <small id="terminal-worktree-note">{tr("工作树位于项目的 .claude/worktrees/<名称>，分支为 worktree-<名称>。项目需是 Git 仓库根目录；项目组的附加文件夹仍使用原目录。归档或删除会话不会删除工作树文件或分支。")}</small>
       </>}
-      <button className="primary" disabled={busy || !account || (autoDisabled && account === "auto") || worktreeError}
+      {limitNote}
+      <button className="primary" disabled={busy || atLimit || !account || (autoDisabled && account === "auto") || worktreeError}
+        aria-describedby={atLimit ? "terminal-limit-note" : undefined}
         onClick={() => onSelect("claude", account, handoff, terminalWorktreeRequest(worktree, worktreeName))}>{tr("创建 Claude Code 终端")}</button>
     </div>, document.body);
   }
   return createPortal(
     <div ref={menu} id="terminal-create-menu" className="menu terminal-create-menu" role="menu" aria-label={choice.split?.side === "right" ? tr("向右拆分") : choice.split?.side === "bottom" ? tr("向下拆分") : tr("新建终端")}
       aria-describedby={atLimit ? "terminal-limit-note" : undefined}>
-      {atLimit && <p id="terminal-limit-note" className="terminal-limit-note">
-        {tr(terminalLimitMessage, limit)}
-      </p>}
+      {limitNote}
       <button role="menuitem" disabled={busy || atLimit} onClick={() => onSelect("shell")}>
         <TerminalSquare size={16} />{tr("普通终端")}
       </button>

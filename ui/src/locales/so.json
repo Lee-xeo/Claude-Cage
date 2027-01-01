@@ -3748,7 +3748,6 @@
   "首次配置还没有已应用的 Cage 代理，建议勾选上方选项通过主机网络获取订阅。": "Dejinta ugu horreysa weli ma jiro proxy Cage oo shaqaynaya; waxaa lagu talinayaa inaad saxdo ikhtiyaarka sare si aad uga soo dejiso shabakadda kombiyuutarka.",
   "高级：端口与代理诊断": "Sare: dekedda iyo baaritaanka proxy-ga",
   "隐藏期间的输出超过回放上限，已接回最近的终端输出。": "Intii terminalku qarsoonaa, wax-soo-saarku wuxuu dhaafay xadka dib loo soo bandhigi karo. Wax-soo-saarkii ugu dambeeyay ayaa muuqda.",
-  "正在本机终端输入。关闭本机终端后可在这里继续。": "Waxaad wax ku qoraysaa terminalka maxalliga ah. Xir si aad halkan uga sii waddo.",
   "模糊状态栏中的 IP 与位置": "Ka dhig IP-ga iyo goobta baarka xaaladda kuwo aan caddayn",
   "截图或共享屏幕时模糊底部状态栏中的出口 IP 和位置，鼠标悬停或键盘聚焦时显示。": "Wuxuu ka dhigaa IP-ga ka bixidda iyo goobta baarka xaaladda hoose kuwo aan caddayn marka aad sawir shaashadeed qaadayso ama shaashadda wadaagayso. Dul mari tilmaamaha ama kiiboodhka ku dooro si aad u aragto.",
   "该来源正用于当前代理链或自动切换中转组，请先选择并应用其他路由": "Ishaan waxaa hadda loo adeegsadaa silsiladda wakiilka ama kooxda isbeddelka tooska ah; marka hore dooro oo dabaq waddo kale",
@@ -4858,8 +4857,8 @@
   "请先授权 Code，再设为默认账号": "Fadlan marka hore oggolow Code ka hor intaadan ka dhigin akoonka caadiga ah",
   "请先重新登录，再设为默认账号": "Fadlan marka hore dib u soo gal ka hor intaadan ka dhigin akoonka caadiga ah",
   "本机终端断开时关闭对应的 Cage 会话": "Xidh fadhiga Cage ee la xidhiidha marka terminal-ka kombiyuutarkan go'o",
-  "默认关闭。开启后，关闭本机终端窗口会同步结束由它启动的交互式 Claude 进程，无需每次加 --cage-close-on-disconnect。": "Si caadi ah waa u dansan yahay. Marka la shido, xidhista daaqadda terminal-ka kombiyuutarkan waxay joojinaysaa hawsha is-dhexgalka Claude ee laga bilaabay iyada oo aan loo baahnayn in mar walba lagu daro --cage-close-on-disconnect.",
+  "关窗或意外断线会停止 Claude，保留标签和输出。已连接的终端也适用。锁定 Cage 时，仅带 --cage-close-on-disconnect 的会话会结束。": "Marka daaqadda la xiro ama xiriirku si lama filaan ah u go’o, Claude wuu joogsadaa, halka tabka iyo waxsoosaarku ay sii jiraan. Tani waxay sidoo kale khusaysaa terminalada hadda ku xiran. Qufulka Cage wuxuu joojiyaa oo keliya fadhiyada lagu bilaabay --cage-close-on-disconnect.",
   "最大同时运行终端数": "Tirada ugu badan ee terminal-lada isku mar shaqeyn kara",
-  "默认 12，范围 1–64。调高后同时运行的终端会占用更多内存和 CPU。": "Caadiga ah waa 12, xadka 1–64. Kordhintu waxay keenaysaa in terminal-lada isku mar shaqeynaya ay isticmaalaan xusuus iyo CPU dheeraad ah.",
+  "默认 12，范围 1–64。调低不会停止已有终端，调高可能增加内存和 CPU 占用。": "Caadi ahaan waa 12, waxaana la dooran karaa 1 ilaa 64. Dhimista xadku ma joojiso terminalada shaqaynaya. Kordhintiisu waxay kordhin kartaa isticmaalka xusuusta iyo CPU-ga.",
   "最大同时运行终端数须为 1 到 64 之间的整数": "Tirada ugu badan ee terminal-lada isku mar shaqeyn kara waa inay noqotaa tiro dhan oo u dhaxaysa 1 ilaa 64"
 }
