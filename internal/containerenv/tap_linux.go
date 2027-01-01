@@ -22,16 +22,9 @@ func RunTAP(ctx context.Context, input io.Reader, output io.Writer, macs ...stri
 	if err := requirePrivateGuestNetwork(); err != nil {
 		return err
 	}
-	guestMAC := GuestMAC
-	if len(macs) > 1 {
-		return errors.New("expected at most one guest MAC")
-	}
-	if len(macs) == 1 {
-		mac, err := net.ParseMAC(macs[0])
-		if err != nil || len(mac) != 6 || mac[0]&3 != 2 {
-			return errors.New("invalid guest MAC")
-		}
-		guestMAC = mac.String()
+	guestMAC, err := resolveTAPGuestMAC(macs...)
+	if err != nil {
+		return err
 	}
 	// A disconnected engine exec can take a moment to deliver EOF to its old
 	// helper. Wait for that non-persistent TAP to vanish; never delete an

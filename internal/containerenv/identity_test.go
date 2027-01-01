@@ -174,3 +174,48 @@ func TestRandomizedMACIsStillEnforcedAtFrameBoundary(t *testing.T) {
 		<-done
 	}
 }
+
+func TestResolveTAPGuestMACMatchesGuestIdentityContract(t *testing.T) {
+	defaultMAC, err := resolveTAPGuestMAC()
+	if err != nil || defaultMAC != GuestMAC {
+		t.Fatalf("resolveTAPGuestMAC() = (%q, %v), want (%q, nil)", defaultMAC, err, GuestMAC)
+	}
+	for _, guestOS := range []string{"linux", "darwin", "windows"} {
+		id, err := guestidentity.NewForOS(guestOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := resolveTAPGuestMAC(id.MACAddress)
+		if err != nil || got != id.MACAddress {
+			t.Fatalf("resolveTAPGuestMAC(%q) for %s = (%q, %v), want (%q, nil)", id.MACAddress, guestOS, got, err, id.MACAddress)
+		}
+		netInst, err := newNetwork(cage.DefaultConfig(), id)
+		if err != nil {
+			t.Fatalf("newNetwork rejected valid %s identity: %v", guestOS, err)
+		}
+		netInst.Gate.Close("test finished")
+	}
+	if _, err := resolveTAPGuestMAC(GuestMAC, GatewayMAC); err == nil {
+		t.Fatal("resolveTAPGuestMAC accepted more than one MAC")
+	}
+	for _, bad := range []string{
+		"",
+		"not-a-mac",
+		"01:00:5e:00:00:01",
+		"ff:ff:ff:ff:ff:ff",
+		"00:00:00:00:00:00",
+		"14:CC:20:11:22:33",
+		"5a:94:EF:e4:0c:dd",
+		"5a-94-ef-e4-0c-dd",
+		"52:54:00:12:34:56",
+		"00:50:56:12:34:56",
+		"08:00:27:12:34:56",
+		"00:15:5d:12:34:56",
+		"00:16:3e:12:34:56",
+		"00:1c:42:12:34:56",
+	} {
+		if _, err := resolveTAPGuestMAC(bad); err == nil {
+			t.Fatalf("resolveTAPGuestMAC accepted invalid MAC %q", bad)
+		}
+	}
+}

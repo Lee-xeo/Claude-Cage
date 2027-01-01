@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/shared/guestidentity"
 	"gotest.tools/v3/assert"
 )
 
@@ -79,4 +80,66 @@ func TestDgramConn(t *testing.T) {
 		_, err = peer.Write(arp)
 	}
 	assert.ErrorContains(t, err, "")
+}
+
+// A Linux guest identity generated with physical NIC/router OUIs must work
+// end-to-end on the datagram netstack and answer ARP with the configured
+// gateway MAC.
+func TestDgramConnLinuxPhysicalOUIGatewayMAC(t *testing.T) {
+	id, err := guestidentity.NewForOS("linux")
+	assert.NilError(t, err)
+
+	dir, err := os.MkdirTemp("", "usernet")
+	assert.NilError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_DGRAM, 0)
+	assert.NilError(t, err)
+	serverFile, peerFile := os.NewFile(uintptr(fds[0]), "server"), os.NewFile(uintptr(fds[1]), "peer")
+	server, err := net.FileConn(serverFile)
+	assert.NilError(t, err)
+	peer, err := net.FileConn(peerFile)
+	assert.NilError(t, err)
+	serverFile.Close()
+	peerFile.Close()
+	t.Cleanup(func() { peer.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	err = StartGVisorNetstack(ctx, &GVisorNetstackOpts{
+		GatewayMACAddress: id.GatewayMACAddress,
+		MTU:               1500,
+		Endpoint:          filepath.Join(dir, "ep.sock"),
+		DgramConn:         server,
+		Async:             true,
+		Subnet:            "192.168.5.0/24",
+		DefaultLeases: map[string]string{
+			"192.168.5.15": id.MACAddress,
+		},
+	})
+	assert.NilError(t, err)
+
+	guestMAC, err := net.ParseMAC(id.MACAddress)
+	assert.NilError(t, err)
+	gatewayMAC, err := net.ParseMAC(id.GatewayMACAddress)
+	assert.NilError(t, err)
+	arp := bytes.Join([][]byte{
+		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, guestMAC, {0x08, 0x06},
+		{0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01},
+		guestMAC, {192, 168, 5, 15},
+		make([]byte, 6), {192, 168, 5, 2},
+	}, nil)
+	_, err = peer.Write(arp)
+	assert.NilError(t, err)
+
+	buf := make([]byte, 2048)
+	assert.NilError(t, peer.SetReadDeadline(time.Now().Add(10*time.Second)))
+	n, err := peer.Read(buf)
+	assert.NilError(t, err)
+	reply := buf[:n]
+	assert.Assert(t, n >= 42, "frame of %d bytes", n)
+	assert.DeepEqual(t, reply[0:6], []byte(guestMAC))
+	assert.DeepEqual(t, reply[6:12], []byte(gatewayMAC))
+	assert.DeepEqual(t, reply[12:14], []byte{0x08, 0x06})
+	assert.DeepEqual(t, reply[20:22], []byte{0x00, 0x02})
 }
