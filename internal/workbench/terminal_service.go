@@ -68,6 +68,7 @@ type terminalRequest struct {
 	afterLogin     *terminalSession
 	sharedID       string
 	automaticOpen  bool
+	replaceEndedID string
 	requestContext context.Context
 	hostInput      bool
 	dismissOnExit  func() bool
@@ -77,13 +78,14 @@ type terminalRequest struct {
 // manager serializes process creation with closure so no process can be
 // published after shutdown has collected the sessions it needs to close.
 type terminalManager struct {
-	mu       sync.Mutex
-	sessions map[string]*terminalSession
-	sequence int
-	limit    int
-	closed   bool
-	workers  sync.WaitGroup
-	exits    atomic.Uint64 // finished sessions, for cached session lists
+	mu         sync.Mutex
+	sessions   map[string]*terminalSession
+	sequence   int
+	limit      int
+	historyCap int
+	closed     bool
+	workers    sync.WaitGroup
+	exits      atomic.Uint64 // finished sessions, for cached session lists
 }
 
 func (m *terminalManager) setLimit(limit int) {
@@ -158,8 +160,27 @@ func (m *terminalManager) startReplacing(input terminalRequest, cmd *exec.Cmd, w
 	if m.sessions == nil {
 		m.sessions = make(map[string]*terminalSession)
 	}
+	var replacedEnded *terminalSession
+	if input.replaceEndedID != "" {
+		if old := m.sessions[input.replaceEndedID]; old != nil && old.ended() {
+			old.mu.Lock()
+			old.dismissed = true
+			old.mu.Unlock()
+			delete(m.sessions, old.id)
+			replacedEnded = old
+		}
+	}
 	if previous == nil {
+		// Expand retained history capacity only after a new terminal actually
+		// starts under a higher concurrency limit, never on settings changes
+		// alone or failed starts.
+		if limit := m.maxLimitLocked(); limit > m.historyCap {
+			m.historyCap = limit
+		}
 		evicted = m.evictEndedLocked()
+	}
+	if replacedEnded != nil {
+		evicted = append(evicted, replacedEnded)
 	}
 	m.sessions[session.id] = session
 	m.workers.Add(1)
@@ -343,6 +364,10 @@ func (m *terminalManager) stopRunning(targets []terminalTarget, wait time.Durati
 }
 
 func (m *terminalManager) admissionErrorLocked(previous *terminalSession) error {
+	return m.admissionErrorReplacingLocked(previous, nil)
+}
+
+func (m *terminalManager) admissionErrorReplacingLocked(previous, replacing *terminalSession) error {
 	if m.closed {
 		return errTerminalsClosed
 	}
@@ -355,6 +380,9 @@ func (m *terminalManager) admissionErrorLocked(previous *terminalSession) error 
 	limit := m.maxLimitLocked()
 	live := 0
 	for _, session := range m.sessions {
+		if session == replacing {
+			continue
+		}
 		if !session.ended() {
 			live++
 			if live >= limit {
@@ -368,7 +396,7 @@ func (m *terminalManager) admissionErrorLocked(previous *terminalSession) error 
 func (m *terminalManager) evictEndedLocked() []*terminalSession {
 	// Keep live concurrency limit separate from ended-tab history retention so
 	// lowering max_terminals never wipes previously finished tabs or output.
-	retentionCap := max(terminalLimit, m.maxLimitLocked())
+	retentionCap := max(terminalLimit, m.historyCap)
 	if len(m.sessions) < retentionCap {
 		return nil
 	}
@@ -392,9 +420,13 @@ func (m *terminalManager) evictEndedLocked() []*terminalSession {
 }
 
 func (m *terminalManager) canStart() error {
+	return m.canStartReplacing(nil)
+}
+
+func (m *terminalManager) canStartReplacing(replacing *terminalSession) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.admissionErrorLocked(nil)
+	return m.admissionErrorReplacingLocked(nil, replacing)
 }
 
 func (m *terminalManager) snapshot() []map[string]any {
@@ -604,7 +636,9 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 			case existing.ownsConversation():
 				return existing, nil
 			case existing.ended():
-				s.terminals.remove(record.TerminalID)
+				// Defer removing the ended tab until admission and PTY launch
+				// succeed so a rejected reopen preserves the tab and its output.
+				input.replaceEndedID = record.TerminalID
 			case input.automaticOpen:
 				// The CLI has returned to a live user shell. A phone poll must
 				// neither type into it nor consume another terminal on each retry.

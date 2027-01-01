@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -536,4 +537,82 @@ func TestLoweringMaxTerminalsPreservesEndedHistoryAndOutput(t *testing.T) {
 	if err := manager.canStart(); err == nil {
 		t.Fatal("allowed a second live terminal above limit 1")
 	}
+}
+
+func TestLoweringHighMaxTerminalsPreservesUsedHistoryCapacity(t *testing.T) {
+	t.Run("settings change or failed start does not expand history cap", func(t *testing.T) {
+		var manager terminalManager
+		t.Cleanup(manager.close)
+		manager.setLimit(16)
+		if _, err := manager.startReplacing(terminalRequest{}, nil, "/project", "shell", claudeSelection{}, nil,
+			func() (terminalPTY, error) { return nil, errors.New("pty failed") }); err == nil {
+			t.Fatal("expected start failure")
+		}
+		manager.setLimit(1)
+		var ended []*terminalSession
+		for i := range 12 {
+			session, file := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+			if _, err := file.writer.Write([]byte(fmt.Sprintf("default-cap-%d\n", i))); err != nil {
+				t.Fatal(err)
+			}
+			exitNormally(t, session, file)
+			ended = append(ended, session)
+		}
+		live, liveFile := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+		defer exitNormally(t, live, liveFile)
+		if manager.get(ended[0].id) != nil {
+			t.Fatal("unused limit 16 unexpectedly expanded history retention above default 12")
+		}
+		if manager.get(ended[1].id) != ended[1] {
+			t.Fatal("evicted more than the oldest ended tab at default retention capacity")
+		}
+	})
+
+	t.Run("used high limit keeps all 13 ended tabs after lowering to 1", func(t *testing.T) {
+		var manager terminalManager
+		t.Cleanup(manager.close)
+		manager.setLimit(16)
+		var ended []*terminalSession
+		for i := range 13 {
+			session, file := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+			if _, err := file.writer.Write([]byte(fmt.Sprintf("high-cap-output-%d\n", i))); err != nil {
+				t.Fatal(err)
+			}
+			exitNormally(t, session, file)
+			ended = append(ended, session)
+		}
+		manager.setLimit(1)
+		live, liveFile := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+		defer exitNormally(t, live, liveFile)
+
+		for i, session := range ended {
+			if got := manager.get(session.id); got != session {
+				t.Fatalf("ended tab %d was evicted after lowering max_terminals from 16 to 1", i)
+			}
+			want := fmt.Sprintf("high-cap-output-%d\n", i)
+			sub := session.subscribe()
+			history := string(sub.History)
+			sub.Close()
+			if !strings.Contains(history, want) {
+				t.Fatalf("ended tab %d output lost: got %q, want %q", i, history, want)
+			}
+		}
+
+		// Releasing the live slot and filling past the previously used 16-tab
+		// capacity evicts the oldest ended tab in creation order.
+		exitNormally(t, live, liveFile)
+		for i := range 2 {
+			s, f := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+			exitNormally(t, s, f)
+			_ = i
+		}
+		last, lastFile := startControlledRequest(t, &manager, terminalRequest{}, "shell")
+		defer exitNormally(t, last, lastFile)
+		if manager.get(ended[0].id) != nil {
+			t.Fatal("oldest ended tab was not evicted once used history capacity 16 was exceeded")
+		}
+		if manager.get(ended[1].id) != ended[1] {
+			t.Fatal("second ended tab should remain when only one slot over capacity 16 is needed")
+		}
+	})
 }

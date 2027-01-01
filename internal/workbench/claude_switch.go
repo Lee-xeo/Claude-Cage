@@ -249,6 +249,13 @@ func (s *Server) switchClaudeAccount(ctx context.Context, id string, input claud
 				return errors.New("Claude 已暂停，原会话仍占用此账号，请先继续对话")
 			}
 		}
+		// Check terminal capacity before persisting switch state or notifying
+		// the guest; only deduct the live terminal that this handoff will
+		// actually replace so an in-place switch at exact capacity still works.
+		s.terminals.setLimit(s.maxTerminals())
+		if err := s.terminals.canStartReplacing(s.recordTerminal(record)); err != nil {
+			return err
+		}
 		record.Switch = &claudeAccountSwitch{ID: input.RequestID, Phase: "preparing", Source: claudeExecution{record.CLIID, record.Account, record.GuestConfig}, Target: selection, TargetLabel: a.Label, TargetID: uuid.NewString(), Connection: record.Connection, Continue: input.Continue}
 		if err := s.saveClaudeSwitch(record); err != nil {
 			return err
@@ -284,6 +291,10 @@ func (s *Server) switchClaudeAccount(ctx context.Context, id string, input claud
 				return fail(err)
 			}
 			record.bindTerminalWorktree(query)
+		}
+		s.terminals.setLimit(s.maxTerminals())
+		if err := s.terminals.canStartReplacing(s.recordTerminal(record)); err != nil {
+			return fail(err)
 		}
 		err = s.runCLIChannel(ctx, "account-switch", query, &result)
 		if err != nil {

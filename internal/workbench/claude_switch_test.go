@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -462,5 +463,211 @@ sys.stdout.write(open(%q+"/"+cli+".json").read())
 	}
 	if handedOff == nil {
 		t.Fatalf("rate limit on the cleared session did not refresh usage and switch: probes=%d log=%q", probes.Load(), viewLog())
+	}
+}
+
+func TestClaudeSwitchChecksCapacityBeforeMutatingState(t *testing.T) {
+	setup := func(t *testing.T, maxTerminals int) (*Server, string, *terminalSession, *terminalSession, string, string, string) {
+		t.Helper()
+		s, id, _ := metadataFixture(t)
+		s.ready = true
+		s.preferences.MaxTerminals = maxTerminals
+		t.Cleanup(s.terminals.close)
+
+		home, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, b := strings.Repeat("a", 24), strings.Repeat("b", 24)
+		list := claudeAccountList{Scheduling: claudeScheduling{Mode: "balanced", SwitchPolicy: "allow"}, Accounts: []claudeAccount{
+			{ID: a, Label: "A", Email: "a@example.test", Enabled: true, Status: "ready", HandoffGroup: "team", Source: "managed",
+				Quota: &claudeQuota{FiveHour: &claudeWindow{UsedPercentage: 100, ResetsAt: time.Now().Add(time.Hour).Unix(), ObservedAt: time.Now().Unix()}}},
+			{ID: b, Label: "B", Email: "b@example.test", Enabled: true, Status: "ready", HandoffGroup: "team", Source: "managed"},
+		}}
+		if err := s.saveClaudeAccounts(list); err != nil {
+			t.Fatal(err)
+		}
+		s.claudeAccounts.probe = func(_ context.Context, guestID string) (claudeGuestSnapshot, error) {
+			if guestID == b {
+				return claudeGuestSnapshot{LoggedIn: true, Email: "b@example.test"}, nil
+			}
+			return claudeGuestSnapshot{LoggedIn: true, Email: "a@example.test"}, nil
+		}
+		mobileTestSSH(t, s, home, []string{"HOME=" + home, "PATH=/usr/bin:/bin:/usr/local/bin"})
+		rpcLog := filepath.Join(home, "rpc.log")
+		helper := filepath.Join(home, ".local/share/workbench/cli-channel-code", cliChannelDigest()+".py")
+		if err := os.MkdirAll(filepath.Dir(helper), 0700); err != nil {
+			t.Fatal(err)
+		}
+		code := fmt.Sprintf(`import json,sys
+action = sys.argv[1] if len(sys.argv) > 1 else ""
+open(%q, "a").write(action + "\n")
+if action == "active":
+    sys.stdout.write(json.dumps({"running": False, "paused": False}))
+elif action == "account-switch":
+    sys.stdout.write(json.dumps({"transcript": "/tmp/handoff.jsonl"}))
+else:
+    sys.stdout.write(json.dumps({"ok": True}))
+`, rpcLog)
+		if err := os.WriteFile(helper, []byte(code), 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		record, err := s.mobileCLI.record(s.profile, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.terminals.remove(record.TerminalID)
+		s.terminals.setLimit(2)
+		claudeTerm, claudeFile := startControlledRequest(t, &s.terminals, terminalRequest{}, "claude")
+		t.Cleanup(func() { exitNormally(t, claudeTerm, claudeFile) })
+		claudeTerm.mu.Lock()
+		claudeTerm.sharedID = id
+		claudeTerm.mu.Unlock()
+		otherTerm, otherFile := startControlledRequest(t, &s.terminals, terminalRequest{}, "shell")
+		t.Cleanup(func() { exitNormally(t, otherTerm, otherFile) })
+
+		record.TerminalID = claudeTerm.id
+		record.Terminal = true
+		record.Launcher = "claude"
+		record.Connection = "conn-live"
+		record.GuestConfig = "/home/agent/.config/claude"
+		record.Account = claudeSelection{ID: a, GuestID: a, Subject: claudeIdentityHash("a@example.test", "")}
+		record.AccountFailure = "rate_limit"
+		record.SwitchPolicy = "allow"
+		if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
+			t.Fatal(err)
+		}
+		return s, id, claudeTerm, otherTerm, record.CLIID, b, rpcLog
+	}
+
+	t.Run("over limit blocks before persisting switch or notifying guest", func(t *testing.T) {
+		s, id, claudeTerm, otherTerm, sourceCLI, targetAccount, rpcLog := setup(t, 1)
+		ctx := context.WithValue(context.Background(), accountEpochKey{}, s.account.epoch)
+		err := s.switchClaudeAccount(ctx, id, claudeSwitchInput{
+			Action: "switch", Target: targetAccount, Confirm: true, RequestID: "req-over-limit", SourceID: sourceCLI,
+		}, true)
+		var limitErr terminalLimitError
+		if !errors.As(err, &limitErr) || limitErr.limit != 1 {
+			t.Fatalf("expected terminalLimitError(1), got %v", err)
+		}
+		if s.terminals.get(claudeTerm.id) != claudeTerm || claudeTerm.ended() {
+			t.Fatal("over-limit handoff removed or stopped the original Claude terminal")
+		}
+		if s.terminals.get(otherTerm.id) != otherTerm || otherTerm.ended() {
+			t.Fatal("over-limit handoff disturbed the other running terminal")
+		}
+		stored, err := s.mobileCLI.record(s.profile, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.Switch != nil {
+			t.Fatalf("over-limit handoff persisted switch state %+v", stored.Switch)
+		}
+		if stored.CLIID != sourceCLI || stored.TerminalID != claudeTerm.id {
+			t.Fatalf("over-limit handoff mutated record identity: cli=%q terminal=%q", stored.CLIID, stored.TerminalID)
+		}
+		data, _ := os.ReadFile(rpcLog)
+		if strings.Contains(string(data), "account-switch") {
+			t.Fatalf("over-limit handoff notified guest account-switch: %q", string(data))
+		}
+	})
+
+	t.Run("exact limit deducts only the replaced running terminal", func(t *testing.T) {
+		s, id, claudeTerm, _, _, _, _ := setup(t, 2)
+		record, err := s.mobileCLI.record(s.profile, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.terminals.setLimit(s.maxTerminals())
+		if err := s.terminals.canStart(); err == nil {
+			t.Fatal("expected plain canStart to report full at 2/2")
+		}
+		if err := s.terminals.canStartReplacing(s.recordTerminal(record)); err != nil {
+			t.Fatalf("in-place handoff at exact limit 2/2 should succeed when replacing %s: %v", claudeTerm.id, err)
+		}
+		// If the conversation has no live terminal to replace, exact limit 2/2 must reject.
+		record.TerminalID = ""
+		if err := s.terminals.canStartReplacing(s.recordTerminal(record)); err == nil {
+			t.Fatal("handoff without a replaced live terminal should reject at full capacity 2/2")
+		}
+	})
+}
+
+func TestManualReopenAtTerminalLimitPreservesEndedTabAndOutput(t *testing.T) {
+	s, id, _ := metadataFixture(t)
+	s.ready = true
+	s.preferences.MaxTerminals = 1
+	t.Cleanup(s.terminals.close)
+
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mobileTestSSH(t, s, home, []string{"HOME=" + home, "PATH=/usr/bin:/bin:/usr/local/bin"})
+	helper := filepath.Join(home, ".local/share/workbench/cli-channel-code", cliChannelDigest()+".py")
+	if err := os.MkdirAll(filepath.Dir(helper), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const stub = "import json, sys\naction = sys.argv[1] if len(sys.argv) > 1 else ''\nif action == 'view':\n    sys.stdout.write(json.dumps({'running': False, 'paused': False, 'messages': []}))\nelse:\n    sys.stdout.write(json.dumps({'running': False, 'paused': False}))\n"
+	if err := os.WriteFile(helper, []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	record, err := s.mobileCLI.record(s.profile, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.terminals.remove(record.TerminalID)
+	endedSession, endedFile := startControlledRequest(t, &s.terminals, terminalRequest{}, "claude")
+	endedSession.mu.Lock()
+	endedSession.sharedID = id
+	endedSession.mu.Unlock()
+	if _, err := endedFile.writer.Write([]byte("saved-claude-history-marker\n")); err != nil {
+		t.Fatal(err)
+	}
+	exitNormally(t, endedSession, endedFile)
+	record.TerminalID = endedSession.id
+	record.Resume = false
+	record.Connection = ""
+	record.Launcher = "claude"
+	if err := writePrivate(mobileRecordPath(s.profile, id), record); err != nil {
+		t.Fatal(err)
+	}
+
+	shellSession, shellFile := startControlledRequest(t, &s.terminals, terminalRequest{}, "shell")
+	defer exitNormally(t, shellSession, shellFile)
+
+	// Manual reopen from the sidebar must return 409 while keeping both tabs and the ended output.
+	w := request(s, "POST", "/api/cli/sessions/"+id+"/open", s.origin, `{"automatic":false}`, true)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("manual reopen at limit: status=%d body=%q, want 409", w.Code, w.Body.String())
+	}
+	if s.terminals.get(endedSession.id) != endedSession {
+		t.Fatal("manual reopen at limit removed the ended Claude tab")
+	}
+	if s.terminals.get(shellSession.id) != shellSession {
+		t.Fatal("manual reopen at limit disturbed the running shell tab")
+	}
+	sub := endedSession.subscribe()
+	history := string(sub.History)
+	sub.Close()
+	if !strings.Contains(history, "saved-claude-history-marker\n") {
+		t.Fatalf("ended Claude tab output lost after 409 reopen: %q", history)
+	}
+
+	// Once the live shell exits, reopening is admitted and replaces the ended tab atomically.
+	exitNormally(t, shellSession, shellFile)
+	s.terminals.setLimit(s.maxTerminals())
+	if err := s.terminals.canStart(); err != nil {
+		t.Fatalf("slot not free after shell exited: %v", err)
+	}
+	reopened, reopenedFile := startControlledRequest(t, &s.terminals, terminalRequest{replaceEndedID: endedSession.id}, "claude")
+	defer exitNormally(t, reopened, reopenedFile)
+	if s.terminals.get(endedSession.id) != nil {
+		t.Fatal("successful reopen did not replace the previous ended tab")
+	}
+	if s.terminals.get(reopened.id) != reopened {
+		t.Fatal("reopened terminal was not published")
 	}
 }
