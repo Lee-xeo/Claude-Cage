@@ -1,5 +1,5 @@
-Prefer this tool for project commands, including toolchain checks, dependency installation, builds, tests, and development servers. Run in the same project directory you edit.
+Use this tool only for offline work in a shared project, such as native toolchain checks, builds with cached dependencies, or local tests. Run in the shared project directory. Commands and their children have no direct network access. If offline execution is unavailable, do not try another program or service to get around the restriction.
 
-Read, search, and edit project files directly with your usual file tools. Use the file tools for files outside the current working directory.
+Use your built-in Bash in the current session for downloads, remote Git operations, API calls, and other network steps. Split mixed tasks when safe: fetch compatible inputs there, then use shared files for offline work. Do not install dependencies for a different platform into a shared build tree. If a command fails, check for partial changes before retrying. Do not automatically replay it elsewhere.
 
-Use your built-in Bash when appropriate for tools, processes, devices, or network access in the current session. Follow the user's choice of execution location and existing permissions.
+Read, search, and edit shared project files directly with your usual file tools. Shared files can have different paths across systems. Follow the user's choice of execution location and existing permissions. If a required step cannot run there, explain the limitation.
