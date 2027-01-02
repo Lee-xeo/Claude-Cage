@@ -58,6 +58,23 @@ try:
             slide.locator('.session-select').press('Escape')
             page.wait_for_timeout(300)
             assert page.locator('.session-actions').evaluate('e=>e.hidden')
+            # A touch implicitly captures to the pressed child. Moving that capture to
+            # the row bubbles the child's lostpointercapture, which must not cancel.
+            slide.evaluate("""e=>{e.addEventListener('lostpointercapture', event=>{if(event.pointerType==='touch' && event.target!==e) window.childLostCapture=true});}""")
+            assert page.evaluate("([x,y])=>Boolean(document.elementFromPoint(x,y)?.closest('.session-select'))",[x,y])
+            cdp=page.context.new_cdp_session(page)
+            cdp.send('Input.dispatchTouchEvent',{"type":"touchStart","touchPoints":[{"x":x,"y":y}]})
+            for step in range(1,7):
+                cdp.send('Input.dispatchTouchEvent',{"type":"touchMove","touchPoints":[{"x":x-15*step,"y":y}]})
+            cdp.send('Input.dispatchTouchEvent',{"type":"touchEnd","touchPoints":[]})
+            page.wait_for_function('window.childLostCapture === true')
+            page.wait_for_timeout(300)
+            assert page.locator('.session-actions').evaluate('e=>!e.hidden'), 'Touch swipe from child button did not reveal actions'
+            assert abs(slide.evaluate('e=>e.getBoundingClientRect().width')-(width-120)) < 1
+            print('Touch swipe from child button passed')
+            slide.locator('.session-select').press('Escape')
+            page.wait_for_timeout(300)
+            assert page.locator('.session-actions').evaluate('e=>e.hidden')
             slide.locator('.session-select').click()
             page.wait_for_function(f"history.state?.cageCLI?.session === '{session_id}'")
             print('Normal swipe, Escape dismissal, and session selection passed')

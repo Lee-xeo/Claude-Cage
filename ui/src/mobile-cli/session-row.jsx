@@ -57,7 +57,11 @@ export function SessionRow({ session, current, disabled, onSelect, onAction, det
         setOffset(start.offset);
       }}
       onPointerUp={event => finish(event)} onPointerCancel={event => finish(event, true)}
-      onLostPointerCapture={event => finish(event, true)}
+      onLostPointerCapture={event => {
+        // Touch implicitly captures to the pressed child; moving that capture to
+        // this row bubbles the child's loss here. Only the row's own loss cancels.
+        if (event.target === event.currentTarget) finish(event, true);
+      }}
       onClickCapture={event => {
         if (!suppressClick.current) return;
         suppressClick.current = false;
