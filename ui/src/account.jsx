@@ -626,7 +626,7 @@ export function AccountMenu({ onSettings, onConfirm, onStatus, busy }) {
       >
         <AccountAvatar account={account} />
         <span className="account-trigger-name">
-          <strong>{account.username}</strong>
+          <strong data-overflow-hint="">{account.username}</strong>
           <small>{account.trusted_local ? tr("受信任的本机") : isRemoteClient() ? tr("云端账户") : tr("本地账户")}</small>
         </span>
         <ChevronDown size={15} />

@@ -28,9 +28,11 @@ try {
     assert.equal(await button.locator("svg").evaluate(icon => icon.getBoundingClientRect().width), 17);
   };
   await fits(open);
-  await page.keyboard.press("Tab");
+  // macOS WebKit includes buttons in keyboard navigation with Option+Tab.
+  const nextControl = process.platform === "darwin" && browser.browserType().name() === "webkit" ? "Alt+Tab" : "Tab";
+  await page.keyboard.press(nextControl);
   assert.ok(await stop.evaluate(button => button.matches(":focus-visible")));
-  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press(`Shift+${nextControl}`);
   assert.ok(await open.evaluate(button => button.matches(":focus-visible")));
   // Remote plugins can be listed even when the host cannot run desktop apps.
   state.status.local_vm_storage = state.status.plugin_desktops_supported = false;

@@ -124,7 +124,27 @@
 .account-desktop-row:is(:hover, :focus-within, :has([aria-expanded="true"])) .account-desktop-status {opacity:0;pointer-events:none;}
 .account-desktop-status {margin-inline-start:auto;flex:none;color:var(--muted);font-size:.7rem;}
 .account-desktop-row > .sidebar-link > svg {flex:none;}
-.instance-group-label,.account-desktop-label {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.instance-group-label {min-width:0;white-space:normal;overflow-wrap:anywhere;text-align:start;}
+.account-desktop-label {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+/* A running plugin's action replaces its status dot on hover or focus. */
+.sidebar-navigation > .account-desktop-row > .sidebar-link:has(+ .terminal-row-actions) > .account-desktop-status {
+  min-width: 20px;
+  text-align: center;
+}
+/* Expanded accounts may have up to three actions. As with session rows,
+   put them in the flex layout so the label ends before the first button. */
+.account-desktop-list .account-desktop-row:is(:hover, :focus-within) > .terminal-row-actions {
+  position: static;
+  flex: none;
+  padding: 0;
+  margin-inline-end: 4px;
+  background: none;
+  transform: none;
+  transition-property: opacity;
+}
+.account-desktop-list .account-desktop-row:is(:hover, :focus-within):has(> .terminal-row-actions) .account-desktop-status {
+  display: none;
+}
 .account-desktop-shell {display:flex;flex-direction:column;width:100%;height:100%;min-width:0;min-height:0;}
 .account-desktop-panes {position:relative;flex:1;min-height:0;min-width:0;}
 /* #1484: .desktop-screen is a block box, so flex:1 has no effect and the running plugin pane collapsed to 0 height. */

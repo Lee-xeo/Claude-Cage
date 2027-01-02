@@ -59,7 +59,7 @@ function DesktopAccountLabel({ account }) {
     <Monitor size={20} strokeWidth={1.75} aria-hidden="true">
       {account.number > 0 && <AccountIconNumber number={account.number} y={10} />}
     </Monitor>
-    <span className="account-desktop-label">{desktopRowLabel(account)}</span>
+    <span className="account-desktop-label" data-overflow-hint="">{desktopRowLabel(account)}</span>
   </>;
 }
 

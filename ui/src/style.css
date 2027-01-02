@@ -1662,13 +1662,19 @@ svg {
   pointer-events: none;
 }
 .workspace-sidebar {
+  --sidebar-gutter: 12px;
+  --sidebar-row-inset: 10px;
+  --sidebar-guide-offset: calc(var(--sidebar-row-inset) + 8px);
+  --sidebar-child-inset: calc(var(--sidebar-guide-offset) + 7px);
+  --sidebar-action-size: 28px;
+  container: sidebar / inline-size;
   width: var(--sidebar-width);
   flex: none;
   display: flex;
   flex-direction: column;
-  padding: 0 12px;
+  padding: 0 var(--sidebar-gutter);
   background: var(--chrome);
-  border-right: 1px solid var(--line);
+  border-inline-end: 1px solid var(--line);
   user-select: none;
 }
 .sidebar-top {
@@ -1734,13 +1740,16 @@ svg {
   position: relative;
   width: 100%;
   min-height: 36px;
-  padding: 7px 10px;
+  padding: 7px var(--sidebar-row-inset, 10px);
   justify-content: flex-start;
   border: 0;
   border-radius: 8px;
   background: transparent;
   font-size: 0.9286rem;
   gap: 10px;
+}
+.sidebar-navigation .sidebar-link {
+  padding-inline-end: 6px;
 }
 .sidebar-link > svg {
   color: var(--muted);
@@ -1791,7 +1800,7 @@ svg {
   font-family: inherit;
 }
 .trailing-icon {
-  margin-left: auto;
+  margin-inline-start: auto;
   color: var(--muted);
 }
 .sidebar-scroll {
@@ -1800,30 +1809,38 @@ svg {
   min-height: min(96px, 25vh);
   overflow-y: auto;
   overflow-x: clip;
-  margin-inline-end: -12px;
-  padding-inline-end: 12px;
+  margin-inline-end: calc(-1 * var(--sidebar-gutter));
+  padding-inline-end: var(--sidebar-gutter);
   padding-bottom: 24px;
+}
+/* Let a non-overlay scrollbar consume the outer gutter, not the name.
+   The sidebar query uses the same content width as the navigation. */
+@supports (width: 1cqi) {
+  .sidebar-scroll { padding-inline-end: 0; }
+  .sidebar-scroll > * { max-inline-size: 100cqi; }
 }
 .sidebar-section-heading {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  height: 32px;
-  padding-left: 10px;
+  min-height: 32px;
+  padding-inline-start: var(--sidebar-row-inset);
+  overflow-wrap: anywhere;
   font-size: 0.7857rem;
   font-weight: 600;
   letter-spacing: 0.03em;
   color: var(--muted);
 }
-.sidebar-section-heading .icon-button {
-  width: 28px;
-  height: 28px;
-  min-height: 28px;
+.sidebar-section-heading .icon-button,
+.project-heading > .icon-button {
+  width: var(--sidebar-action-size);
+  height: var(--sidebar-action-size);
+  min-height: var(--sidebar-action-size);
 }
 .sidebar-section-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  flex: none;
 }
 @media (hover: hover) {
   .sidebar-section-heading:not(:hover, :focus-within) .terminal-actions-trigger[aria-expanded="false"] {
@@ -1839,6 +1856,27 @@ svg {
 }
 .project-heading:hover {
   background: var(--hover);
+}
+/* With a narrow panel and large type, keep both actions beside the name. */
+@container sidebar (max-width: 10rem) {
+  .project-heading {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .project-heading > .project-disclosure {
+    grid-row: span 2;
+    align-self: stretch;
+  }
+  .sidebar-project-folders button:has(> small) {
+    display: grid;
+    grid-template-columns: 13px minmax(0, 1fr);
+    row-gap: 2px;
+  }
+  .sidebar-project-folders button > small {
+    grid-column: 2;
+    max-width: 100%;
+    text-align: start;
+  }
 }
 .project-heading > .project-disclosure:hover:not(:disabled) {
   background: transparent;
@@ -1880,21 +1918,29 @@ svg {
   gap: 10px;
   background: transparent;
   border: 0;
-  padding: 8px 10px;
+  min-height: 36px;
+  padding: 6px var(--sidebar-row-inset);
+  padding-inline-end: 2px;
   font-size: 0.9286rem;
   font-weight: 520;
 }
-.project-disclosure span {
+.project-disclosure > span {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
 }
 .project-disclosure > .project-pin {
   flex: none;
   color: var(--muted);
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 .project-disclosure > svg:first-child {
+  flex: none;
   color: var(--muted);
   transition: color var(--duration-fast) var(--ease-out);
 }
@@ -2092,9 +2138,6 @@ svg {
   color: var(--strong);
 }
 .project-heading > .icon-button {
-  width: 26px;
-  height: 26px;
-  min-height: 26px;
   color: var(--muted);
   opacity: 0.36;
   transition: opacity var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
@@ -2154,16 +2197,22 @@ svg {
   overflow: hidden;
 }
 .sidebar-tabs {
-  margin: 2px 0 5px 16px;
-  padding: 0 0 0 8px;
-  border-left: 1px solid var(--line-subtle);
+  /* Draw the guide through the centre of the folder icon in both directions. */
+  margin-block: 2px 5px;
+  margin-inline-start: var(--sidebar-guide-offset);
+  border-inline-start: 1px solid var(--line-subtle);
+  padding-inline-start: 6px;
 }
 .project-session-toggle {
-  width: calc(100% - 25px);
-  margin: 0 0 5px 25px;
-  padding: 8px 8px 8px 35px;
+  width: calc(100% - var(--sidebar-child-inset));
+  margin-bottom: 5px;
+  margin-inline-start: var(--sidebar-child-inset);
+  padding: 8px;
+  padding-inline-start: 35px;
   justify-content: flex-start;
-  text-align: left;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
   border: 0;
   background: transparent;
   color: color-mix(in srgb, var(--sidebar-ink) 55%, transparent);
@@ -2175,7 +2224,7 @@ svg {
   background: var(--hover);
 }
 .project-children .sidebar-empty {
-  padding-left: 36px;
+  padding-inline-start: 37px;
 }
 .sidebar-tab {
   position: relative;
@@ -2212,6 +2261,16 @@ svg {
   gap: 7px;
   color: inherit;
 }
+.sidebar-tab > button > span {
+  /* Leave room for the name even with a translated state or worktree. */
+  min-width: min(2em, 24%);
+}
+.sidebar-tab > button > :is(.terminal-state-label, .session-paused-label) {
+  flex: none;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .sidebar-tab > button[role="tab"] > span {
   overflow: hidden;
   white-space: nowrap;
@@ -2222,12 +2281,12 @@ svg {
   color: var(--muted);
 }
 .tab-pin {
-  margin-left: auto;
+  margin-inline-start: auto;
 }
 .sidebar-tab > button svg.agent-icon[data-status="running"] { color: var(--success); }
 .sidebar-tab > button svg.agent-icon[data-status="approval"] { color: var(--warning); }
-.session-activity { margin-left: auto; flex: none; }
-.tab-pin + .session-activity { margin-left: 0; }
+.session-activity { margin-inline-start: auto; flex: none; }
+.tab-pin + .session-activity { margin-inline-start: 0; }
 .sidebar-tab.session-occupied { --session-owner-size: 26px; }
 .sidebar-tab.session-occupied > .sidebar-session:disabled { opacity: 1; }
 .session-owner {
@@ -2326,7 +2385,8 @@ svg {
   color: var(--muted);
   font-size: 0.8571rem;
   line-height: 1.7;
-  padding: 4px 10px 4px 24px;
+  padding: 4px var(--sidebar-row-inset);
+  overflow-wrap: anywhere;
   margin: 0;
 }
 .sidebar-session-error {
@@ -3215,7 +3275,7 @@ svg {
     --sidebar-width: 208px;
   }
   .workspace-sidebar {
-    padding: 0 8px;
+    --sidebar-gutter: 8px;
   }
   .heading-actions {
     gap: 2px;
@@ -3622,11 +3682,35 @@ html[dir="rtl"] .browser-header-cell { direction: rtl; }
 .project-folder-list strong { font-size: 13px; font-weight: 500; }
 .project-folder-list small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .project-folder-default { flex: none; }
-.sidebar-project-folders { margin: 2px 8px 5px 23px; display: grid; gap: 2px; }
-.sidebar-project-folders button { display: flex; gap: 7px; align-items: center; min-width: 0; border: 0; border-radius: 6px; background: transparent; padding: 5px 7px; text-align: left; color: var(--muted); font-size: 12px; }
+.sidebar-project-folders {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  margin-block: 2px 5px;
+  margin-inline-start: var(--sidebar-child-inset);
+  gap: 2px;
+}
+.sidebar-project-folders button {
+  min-width: 0;
+  padding: 5px 7px;
+  padding-inline-start: 11px;
+  gap: 11px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: start;
+  color: var(--muted);
+  font-size: 0.8571rem;
+}
+.sidebar-project-folders svg { flex: none; }
 .sidebar-project-folders button:hover { background: var(--hover); color: var(--strong); }
-.sidebar-project-folders span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sidebar-project-folders small { font-size: 10px; }
+.sidebar-project-folders span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-project-folders small {
+  max-width: 56%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: end;
+  font-size: 0.7143rem;
+}
 
 .terminal-split-viewport { position: absolute; inset: 0; pointer-events: none; }
 .terminal-split-viewport[hidden] { display: none; }
