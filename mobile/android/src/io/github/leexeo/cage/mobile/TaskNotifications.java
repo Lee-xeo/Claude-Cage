@@ -138,7 +138,17 @@ final class TaskNotifications {
         int slot = sessionSlot(hostKey, session);
         SharedPreferences.Editor edit = routes.edit();
         if (slot < 0) {
-            slot = routes.getInt("next", 0);
+            int next = routes.getInt("next", 0);
+            slot = next;
+            // Reuse a released slot before evicting any unread alert. Only
+            // a fully occupied ring needs to replace an existing notification.
+            for (int offset = 0; offset < SLOTS; offset++) {
+                int candidate = (next + offset) % SLOTS;
+                if (target(candidate) == null) {
+                    slot = candidate;
+                    break;
+                }
+            }
             edit.putInt("next", (slot + 1) % SLOTS);
         }
         String token = UUID.randomUUID().toString();
