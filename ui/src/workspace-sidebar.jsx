@@ -186,7 +186,7 @@ function BrowserRow({ item, name, selected, disabled, model, actions, onOpen, on
           setMenu(menuAnchor(event));
         }
       }}>
-      <Globe2 size={main ? 17 : 16} /><span className={main ? "instance-group-label" : "account-desktop-label"}>{main ? tr("浏览器") : name}</span>
+      <Globe2 size={main ? 17 : 16} /><span className={main ? "instance-group-label" : "account-desktop-label"} data-overflow-hint={main ? undefined : ""}>{main ? tr("浏览器") : name}</span>
       {item?.browser_only && item.running && <span className="account-desktop-status" aria-hidden="true">●</span>}
     </button>
     {(item || onClaudeWeb) && <button type="button" className="icon-button" aria-label={shortcut} title={shortcut} disabled={disabled}
@@ -547,7 +547,7 @@ export function WorkspaceSidebar({
               >
                 <button
                   className="project-disclosure"
-                  title={folders.join("\n")}
+                  title={[project, ...folders].join("\n")}
                   aria-expanded={expanded}
                   aria-keyshortcuts={projects.length > 1 ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
                   onContextMenu={event => {
@@ -605,8 +605,8 @@ export function WorkspaceSidebar({
                     onProjectSelect(path);
                   }}
                 >
-                  <ProjectIcon icon={appearance.icon} expanded={expanded} />
-                  <span>{project}</span>
+                  <ProjectIcon icon={appearance.icon} expanded={expanded} size={17} />
+                  <span data-overflow-hint="">{project}</span>
                   {pinned && <Pin size={11} className="project-pin" aria-label={tr("已置顶")} />}
                 </button>
                 <button
@@ -643,7 +643,7 @@ export function WorkspaceSidebar({
                   const name = projectFolderName(folder, folders, tr);
                   return <button key={folder} title={folder} disabled={!ready || busy} onClick={() => onEditor(folder)}
                     aria-label={tr("打开文件夹 {0} 的编辑器", name)}>
-                    <Folder size={13} /><span>{name}</span>{index === 0 && <small>{tr("默认")}</small>}
+                    <Folder size={13} /><span data-overflow-hint="">{name}</span>{index === 0 && <small>{tr("默认")}</small>}
                   </button>;
                 })}
               </div>}

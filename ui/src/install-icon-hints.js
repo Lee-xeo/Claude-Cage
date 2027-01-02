@@ -3,6 +3,14 @@ import "./icon-hints.css";
 const control = 'button, a[href], [role="button"]';
 const image = '[role="img"][aria-label], svg[aria-label]';
 const hiddenText = '.sr-only, .visually-hidden';
+const overflowText = '[data-overflow-hint]';
+
+// Opt in on the text itself: the enclosing button can fit even when a
+// flex item is ellipsized or a multi-line name hits its line clamp.
+function isClipped(caption) {
+  return caption.clientWidth > 0 && caption.clientHeight > 0 &&
+    (caption.scrollWidth > caption.clientWidth || caption.scrollHeight > caption.clientHeight);
+}
 
 // Inspect the rendered control: an editor button can lose its caption in a
 // narrow pane without any change to the DOM. Treat × and similar glyphs as icons.
@@ -25,7 +33,7 @@ function labelFor(element) {
   if (ids) return ids.split(/\s+/).map(id => document.getElementById(id)?.textContent).join(" ").trim();
   // A linked photo or QR code is content. Preserve its native long-press menu.
   const alt = element.matches("button, [role=button]") && element.querySelector("img[alt]")?.alt;
-  return (element.querySelector(hiddenText)?.textContent || alt || "").trim();
+  return (element.querySelector(hiddenText + ", " + overflowText)?.textContent || alt || "").trim();
 }
 
 function candidate(node) {
@@ -34,7 +42,8 @@ function candidate(node) {
   if (!element || element.matches('[aria-hidden="true"]') || !labelFor(element)) return null;
   if (element.matches(control)) {
     if (!element.children.length && !element.textContent.trim() && !element.matches(".icon-button, [data-tip]")) return null;
-    if (hasCaption(element)) return null;
+    const caption = element.querySelector(overflowText);
+    if (caption ? !isClipped(caption) : hasCaption(element)) return null;
   }
   return element;
 }
@@ -80,7 +89,11 @@ export function installIconHints() {
     savedTitle = element.getAttribute("title");
     hint.textContent = labelFor(element);
     if (savedTitle !== null) {
-      if (!element.hasAttribute("aria-label")) { element.setAttribute("aria-label", savedTitle); temporaryLabel = true; }
+      // A caption already names its button. A path in title must not replace it.
+      if (!element.hasAttribute("aria-label") && !element.querySelector(overflowText)) {
+        element.setAttribute("aria-label", savedTitle);
+        temporaryLabel = true;
+      }
       element.removeAttribute("title");
     }
     labelObserver.observe(element, { attributeFilter: ["title", "aria-label", "aria-labelledby", "data-tip"] });

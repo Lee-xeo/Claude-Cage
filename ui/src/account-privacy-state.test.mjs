@@ -123,7 +123,7 @@ test("account views reset editors and use the masked labels", () => {
   assert.match(cards, /useEffect\(\(\) => \{ if \(hideNames\) \{ setRenaming\(false\); setLabel\(""\); \} \}, \[hideNames\]\);/);
   assert.match(cards, /renaming && !hideNames \?/);
   const desktops = read("./account-desktops.jsx");
-  assert.match(desktops, /<span className="account-desktop-label">\{desktopRowLabel\(account\)\}<\/span>/);
+  assert.match(desktops, /<span className="account-desktop-label" data-overflow-hint="">\{desktopRowLabel\(account\)\}<\/span>/);
   assert.match(desktops, /lock\.current = true;\s*account = originalDesktop\(account\);/);
 });
 

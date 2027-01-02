@@ -257,6 +257,12 @@ export function PaneTabs({ tabs, active, label, title, onSelect, onReorder }) {
   </div>;
 }
 
+function terminalStateLabel(tab, tr) {
+  if (tab.kind !== "terminal" || tab.historySession) return;
+  if (tab.closed) return tr("已结束");
+  if (tab.host_input) return tr("本机控制");
+}
+
 function sessionStatus(tab, opening, tr) {
   if (!tab.cli_session_id || tab.closed || tab.sessionRunningElsewhere || tab.sessionPaused || opening) return {};
   if (tab.sessionAwaitingApproval) return { status: "approval", label: tr("Claude Code 等待确认") };
@@ -338,6 +344,8 @@ export function WorkspaceTabs({
             ? "Claude Desktop 占用中，请先在 Claude Desktop 中退出此会话再接续"
             : "其他窗口占用中，退出原会话后可接续");
           const { status, label: statusLabel } = sessionStatus(tab, opening, tr);
+          const terminalState = terminalStateLabel(tab, tr);
+          const paused = tab.sessionPaused ? tr("已暂停") : undefined;
           const OwnerIcon = tab.sessionClaudeDesktop ? Monitor : TerminalSquare;
           const openError = tab.historySession && sessionOpenError?.id === tab.cli_session_id ? sessionOpenError.message : "";
           const errorID = `session-open-error-${tab.cli_session_id}`;
@@ -354,7 +362,7 @@ export function WorkspaceTabs({
                 className={tab.historySession ? "sidebar-session" : undefined}
                 aria-busy={opening || undefined}
                 aria-describedby={openError ? errorID : undefined}
-                aria-description={tab.sessionPaused ? tr("已暂停") : runningElsewhere ? runningNotice : statusLabel}
+                aria-description={paused || (runningElsewhere ? runningNotice : statusLabel || terminalState)}
                 aria-label={tab.claudeLabel ? `${title} · ${tab.claudeLabel}` : title}
                 aria-selected={tab.historySession ? undefined : tab.id === active}
                 aria-keyshortcuts={[
@@ -368,7 +376,7 @@ export function WorkspaceTabs({
                     : -1
                 }
                 disabled={tab.historySession ? busy || opening || runningElsewhere : !ready && tab.kind !== "terminal"}
-                title={runningElsewhere ? `${title}\n${runningNotice}` : tab.url ? `${title}\n${tab.url}` : [title, statusLabel, tab.claudeAccountNumber && tr("账号 {0}", tab.claudeAccountNumber), tab.claudeLabel, tab.sessionWorktree && tr("工作树 {0}", tab.sessionWorktree)].filter(Boolean).join(" · ")}
+                title={runningElsewhere ? `${title}\n${runningNotice}` : tab.url ? `${title}\n${tab.url}` : [title, statusLabel, paused, terminalState, tab.claudeAccountNumber && tr("账号 {0}", tab.claudeAccountNumber), tab.claudeLabel, tab.sessionWorktree && tr("工作树 {0}", tab.sessionWorktree)].filter(Boolean).join(" · ")}
                 onClick={() => onSelect(tab.id)}
                 onContextMenu={(event) => showMenu(tab, event)}
                 onKeyDown={(event) => {
@@ -418,14 +426,12 @@ export function WorkspaceTabs({
                 <TabIcon kind={tab.kind} favicon={tab.favicon} size={15}
                   agent={tab.terminalKind === "claude" || tab.terminalKind === "claude-login" || Boolean(tab.cli_session_id) || Boolean(tab.claude_account_id)}
                   accountNumber={tab.claudeAccountNumber} status={status} label={statusLabel} />
-                <span>{title}</span>
+                <span data-overflow-hint="">{title}</span>
                 {tab.claudeLabel && <small className="claude-tab-profile">{tab.claudeLabel}</small>}
                 {tab.sessionWorktree && <small className="session-worktree-label">{tr("工作树 {0}", tab.sessionWorktree)}</small>}
                 {saved[tab.id]?.pinned && <Pin size={11} className="tab-pin" />}
-                {tab.sessionPaused && <small className="session-paused-label">{tr("已暂停")}</small>}
-                {tab.kind === "terminal" && !tab.historySession && (tab.closed
-                  ? <small className="terminal-state-label">{tr("已结束")}</small>
-                  : tab.host_input && <small className="terminal-state-label">{tr("本机控制")}</small>)}
+                {paused && <small className="session-paused-label">{paused}</small>}
+                {terminalState && <small className="terminal-state-label">{terminalState}</small>}
                 {!tab.sessionPaused && opening &&
                   <LoaderCircle size={13} className="spin session-activity" role="img" aria-label={tr("正在打开会话")} />}
               </button>

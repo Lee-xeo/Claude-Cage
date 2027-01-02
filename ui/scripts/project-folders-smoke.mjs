@@ -16,10 +16,31 @@ try {
     const b = platform === "windows" ? "C:/Projects/backend" : "/projects/backend";
     const fixture = await createWorkbench({url,
       clientContext:{mode:"local",connection_id:"local",client_platform:platform,server_platform:platform,connection:{state:"disconnected"}},
-      beforeNavigate:async (_page,state) => {
+      beforeNavigate:async (page,state) => {
         Object.assign(state.status,{ready:true,vm_running:true,projects:[]});
         state.settings.workspace="";
         state.chosenFolder=a;
+        // A live row can be closed only by stopping and then dismissing
+        // the same terminal generation. Keep this fixture local to the test.
+        const terminal = { id: "folder-test", generation: 1, title: "终端 1" };
+        const target = { id: terminal.id, generation: terminal.generation };
+        await page.route("**/api/terminals", route => {
+          if (route.request().method() !== "POST") return route.fallback();
+          terminal.workspace = route.request().postDataJSON().workspace;
+          state.terminals.push(terminal);
+          return route.fulfill({ json: terminal });
+        });
+        await page.route("**/api/terminals/stop-running", route => {
+          assert.deepEqual(route.request().postDataJSON().terminals, [target]);
+          terminal.closed = true;
+          return route.fulfill({ json: { stopped: [terminal.id] } });
+        });
+        await page.route("**/api/terminals/dismiss-ended", route => {
+          assert.deepEqual(route.request().postDataJSON().terminals, [target]);
+          assert.equal(terminal.closed, true);
+          state.terminals = state.terminals.filter(tab => tab !== terminal);
+          return route.fulfill({ json: { dismissed: [terminal.id] } });
+        });
       },
     });
     const {browser,page,state,errors} = fixture;
@@ -50,9 +71,13 @@ try {
       await project.waitFor();
       assert.equal(await page.locator(".sidebar-project").count(),1);
       await project.getByRole("button",{name:"打开文件夹 backend 的编辑器",exact:true}).click();
-      await page.getByRole("tab",{name:"文件 · backend",exact:true}).waitFor();
-      assert.equal(state.tabs.find(tab=>tab.kind==="editor").workspace,b);
-      await page.getByRole("button",{name:"关闭 文件 · backend",exact:true}).click();
+      // A single editor has no tab strip. Check which folder was activated.
+      const editor = page.locator(".editor-header:visible");
+      await editor.getByRole("button",{name:"恢复编辑器",exact:true}).waitFor();
+      const active = state.tabs.find(tab => tab.id === state.active);
+      assert.equal(active?.kind, "editor");
+      assert.equal(active.workspace, b);
+      await editor.getByRole("button",{name:"关闭",exact:true}).click();
       await page.getByRole("dialog").getByRole("button",{name:"关闭编辑器",exact:true}).click();
       await project.getByRole("button",{name:"在 课程系统 新建终端",exact:true}).click();
       await page.getByRole("menuitem",{name:"普通终端",exact:true}).click();
@@ -72,6 +97,8 @@ try {
       await project.getByRole("group",{name:"终端 1 的操作"}).locator('[aria-haspopup="menu"]').click();
       await page.getByRole("menuitem", { name: "关闭终端", exact: true }).click();
       await page.getByRole("dialog").getByRole("button",{name:"关闭终端",exact:true}).click();
+      await project.getByRole("tab",{name:"终端 1",exact:true}).waitFor({state:"hidden"});
+      assert.deepEqual(state.terminals, []);
       await project.getByRole("button",{name:"课程系统 的操作",exact:true}).click();
       await page.getByRole("menuitem",{name:"编辑项目",exact:true}).click();
       dialog=page.getByRole("dialog",{name:"编辑项目",exact:true});
