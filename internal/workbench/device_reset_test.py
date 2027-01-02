@@ -136,6 +136,7 @@ class DeviceResetTest(unittest.TestCase):
         (self.work_home / ".bash_history").write_text("new-history\n", encoding="utf-8")
         restored = self.resetter.restore(res["batch_id"])
         self.assertEqual(restored["status"], "partial")
+        self.assertEqual([b["id"] for b in self.resetter.inspect()["batches"]], [res["batch_id"]])
         self.assertTrue((self.browser_home / "profile" / "Default" / "Cookies").exists())
         self.assertTrue((self.browser_home / "phone-profiles" / ("a" * 64) / "Default" / "Cookies").exists())
         self.assertTrue((self.work_home / ".local" / "share" / "cage" / "claude-accounts" / ("a" * 24) / "config" / ".claude.json").exists())
@@ -146,7 +147,35 @@ class DeviceResetTest(unittest.TestCase):
         # Explicit delete removes remaining batch
         deleted = self.resetter.delete_batch(res["batch_id"])
         self.assertEqual(deleted["status"], "ok")
-        self.assertEqual(self.resetter.list_batches(), [])
+        self.assertEqual(self.resetter.inspect()["batches"], [])
+
+    def test_inspect_lists_retained_batches_until_restored(self):
+        state = self.work_home / ".local" / "state"
+        identities = state / "desktop-identities"
+        identities.mkdir(parents=True)
+        (identities / "desktop.json").write_text("{}", encoding="utf-8")
+        (state / "other").write_text("keep", encoding="utf-8")
+        # Directory name order deliberately differs from creation order.
+        with mock.patch.object(MOD.time, "time") as now, mock.patch.object(MOD.uuid, "uuid4") as batch_id:
+            now.return_value = 100
+            batch_id.return_value.hex = "f" * 32
+            older = self.resetter.reset({"items": ["editor_state"]})
+            now.return_value = 200
+            batch_id.return_value.hex = "1" * 32
+            newer = self.resetter.reset({"items": ["claude_desktop", "system_traces"]})
+
+        batches = self.resetter.inspect()["batches"]
+        self.assertEqual([b["id"] for b in batches], [newer["batch_id"], older["batch_id"]])
+        self.assertEqual(batches[0]["item_ids"], ["claude_desktop", "system_traces"])
+        self.assertGreater(batches[0]["bytes"], 0)
+
+        self.assertEqual(self.resetter.restore(batches[0]["id"])["status"], "ok")
+        self.assertEqual((state / "other").read_text(encoding="utf-8"), "keep")
+        self.assertEqual((identities / "desktop.json").read_text(encoding="utf-8"), "{}")
+        remaining = self.resetter.inspect()["batches"]
+        self.assertEqual([b["id"] for b in remaining], [older["batch_id"]])
+        self.assertEqual(self.resetter.restore(remaining[0]["id"])["status"], "ok")
+        self.assertEqual(self.resetter.inspect()["batches"], [])
 
     def test_irreversible_reset_leaves_no_batch(self):
         res = self.resetter.reset({

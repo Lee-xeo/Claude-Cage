@@ -223,7 +223,7 @@ class DeviceResetter:
             entries = sorted(self.recovery_root.iterdir(), key=lambda p: p.name, reverse=True)
         except OSError:
             return batches
-        for entry in sorted(entries, key=lambda e: len(Path(e["original"]).parts)):
+        for entry in entries:
             if not BATCH_RE.match(entry.name) or not entry.is_dir():
                 continue
             manifest_path = entry / "manifest.json"
