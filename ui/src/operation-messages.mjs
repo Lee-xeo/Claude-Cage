@@ -1,3 +1,5 @@
+import { localizePackageFailure, packageMessageKeys } from "./package-messages.mjs";
+
 // Keep application titles and unknown external details as data. The controller
 // supplies these fixed sentences in failure_message.go and browser_client.go.
 const fileReasons = new Set([
@@ -54,6 +56,31 @@ const browserReasons = new Set([
   "浏览器未能打开授权页面，请检查浏览器状态并重试。",
   "账号独立出口配置无效，请检查节点设置后重试。",
 ]);
+// executionFailure in failure_message.go emits each reason with its own
+// advice. Keep the pair together even when another service shares a key.
+export const environmentFailurePairs = [
+  ["Windows 虚拟机监控程序没有随系统启动（hypervisorlaunchtype 为 Off）", "请由管理员在终端运行 bcdedit /set hypervisorlaunchtype auto，重启电脑后再继续。修改后在重启前仍不会生效；Cage 不会修改启动设置。"],
+  ["Windows 虚拟机监控程序没有运行，未能确认本次启动的 hypervisorlaunchtype", "请在管理员终端运行只读命令 bcdedit /enum 查看当前启动项的 hypervisorlaunchtype；为 Off 时改为 Auto 并重启电脑。同时确认固件已开启 CPU 虚拟化、已启用 Windows Hypervisor Platform。"],
+  ["Windows 虚拟化尚未就绪", "请在“启用或关闭 Windows 功能”中启用 Windows Hypervisor Platform（Windows 虚拟机监控程序平台），确认固件已开启 CPU 虚拟化，重启电脑后再继续。"],
+  ["无法确认环境已停止：环境进程状态异常（例如虚拟机管理进程已退出而虚拟机仍在运行）", "Cage 已保留环境。请重试停止；仍失败时在设置中导出诊断包，不要删除环境目录。"],
+  ["基础模板缺失，无法创建或重置环境", "请先完成环境安装；已有环境的磁盘应保留，不要删除或重置个人数据。"],
+  ["基础模板尚未安装完成", "请继续环境安装后重试；已有环境的磁盘应保留，不要删除或重置个人数据。"],
+  ["Claude Desktop 的文件服务已经退出", "请从 Cage 重新打开 Claude Desktop；若应用反复退出，请在设置中查看资源用量并导出诊断包。"],
+  ["目标服务没有接受连接", "请确认环境及所选代理已启动；文件传递时请重新打开接收文件的应用，再重试。"],
+  ["磁盘空间不足，无法继续写入", "请释放环境所在磁盘的空间后继续；不要删除 Cage 的个人数据目录。"],
+  ["上次中断的软件安装未能自动补完，环境的软件包管理器仍停在未完成状态", "请重试一次；仍失败时在设置中导出诊断包。不要手动删除 dpkg 的状态或锁文件。"],
+  ["环境中已有另一个软件安装或更新进程", "请等待当前安装结束后再继续；不要手动删除安装锁文件。"],
+  ["下载服务器的域名解析失败", "请在网络与代理设置中检查所选节点和 DNS，再继续安装。"],
+  ["下载或环境连接等待超时", "请检查所选代理是否可用，再继续；已保存的下载会尝试续传。"],
+  ["下载服务器的证书验证未通过", "请检查电脑时间和所选代理；仍失败时导出诊断包，不要关闭证书验证。"],
+  ["与下载服务器的 TLS 加密握手未能完成，连接被中途断开", "这通常发生在所选代理或出口与该服务器之间。请在网络与代理设置中换一个节点后重试；仍失败时，可在“设置 → 网络与代理”中开启“安装与工具下载兼容模式（限制 curl 最高使用 TLS 1.2）”再试。不要关闭证书验证。"],
+  ["代理服务器拒绝了当前登录凭据", "请在网络与代理设置中更新代理账号或订阅，再应用节点。"],
+  ["系统拒绝访问安装所需的文件或程序", "请检查应用及环境目录的权限；若安全软件拦截了 Cage，请先核实其拦截记录。"],
+  ["目录路径含有空格，Lima 无法把它共享进环境", "操作详情中列出了这个目录；把它移到不含空格的路径后重试。若是 Cage 配置目录旁的内部传输目录，步骤见故障排查文档“用户目录含空格时环境无法启动”。"],
+  ["宿主机环境变量 LIMA_HOME 与 Cage 的虚拟机目录重合", "请取消设置 LIMA_HOME 或将其改为其他目录，完全退出并重新打开 Cage 后重试；若正在安装应用更新，请完全退出 Cage 后直接运行官方安装包原地升级，原有数据和虚拟机磁盘会保留。"],
+  ["环境的软件包下载程序反复重试，未能完成安装", "请使用包含 APT 修复的 Cage 构建后继续安装；仍失败时导出诊断包。"],
+];
+
 const browserActions = new Set([
   "打开网页",
   "刷新网页",
@@ -69,7 +96,7 @@ const reopen = "Claude Desktop 已更新，但重新打开失败：";
 const operation = "{0}失败：{1}";
 const serviceResponse = "服务返回 HTTP {0}，尚未取得可识别的具体原因";
 
-export const operationMessageKeys = [
+const generalMessageKeys = [
   ...fileReasons,
   ...browserReasons,
   ...browserActions,
@@ -111,47 +138,7 @@ export const operationMessageKeys = [
   "打开“操作详情”查看失败记录；仍无法处理时，在设置中导出诊断包，并附上出错时正在执行的操作。",
   "仍无法处理时，在设置中导出诊断包，并附上出错时正在执行的操作。",
   "环境尚未启动",
-  // Environment operations, including package installs and downloads.
-  "Windows 虚拟机监控程序没有随系统启动（hypervisorlaunchtype 为 Off）",
-  "请由管理员在终端运行 bcdedit /set hypervisorlaunchtype auto，重启电脑后再继续。修改后在重启前仍不会生效；Cage 不会修改启动设置。",
-  "Windows 虚拟机监控程序没有运行，未能确认本次启动的 hypervisorlaunchtype",
-  "请在管理员终端运行只读命令 bcdedit /enum 查看当前启动项的 hypervisorlaunchtype；为 Off 时改为 Auto 并重启电脑。同时确认固件已开启 CPU 虚拟化、已启用 Windows Hypervisor Platform。",
-  "Windows 虚拟化尚未就绪",
-  "请在“启用或关闭 Windows 功能”中启用 Windows Hypervisor Platform（Windows 虚拟机监控程序平台），确认固件已开启 CPU 虚拟化，重启电脑后再继续。",
-  "无法确认环境已停止：环境进程状态异常（例如虚拟机管理进程已退出而虚拟机仍在运行）",
-  "Cage 已保留环境。请重试停止；仍失败时在设置中导出诊断包，不要删除环境目录。",
-  "基础模板缺失，无法创建或重置环境",
-  "请先完成环境安装；已有环境的磁盘应保留，不要删除或重置个人数据。",
-  "基础模板尚未安装完成",
-  "请继续环境安装后重试；已有环境的磁盘应保留，不要删除或重置个人数据。",
-  "Claude Desktop 的文件服务已经退出",
-  "请从 Cage 重新打开 Claude Desktop；若应用反复退出，请在设置中查看资源用量并导出诊断包。",
-  "目标服务没有接受连接",
-  "请确认环境及所选代理已启动；文件传递时请重新打开接收文件的应用，再重试。",
-  "磁盘空间不足，无法继续写入",
-  "请释放环境所在磁盘的空间后继续；不要删除 Cage 的个人数据目录。",
-  "上次中断的软件安装未能自动补完，环境的软件包管理器仍停在未完成状态",
-  "请重试一次；仍失败时在设置中导出诊断包。不要手动删除 dpkg 的状态或锁文件。",
-  "环境中已有另一个软件安装或更新进程",
-  "请等待当前安装结束后再继续；不要手动删除安装锁文件。",
-  "下载服务器的域名解析失败",
-  "请在网络与代理设置中检查所选节点和 DNS，再继续安装。",
-  "下载或环境连接等待超时",
-  "请检查所选代理是否可用，再继续；已保存的下载会尝试续传。",
-  "下载服务器的证书验证未通过",
-  "请检查电脑时间和所选代理；仍失败时导出诊断包，不要关闭证书验证。",
-  "与下载服务器的 TLS 加密握手未能完成，连接被中途断开",
-  "这通常发生在所选代理或出口与该服务器之间。请在网络与代理设置中换一个节点后重试；仍失败时，可在“设置 → 网络与代理”中开启“安装与工具下载兼容模式（限制 curl 最高使用 TLS 1.2）”再试。不要关闭证书验证。",
-  "代理服务器拒绝了当前登录凭据",
-  "请在网络与代理设置中更新代理账号或订阅，再应用节点。",
-  "系统拒绝访问安装所需的文件或程序",
-  "请检查应用及环境目录的权限；若安全软件拦截了 Cage，请先核实其拦截记录。",
-  "目录路径含有空格，Lima 无法把它共享进环境",
-  "操作详情中列出了这个目录；把它移到不含空格的路径后重试。若是 Cage 配置目录旁的内部传输目录，步骤见故障排查文档“用户目录含空格时环境无法启动”。",
-  "宿主机环境变量 LIMA_HOME 与 Cage 的虚拟机目录重合",
-  "请取消设置 LIMA_HOME 或将其改为其他目录，完全退出并重新打开 Cage 后重试；若正在安装应用更新，请完全退出 Cage 后直接运行官方安装包原地升级，原有数据和虚拟机磁盘会保留。",
-  "环境的软件包下载程序反复重试，未能完成安装",
-  "请使用包含 APT 修复的 Cage 构建后继续安装；仍失败时导出诊断包。",
+  ...environmentFailurePairs.flat(),
   // Uncoded HTTP failures from the browser and the file service.
   "服务拒绝了这次连接的授权",
   "请重新连接当前环境；若仍出现，更新环境组件后再试。",
@@ -172,6 +159,12 @@ export const operationMessageKeys = [
   "传递浏览器文件",
 ];
 
+// APT and general operations can share a reason or advice.
+export const operationMessageKeys = [
+  ...generalMessageKeys,
+  ...packageMessageKeys.filter(key => !generalMessageKeys.includes(key)),
+];
+
 export function localizeOperationMessage(message, tr, localizeDetail) {
   // Unwrap before matching codes. A code at the end belongs to the relaunch
   // error, not to the already successful update.
@@ -189,10 +182,14 @@ export function localizeOperationMessage(message, tr, localizeDetail) {
   const separator = message.indexOf("失败：");
   if (separator <= 0) return null;
   const action = message.slice(0, separator);
-  const known = action === "传递文件" ? fileReasons : browserActions.has(action) ? browserReasons : null;
-  if (!known) return null;
   const detail = message.slice(separator + "失败：".length);
-  if (!known.has(detail)) return null;
+  const marker = "。失败命令：";
+  const command = detail.indexOf(marker);
+  if (command > 0 && !detail.slice(0, command).includes("失败：")) {
+    return localizePackageFailure(action, detail.slice(0, command), detail.slice(command + marker.length), tr, localizeDetail) ?? message;
+  }
+  const known = action === "传递文件" ? fileReasons : browserActions.has(action) ? browserReasons : null;
+  if (!known?.has(detail)) return null;
   if (tr(operation) === operation) return message;
   return tr(operation, tr(action), tr(detail));
 }

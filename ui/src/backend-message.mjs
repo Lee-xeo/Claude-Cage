@@ -3,6 +3,7 @@ import { translate } from "./message-catalog.mjs";
 import { localizeNetworkCheck, networkCheckKeys } from "./network-check-messages.mjs";
 import { localizeNativeUpdate, nativeUpdateKeys } from "./native-update-messages.mjs";
 import { localizeOperationMessage, localizeOperationName, operationMessageKeys } from "./operation-messages.mjs";
+import { localizeRecoveryMessage, recoveryMessageKeys } from "./recovery-messages.mjs";
 import { localizeReportFailure, reportFailureKeys } from "./report-failures.mjs";
 import { localizeSafetyMessage, safetyMessageKeys } from "./safety-messages.mjs";
 
@@ -65,6 +66,8 @@ const progressTemplates = [
   [/^正在把旧 Ubuntu 环境原样移到 (.+) …$/, "正在把旧 Ubuntu 环境原样移到 {0} …"],
   [/^正在准备 (.+) 安装材料$/, "正在准备 {0} 安装材料"],
   [/^正在准备 (.+) 官方系统镜像…$/, "正在准备 {0} 官方系统镜像…"],
+  [/^正在下载 (Debian 12|Debian 13) 系统镜像$/, "正在下载 {0} 系统镜像"],
+  [/^正在校验 (Debian 12|Debian 13) 系统镜像$/, "正在校验 {0} 系统镜像"],
   [/^正在准备 (.+) 镜像$/, "正在准备 {0} 镜像"],
   [/^正在迁移环境数据 · ([\d.]+) \/ ([\d.]+) GiB$/, "正在迁移环境数据 · {0} / {1} GiB"],
 ];
@@ -335,6 +338,7 @@ export const backendMessageKeys = [
   "系统的 WDAC 或 AppLocker 策略把 Windows PowerShell 限制为受限语言模式（ConstrainedLanguage），无法安装更新，原应用已保留。请联系设备管理员调整策略后重试。",
   ...safetyMessageKeys,
   ...networkCheckKeys,
+  ...recoveryMessageKeys,
   ...reportFailureKeys,
   ...operationMessageKeys,
   // Isolation report check titles.
@@ -737,7 +741,6 @@ export const backendMessageKeys = [
   "正在应用出口所在地的时区与语言建议…",
   "代理出口无法通过检查，正在启动离线环境…",
   "首次准备 Linux 环境与开发工具，可能需要数分钟…",
-  "正在启动本机环境",
   "正在启动本机环境与共享文件…",
   "正在停止 Cage 环境…",
   "正在验证新出口，现有环境保持运行…",
@@ -750,18 +753,6 @@ export const backendMessageKeys = [
   "正在读取隔离浏览器的实际配置…",
   "正在演练代理失败；现有代理进程保持运行…",
   "正在核对静态 IP 或动态地区范围…",
-  "正在下载 Debian 13 镜像",
-  "正在启动 Linux 基础环境",
-  "正在校验 Debian 镜像",
-  "正在安装 Linux 基础软件包",
-  "正在安装 Python",
-  "正在安装 Firefox 浏览器",
-  "正在安装 Node.js 24",
-  "正在安装 GitHub CLI",
-  "正在安装 mise",
-  "正在安装 Claude Code",
-  "正在安装网页编辑器 code-server",
-  "正在配置桌面服务",
   "正在恢复环境存储并检查数据位置…",
   "环境存储已恢复，可以启动环境",
   "正在检查环境存储…",
@@ -923,6 +914,8 @@ export function localizeBackendMessage(message, localize = translate) {
   if (typeof message !== "string" || !message) return message || "";
   const trimmed = message.trim();
   if (!trimmed) return message;
+  const recovery = localizeRecoveryMessage(trimmed, localize, localizeBackendMessage);
+  if (recovery !== null) return recovery;
   const project = localizeProjectDetail(trimmed, localize);
   if (project !== null) return project;
   const direct = localize(trimmed);
