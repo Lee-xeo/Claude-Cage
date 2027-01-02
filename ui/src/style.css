@@ -138,7 +138,7 @@ code, pre, kbd, samp {
 }
 .safety-summary.open {
   border-color: color-mix(in srgb, var(--success) 28%, var(--line));
-  background: color-mix(in srgb, var(--success) 5%, var(--chrome));
+  background: var(--success-panel, color-mix(in srgb, var(--success) 5%, var(--chrome)));
 }
 .safety-summary.open > svg {
   color: var(--success);

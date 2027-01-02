@@ -102,9 +102,9 @@
   white-space: nowrap;
 }
 .proxy-badge.online {
-  color: var(--success);
+  color: var(--success-badge-ink, var(--success));
   border-color: color-mix(in srgb, var(--success) 25%, transparent);
-  background: color-mix(in srgb, var(--success) 12%, transparent);
+  background: var(--success-badge, color-mix(in srgb, var(--success) 12%, transparent));
 }
 .proxy-tabs-row {
   display: flex;

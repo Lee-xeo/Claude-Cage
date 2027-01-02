@@ -176,6 +176,47 @@ function contrastRatio(left, right) {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
+test("built-in themes keep accent labels, links and online badges readable", async () => {
+  const { themeCatalog, applyThemePreset } = await import("./appearance-presets.mjs");
+  const pairs = [
+    ["--accent-ink", "--accent"],
+    ["--link", "--paper"],
+    ["--link", "--chrome"],
+    ["--link", "--success-panel"],
+    ["--success-badge-ink", "--success-badge"],
+  ];
+  for (const item of themeCatalog) {
+    for (const variant of ["light", "dark"]) {
+      if (!item[variant]) continue;
+      const theme = applyThemePreset(defaultAppearance[variant + "Theme"], variant, item.id);
+      const vars = themeVariables(theme, variant);
+      for (const [fg, bg] of pairs) {
+        const ratio = contrastRatio(vars[fg], vars[bg]);
+        assert.ok(ratio >= 4.5, `${item.id}/${variant} ${fg} on ${bg}: ${ratio.toFixed(3)}`);
+      }
+    }
+  }
+});
+
+test("automatic text honors color overrides and keeps the original accent", () => {
+  const theme = structuredClone(defaultAppearance.lightTheme);
+  const automatic = () => themeVariables(theme, "light");
+  for (const color of ["#000000", "#777777", "#808080", "#ffffff"]) {
+    theme.accent = color;
+    const vars = automatic();
+    assert.equal(vars["--accent"], color);
+    assert.ok(contrastRatio(vars["--accent-ink"], color) >= 4.5);
+  }
+  theme.colors = { accentInk: "#765432", link: "#123456", success: "#7c7c7c" };
+  const vars = automatic();
+  assert.equal(vars["--accent-ink"], theme.colors.accentInk);
+  assert.equal(vars["--link"], theme.colors.link);
+  assert.equal(vars["--success"], theme.colors.success);
+  assert.ok(contrastRatio(vars["--success-badge-ink"], vars["--success-badge"]) >= 4.5);
+  delete theme.colors.link;
+  assert.ok(contrastRatio(automatic()["--link"], automatic()["--paper"]) >= 4.5);
+});
+
 test("focus is visible on each built-in workbench surface without changing the accent", async () => {
   const { themeCatalog, applyThemePreset } = await import("./appearance-presets.mjs");
   const surfaces = ["--paper", "--chrome", "--input", "--sidebar", "--toolbar"];
