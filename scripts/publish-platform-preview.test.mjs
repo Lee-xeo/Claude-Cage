@@ -8,11 +8,11 @@ import { assertPublishableRun, compareWithMain, stagePreview, mergeReleaseChecks
 const version = '0.1.1-alpha';
 const dependencies = { mihomoSource: { file: 'mihomo-v1.19.33-source.tar.gz' }, qemuSource: { file: 'qemu-' + 'a'.repeat(40) + '-source.tar' } };
 const hash = text => createHash('sha256').update(text).digest('hex');
-function fixture(t) {
+function fixture(t, deps = dependencies, packageVersion = version, qemuSources = []) {
   const root = mkdtempSync(join(tmpdir(), 'cage-preview-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const windows = join(root, 'windows'), linux = join(root, 'linux'), output = join(root, 'public');
-  for (const [directory, names] of [[windows, [`Cage-${version}-windows-amd64-setup-unsigned.exe`, dependencies.mihomoSource.file, dependencies.qemuSource.file + '.gz']], [linux, [`Cage-${version}-linux-amd64.deb`, dependencies.mihomoSource.file]]]) {
+  for (const [directory, names] of [[windows, [`Cage-${packageVersion}-windows-amd64-setup-unsigned.exe`, deps.mihomoSource.file, deps.qemuSource.file + '.gz', ...qemuSources]], [linux, [`Cage-${packageVersion}-linux-amd64.deb`, deps.mihomoSource.file]]]) {
     mkdirSync(directory);
     for (const name of names) writeFileSync(join(directory, name), name);
     writeFileSync(join(directory, 'SHA256SUMS'), names.map(name => `${hash(name)}  ${name}\n`).join(''));
@@ -26,6 +26,32 @@ test('preview publication stages verified installers and sources only, with one 
   assert.deepEqual(readdirSync(f.output).sort(), [...files.keys()].sort());
   assert.ok(!files.has('private-report.json'));
   for (const [name, file] of files) assert.equal(hash(readFileSync(join(f.output, name))), file.digest);
+});
+test('preview publication accepts the corresponding sources emitted by the current Windows packager', async t => {
+  const current = JSON.parse(readFileSync(new URL('../packaging/windows/dependencies.json', import.meta.url), 'utf8'));
+  const currentVersion = readFileSync(new URL('../VERSION', import.meta.url), 'utf8').trim();
+  // package-windows.ps1 emits these two additional archives when packaging
+  // the built QEMU runtime with cage-build.json, including unsigned CI builds.
+  const sources = [
+    `qemu-keycodemapdb-${current.qemuKeycodemap.version}-source.tar.gz`,
+    `qemu-${current.qemu.version}-cage-changes-source.tar.gz`,
+  ];
+  const f = fixture(t, current, currentVersion, sources);
+  const files = stagePreview(f.windows, f.linux, f.output, currentVersion, current);
+  assert.equal(files.size, 7);
+  for (const name of sources) {
+    assert.equal(hash(readFileSync(join(f.output, name))), files.get(name).digest);
+    assert.match(readFileSync(join(f.output, 'SHA256SUMS'), 'utf8'), new RegExp(name.replace(/\./g, '\\.')));
+  }
+  for (const missing of sources) await t.test(`reject missing ${missing}`, t => {
+    const absent = fixture(t, current, currentVersion, sources.filter(name => name !== missing));
+    assert.throws(() => stagePreview(absent.windows, absent.linux, absent.output, currentVersion, current), /Unexpected platform assets/);
+  });
+  await t.test('reject corrupt QEMU changes source', t => {
+    const corrupt = fixture(t, current, currentVersion, sources);
+    writeFileSync(join(corrupt.windows, sources[1]), 'corrupt');
+    assert.throws(() => stagePreview(corrupt.windows, corrupt.linux, corrupt.output, currentVersion, current), /Corrupt artifact/);
+  });
 });
 test('corrupt, missing, duplicate and unexpected checksum entries never become release assets', async t => {
   for (const kind of ['corrupt', 'missing', 'duplicate', 'unexpected', 'conflicting-source']) await t.test(kind, t => {

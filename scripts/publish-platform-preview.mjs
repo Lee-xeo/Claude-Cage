@@ -21,8 +21,16 @@ const digest = data => createHash('sha256').update(data).digest('hex');
 
 export function stagePreview(windows, linux, destination, version, dependencies) {
   assert.match(version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
+  const windowsSources = [dependencies.mihomoSource.file, `${dependencies.qemuSource.file}.gz`];
+  // Current CI builds package the built QEMU runtime and its two additional
+  // corresponding-source archives. Older CI refs without these pins still
+  // use the original source manifest. Require both files for current refs.
+  if (dependencies.qemuKeycodemap) windowsSources.push(
+    `qemu-keycodemapdb-${dependencies.qemuKeycodemap.version}-source.tar.gz`,
+    `qemu-${dependencies.qemu.version}-cage-changes-source.tar.gz`,
+  );
   const expected = [
-    [windows, [`Cage-${version}-windows-amd64-setup-unsigned.exe`, dependencies.mihomoSource.file, `${dependencies.qemuSource.file}.gz`]],
+    [windows, [`Cage-${version}-windows-amd64-setup-unsigned.exe`, ...windowsSources]],
     [linux, [`Cage-${version}-linux-amd64.deb`, dependencies.mihomoSource.file]],
   ];
   const verified = new Map();
