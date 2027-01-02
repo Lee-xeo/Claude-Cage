@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
 )
@@ -114,6 +115,69 @@ func TestTokenUsageAndToolsEntryNeedOnlyAGuest(t *testing.T) {
 	}
 	if guest.runs != 3 {
 		t.Fatal(fmt.Sprint("scripts run: ", guest.runs))
+	}
+}
+
+func TestTokenUsageKeepsReadableProjectsWhenOneDirectoryIsUnreadable(t *testing.T) {
+	guest := newLocalGuest(t)
+	ctx := t.Context()
+	blockedDir := filepath.Join(guest.home, ".claude", "projects", "blocked-project")
+	readableDir := filepath.Join(guest.home, ".claude", "projects", "readable-project")
+	if err := os.MkdirAll(blockedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(readableDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	row := func(id string) []byte {
+		return []byte(fmt.Sprintf(`{"type":"assistant","uuid":"block-%s","timestamp":%q,"message":{"id":%q,"model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}`+"\n", id, now, id))
+	}
+	if err := os.WriteFile(filepath.Join(blockedDir, "session.jsonl"), row("blocked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(readableDir, "session.jsonl"), row("readable"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blockedDir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(blockedDir, 0700) })
+	if _, err := os.ReadDir(blockedDir); err == nil {
+		t.Skip("current user can read mode-0 directories")
+	}
+
+	partial, err := readTokenUsage(ctx, guest, 0, true)
+	if err != nil {
+		t.Fatalf("partial read failed instead of preserving readable projects: %v", err)
+	}
+	if !partial.Pending {
+		t.Fatalf("expected pending=true when one project directory is unreadable: %+v", partial)
+	}
+	var partialReqs int64
+	for _, day := range partial.Days {
+		partialReqs += day.Requests
+	}
+	if partialReqs != 1 {
+		t.Fatalf("expected 1 readable request, got %d (%+v)", partialReqs, partial)
+	}
+
+	if err := os.Chmod(blockedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	final, err := readTokenUsage(ctx, guest, 0, true)
+	if err != nil {
+		t.Fatalf("recovery read failed: %v", err)
+	}
+	if final.Pending {
+		t.Fatalf("expected pending=false after restoring directory permissions: %+v", final)
+	}
+	var finalReqs int64
+	for _, day := range final.Days {
+		finalReqs += day.Requests
+	}
+	if finalReqs != 2 {
+		t.Fatalf("expected 2 requests after recovery, got %d (%+v)", finalReqs, final)
 	}
 }
 
