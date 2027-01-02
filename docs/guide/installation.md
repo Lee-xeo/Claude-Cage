@@ -19,6 +19,23 @@ Ubuntu 24.04 ARM64 可按 Linux 指南在本机从源码构建并安装 `.deb`�
 
 这里选择的是运行 Cage 的电脑平台。三个平台上的环境都是 Debian 13，无需另外选择系统，见[Debian 环境](guest-systems.md)。
 
+### 从 Homebrew Cask 安装
+
+使用 Homebrew 管理 Mac 应用时，可以直接通过仓库自带的 Cask 安装和升级稳定版：
+
+```sh
+brew tap lee-xeo/claude-cage https://github.com/Lee-xeo/Claude-Cage.git
+brew install --cask lee-xeo/claude-cage/claude-cage
+```
+
+后续升级到新稳定版：
+
+```sh
+brew upgrade --cask lee-xeo/claude-cage/claude-cage
+```
+
+Cask 会按本机芯片自动选择 Apple Silicon（`macos-arm64`）或 Intel（`macos-amd64`）官方签名 `.dmg` 并校验 SHA-256，同时提供终端命令 `cage`。升级与常规卸载（`brew uninstall --cask`）均保留 `~/.claude-cage` 中的虚拟机、配置和项目数据；需要一并清理应用缓存与偏好时再使用 `--zap`。
+
 ### 从 npm 安装
 
 从官方 v0.2.2 npm 包发布起，装有 Node.js 20 或更高版本的电脑也可从终端安装完整版。
