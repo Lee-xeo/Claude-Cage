@@ -389,3 +389,227 @@ func TestShadowrocketSOCKSImport(t *testing.T) {
 		t.Fatal("accepted a local endpoint")
 	}
 }
+
+func TestShadowrocketHTTPAndChainImport(t *testing.T) {
+	httpAuth := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:p@ss:w/rd@exit.example:8080")) + "?remarks=HTTP-Exit&udp=1&tfo=1"
+	got, err := parseShareLink(httpAuth)
+	if err != nil {
+		t.Fatalf("parseShadowrocketHTTP auth: %v", err)
+	}
+	wantAuth := map[string]any{
+		"name": "HTTP-Exit", "type": "http", "server": "exit.example", "port": 8080,
+		"username": "demo", "password": "p@ss:w/rd", "udp": true, "tfo": true,
+	}
+	if !reflect.DeepEqual(got, wantAuth) {
+		t.Fatalf("got  %#v\nwant %#v", got, wantAuth)
+	}
+
+	// Unauthenticated HTTP and HTTPS TLS forms.
+	for _, tc := range []struct {
+		name, link string
+		want       map[string]any
+	}{
+		{
+			"http-no-auth",
+			"http://" + base64.RawURLEncoding.EncodeToString([]byte("exit.example:8080")) + "?remarks=Open",
+			map[string]any{"name": "Open", "type": "http", "server": "exit.example", "port": 8080},
+		},
+		{
+			"http-empty-creds",
+			"http://" + base64.StdEncoding.EncodeToString([]byte(":@exit.example:8080")) + "#EmptyCreds",
+			map[string]any{"name": "EmptyCreds", "type": "http", "server": "exit.example", "port": 8080},
+		},
+		{
+			"https-tls",
+			"https://" + base64.RawURLEncoding.EncodeToString([]byte("demo:secret@tls.example:443")) + "?remarks=HTTPS&peer=sni.example&allowInsecure=1&alpn=h2,http/1.1&fp=chrome",
+			map[string]any{
+				"name": "HTTPS", "type": "http", "server": "tls.example", "port": 443,
+				"username": "demo", "password": "secret", "tls": true, "sni": "sni.example",
+				"skip-cert-verify": true, "alpn": []string{"h2", "http/1.1"}, "client-fingerprint": "chrome",
+			},
+		},
+		{
+			"http-explicit-tls",
+			"http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:secret@tls.example:443")) + "?remarks=HTTPTLS&tls=1&sni=sni.example",
+			map[string]any{
+				"name": "HTTPTLS", "type": "http", "server": "tls.example", "port": 443,
+				"username": "demo", "password": "secret", "tls": true, "sni": "sni.example",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed, err := parseShareLink(tc.link)
+			if err != nil {
+				t.Fatalf("parseShareLink(%s): %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(parsed, tc.want) {
+				t.Fatalf("got  %#v\nwant %#v", parsed, tc.want)
+			}
+		})
+	}
+
+	// Ordinary HTTP(S) URLs and malformed/ambiguous parameters must be rejected.
+	for _, bad := range []string{
+		"http://example.com",
+		"https://example.com/sub",
+		"http://demo:secret@exit.example:8080#Plain",
+		"https://" + base64.RawURLEncoding.EncodeToString([]byte("demo:secret@tls.example:443")) + "?tls=0",
+		"https://" + base64.RawURLEncoding.EncodeToString([]byte("demo:secret@tls.example:443")) + "?peer=a.example&sni=b.example",
+		"https://" + base64.RawURLEncoding.EncodeToString([]byte("demo:secret@tls.example:443")) + "?fp=chrome&fingerprint=safari",
+		httpAuth + "&other=1",
+		httpAuth + "&chain=A&dialer-proxy=B",
+		"http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:secret@127.0.0.1:8080")) + "?remarks=Local",
+	} {
+		if _, err := Parse([]byte(bad), "fixture"); err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "p@ss") {
+			t.Fatalf("unexpected response to %q: %v", bad, err)
+		}
+	}
+
+	// Multi-line Shadowrocket import: AnyTLS relay + HTTP exit chained via dialer-proxy / chain.
+	anytlsRelay := "anytls://relay-secret@relay.example:443?sni=relay.example#AnyTLS-Relay"
+	for _, param := range []string{"dialer-proxy", "chain"} {
+		t.Run("multiline-"+param, func(t *testing.T) {
+			httpExit := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit-secret@exit.example:8080")) + "?remarks=HTTP-Exit&" + param + "=AnyTLS-Relay"
+			nodes, skipped, err := parseNodes([]byte(anytlsRelay+"\n"+httpExit+"\n"), "fixture")
+			if err != nil || len(skipped) != 0 || len(nodes) != 2 {
+				t.Fatalf("nodes=%+v skipped=%+v err=%v", nodes, skipped, err)
+			}
+			relay, exit := nodes[0], nodes[1]
+			if relay.Name != "AnyTLS-Relay" || relay.Type != "anytls" || relay.Config["dialer-proxy"] != nil {
+				t.Fatalf("unexpected relay node: %+v", relay)
+			}
+			if exit.Name != "HTTP-Exit" || exit.Type != "http" || exit.Config["dialer-proxy"] != relay.ID ||
+				exit.Config["username"] != "demo" || exit.Config["password"] != "exit-secret" || exit.Config["udp"] != false {
+				t.Fatalf("unexpected exit node: %+v", exit)
+			}
+		})
+	}
+
+	// Single-line Shadowrocket HTTP link with an embedded AnyTLS relay link in chain=.
+	for _, tc := range []struct {
+		name  string
+		chain string
+	}{
+		{"embedded-base64", base64.RawURLEncoding.EncodeToString([]byte(anytlsRelay))},
+		{"embedded-url-escaped", "anytls%3A%2F%2Frelay-secret%40relay.example%3A443%3Fsni%3Drelay.example%23AnyTLS-Relay"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			single := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit-secret@exit.example:8080")) + "?remarks=HTTP-Exit&chain=" + tc.chain
+			nodes, skipped, err := parseNodes([]byte(single), "fixture")
+			if err != nil || len(skipped) != 0 || len(nodes) != 2 {
+				t.Fatalf("nodes=%+v skipped=%+v err=%v", nodes, skipped, err)
+			}
+			relay, exit := nodes[0], nodes[1]
+			if relay.Name != "AnyTLS-Relay" || relay.Type != "anytls" || exit.Name != "HTTP-Exit" || exit.Type != "http" || exit.Config["dialer-proxy"] != relay.ID {
+				t.Fatalf("chain wiring failed: relay=%+v exit=%+v", relay, exit)
+			}
+		})
+	}
+
+	// Invalid embedded relay must reject the exit node (fail-closed) without leaking relay secrets.
+	badEmbedded := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit-secret@exit.example:8080")) +
+		"?remarks=Bad-Exit&chain=" + base64.RawURLEncoding.EncodeToString([]byte("ssr://super-secret-relay"))
+	if _, skipped, err := parseNodes([]byte(badEmbedded), "fixture"); err == nil {
+		t.Fatalf("accepted exit node with unsupported embedded relay")
+	} else {
+		report, _ := json.Marshal(skipped)
+		if strings.Contains(string(report), "super-secret-relay") || strings.Contains(string(report), "exit-secret") {
+			t.Fatalf("skip report leaked secret: %s", report)
+		}
+	}
+
+	// Missing relay reference must not drop dialer-proxy silently.
+	missingRelay := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit-secret@exit.example:8080")) + "?remarks=Orphan&dialer-proxy=Missing"
+	if _, err := Parse([]byte(missingRelay), "fixture"); err == nil {
+		t.Fatal("accepted HTTP node referencing missing relay")
+	}
+
+	// DIRECT and cyclic chains must stay rejected.
+	directRelay := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit-secret@exit.example:8080")) + "?remarks=Direct&dialer-proxy=DIRECT"
+	if _, err := Parse([]byte(directRelay), "fixture"); err == nil {
+		t.Fatal("accepted HTTP node chaining through DIRECT")
+	}
+	cycleA := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit-secret@a.example:8080")) + "?remarks=NodeA&chain=NodeB"
+	cycleB := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit-secret@b.example:8080")) + "?remarks=NodeB&chain=NodeA"
+	if _, err := Parse([]byte(cycleA+"\n"+cycleB), "fixture"); err == nil {
+		t.Fatal("accepted cyclic share-link proxy chain")
+	}
+
+	// Two HTTP exits embedding the same AnyTLS relay deduplicate the relay cleanly.
+	b64Relay := base64.RawURLEncoding.EncodeToString([]byte(anytlsRelay))
+	exit1 := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit1@exit1.example:8080")) + "?remarks=Exit-1&chain=" + b64Relay
+	exit2 := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit2@exit2.example:8080")) + "?remarks=Exit-2&chain=" + b64Relay
+	nodes, skipped, err := parseNodes([]byte(exit1+"\n"+exit2+"\n"), "fixture")
+	if err != nil || len(skipped) != 0 || len(nodes) != 3 {
+		t.Fatalf("shared embedded relay: nodes=%+v skipped=%+v err=%v", nodes, skipped, err)
+	}
+	if nodes[0].Name != "AnyTLS-Relay" || nodes[1].Config["dialer-proxy"] != nodes[0].ID || nodes[2].Config["dialer-proxy"] != nodes[0].ID {
+		t.Fatalf("shared embedded relay wiring failed: %+v", nodes)
+	}
+
+	// Shadowrocket SOCKS5 link can also chain through an AnyTLS relay.
+	socksExit := "socks://" + base64.RawURLEncoding.EncodeToString([]byte("demo:socks-secret@socks.example:1080")) + "?remarks=SOCKS-Exit&udp=1&chain=AnyTLS-Relay"
+	nodes, skipped, err = parseNodes([]byte(anytlsRelay+"\n"+socksExit+"\n"), "fixture")
+	if err != nil || len(skipped) != 0 || len(nodes) != 2 || nodes[1].Config["dialer-proxy"] != nodes[0].ID {
+		t.Fatalf("socks chain failed: nodes=%+v skipped=%+v err=%v", nodes, skipped, err)
+	}
+
+	// Order independence: [Exit(embedded Relay), Relay] and [Relay, Exit(embedded Relay)]
+	// must yield the same single relay referenced by the exit node through the full importer.
+	embeddedExit := "http://" + base64.RawURLEncoding.EncodeToString([]byte("demo:exit-secret@exit.example:8080")) + "?remarks=HTTP-Exit&chain=" + b64Relay
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"exit-first-then-relay", embeddedExit + "\n" + anytlsRelay + "\n"},
+		{"relay-first-then-exit", anytlsRelay + "\n" + embeddedExit + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotNodes, gotSkipped, err := parseNodes([]byte(tc.body), "fixture")
+			if err != nil || len(gotSkipped) != 0 || len(gotNodes) != 2 {
+				t.Fatalf("%s: nodes=%+v skipped=%+v err=%v", tc.name, gotNodes, gotSkipped, err)
+			}
+			var relayNode, exitNode Node
+			for _, n := range gotNodes {
+				switch n.Name {
+				case "AnyTLS-Relay":
+					relayNode = n
+				case "HTTP-Exit":
+					exitNode = n
+				}
+			}
+			if relayNode.ID == "" || exitNode.ID == "" || exitNode.Config["dialer-proxy"] != relayNode.ID {
+				t.Fatalf("%s: unexpected chain wiring: %+v", tc.name, gotNodes)
+			}
+		})
+	}
+
+	// Same relay name with different content must still fail duplicate validation.
+	diffRelay := "anytls://other-secret@other-relay.example:443?sni=other-relay.example#AnyTLS-Relay"
+	if _, _, err := parseNodes([]byte(embeddedExit+"\n"+diffRelay+"\n"), "fixture"); err == nil {
+		t.Fatal("accepted conflicting relay definitions with the same name")
+	}
+
+	// Blank and duplicate chain / dialer-proxy parameters must fail explicitly,
+	// never silently import as a direct single node.
+	for _, tc := range []struct {
+		name, link string
+	}{
+		{"http-blank-chain", httpAuth + "&chain="},
+		{"http-whitespace-chain", httpAuth + "&chain=%20%20"},
+		{"http-blank-dialer", httpAuth + "&dialer-proxy="},
+		{"http-dup-chain", httpAuth + "&chain=A&chain=B"},
+		{"http-dup-same-chain", httpAuth + "&chain=A&chain=A"},
+		{"http-dup-dialer", httpAuth + "&dialer-proxy=A&dialer-proxy=B"},
+		{"anytls-blank-chain", "anytls://relay-secret@relay.example:443?sni=relay.example&chain=#AnyTLS-Blank"},
+		{"anytls-dup-chain", "anytls://relay-secret@relay.example:443?sni=relay.example&chain=A&chain=B#AnyTLS-Dup"},
+		{"ss-blank-chain", "ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-128-gcm:p")) + "@ss.example.com:8388/?chain=#SS-Blank"},
+		{"ss-dup-chain", "ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-128-gcm:p")) + "@ss.example.com:8388/?chain=A&chain=B#SS-Dup"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.link), "fixture"); err == nil {
+				t.Fatalf("%s: invalid chain parameter was silently accepted", tc.name)
+			}
+		})
+	}
+}
