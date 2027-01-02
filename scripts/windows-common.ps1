@@ -612,24 +612,26 @@ function Expand-BuildArchive {
 }
 
 function Save-ReleaseSourceTar {
-    param([string]$Uri, [string]$Tar)
+    param([string]$Uri, [string]$Tar, [string]$ExpectedHash)
     if ($Uri -notlike 'https://*') { throw 'Source archive downloads must use HTTPS.' }
     $downloadUrl = Resolve-GitHubMirrorUrl $Uri
     $gzip = "$Tar.gz"
     try {
         Invoke-WebRequest -Uri $downloadUrl -OutFile $gzip -TimeoutSec 120 -MaximumRedirection 5 -ErrorAction Stop
+        $inputStream = [IO.File]::OpenRead($gzip)
+        try {
+            $stream = [IO.Compression.GZipStream]::new($inputStream, [IO.Compression.CompressionMode]::Decompress)
+            try {
+                $outputStream = [IO.File]::Create($Tar)
+                try { $stream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
+            } finally { $stream.Dispose() }
+        } finally { $inputStream.Dispose() }
+        $actualHash = (Get-FileHash -LiteralPath $Tar -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $ExpectedHash) { throw 'Downloaded release source checksum mismatch.' }
     } catch {
-        Write-Warning "Release source download failed. Falling back to Git: $($_.Exception.Message)"
+        Write-Warning "Release source download or verification failed. Falling back to Git: $($_.Exception.Message)"
         return $false
     }
-    $inputStream = [IO.File]::OpenRead($gzip)
-    try {
-        $stream = [IO.Compression.GZipStream]::new($inputStream, [IO.Compression.CompressionMode]::Decompress)
-        try {
-            $outputStream = [IO.File]::Create($Tar)
-            try { $stream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
-        } finally { $stream.Dispose() }
-    } finally { $inputStream.Dispose() }
     return $true
 }
 
@@ -641,7 +643,7 @@ function Get-VerifiedGitArchive {
         New-Item -ItemType Directory -Path $stage -Force | Out-Null
         $partial = Join-Path $stage 'source.tar'
         try {
-            $fromRelease = $Dependency.PSObject.Properties['archiveUrl'] -and (Save-ReleaseSourceTar $Dependency.archiveUrl $partial)
+            $fromRelease = $Dependency.PSObject.Properties['archiveUrl'] -and (Save-ReleaseSourceTar $Dependency.archiveUrl $partial $Dependency.hash)
             if (-not $fromRelease) {
                 $git = Get-BuildCommand @('git.exe', 'git')
                 $checkout = Join-Path $stage 'git'
