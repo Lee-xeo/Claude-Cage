@@ -30,6 +30,28 @@ test("preparing noVNC leaves an unrelated parent Python project alone (#667)", a
   }
 });
 
+test("preparing noVNC removes files from older vendor trees", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "vnc stale "));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, "ui");
+  const source = join(cwd, "vendor", "novnc", "core");
+  const scripts = join(root, "internal", "cage");
+  const generated = join(cwd, ".generated");
+  await mkdir(source, { recursive: true });
+  await mkdir(scripts, { recursive: true });
+  await copyFile(join(repoRoot, "ui/vendor/novnc/core/rfb.js"), join(source, "rfb.js"));
+  await copyFile(join(repoRoot, "internal/cage/novnc-patch.py"), join(scripts, "novnc-patch.py"));
+  await mkdir(join(generated, "novnc", "core"), { recursive: true });
+  await writeFile(join(generated, "novnc", "core", "removed.js"), "obsolete source");
+  await writeFile(join(generated, "xterm.mjs"), "unrelated generated output");
+  execFileSync(process.execPath, [join(repoRoot, "ui/scripts/prepare-vnc.mjs")], {
+    cwd, env: { ...process.env, UV_OFFLINE: "1", UV_PYTHON_DOWNLOADS: "never" }, stdio: "pipe",
+  });
+  assert.match(await readFile(join(generated, "novnc", "core", "rfb.js"), "utf8"), /cagePasteText\(text\)/);
+  await assert.rejects(stat(join(generated, "novnc", "core", "removed.js")), { code: "ENOENT" });
+  assert.equal(await readFile(join(generated, "xterm.mjs"), "utf8"), "unrelated generated output");
+});
+
 test("build verification rejects corrupted or missing frontend resources", async (t) => {
   for (const problem of ["none", "zero JS", "invalid JS", "zero CSS", "missing script", "missing entry"]) {
     await t.test(problem, async () => {
