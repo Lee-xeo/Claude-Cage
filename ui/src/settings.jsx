@@ -133,8 +133,10 @@ export function SettingsPanel({
   const [proxyDirty, setProxyDirty] = useState(false);
   const [resourceDirty, setResourceDirty] = useState(false);
   const [savingResources, setSavingResources] = useState(false);
+  const focusClock = initialSection === "clock";
+  const clockFormat = useRef(null);
   const [draft, setDraft] = useState({ ...current }),
-    [section, setSection] = useState(initialSection),
+    [section, setSection] = useState(focusClock ? "keyboard" : initialSection),
     [probe, setProbe] = useState(null),
     [probing, setProbing] = useState(false),
     [probeFailed, setProbeFailed] = useState(false),
@@ -330,7 +332,8 @@ export function SettingsPanel({
   closeRef.current = close;
   useEffect(() => {
     const previous = document.activeElement;
-    document.getElementById("settings-back")?.focus();
+    const selected = focusClock && clockFormat.current?.querySelector('button[aria-pressed="true"]:enabled');
+    (selected || document.getElementById("settings-back"))?.focus();
     const dismiss = (event) => {
       if (document.querySelector('[role="dialog"]')) return;
       if (event.type === "cage-close-modal" || event.key === "Escape") {
@@ -345,7 +348,7 @@ export function SettingsPanel({
       document.removeEventListener("cage-close-modal", dismiss);
       previous?.focus?.();
     };
-  }, []);
+  }, [focusClock]);
   return (
     <section className="settings-page" aria-label={tr("设置")}>
       <aside className="settings-sidebar">
@@ -829,7 +832,7 @@ export function SettingsPanel({
                     <div className="settings-row-copy">
                       <strong>{tr("时间显示格式")}</strong>
                     </div>
-                    <div className="settings-segmented" role="group" aria-label={tr("时间显示格式")}>
+                    <div ref={clockFormat} className="settings-segmented" role="group" aria-label={tr("时间显示格式")}>
                       <button
                         type="button"
                         aria-pressed={!draft.clock_12_hour}
