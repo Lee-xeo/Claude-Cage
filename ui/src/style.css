@@ -2545,13 +2545,64 @@ svg {
   background: var(--paper);
 }
 .status-bar {
-  height: 32px;
+  min-height: 32px;
+  height: auto;
+  flex-wrap: wrap;
   position: relative;
   container: status-bar / inline-size;
   background: var(--paper);
-  padding: 0 14px;
+  padding: 3px 14px;
   color: var(--muted);
   gap: 6px;
+}
+/* Measure the space left after the clock, system controls and any contextual
+   actions. The sidebar, UI font and translated captions can all change it. */
+.status-summary,
+.status-controls {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  min-width: 0;
+}
+.status-summary {
+  container: status-summary / inline-size;
+  flex: 1 1 calc(17rem + 176px);
+  gap: 4px;
+}
+.status-controls {
+  margin-inline-start: auto;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.status-summary > button {
+  min-width: 32px;
+}
+.status-summary > button > svg {
+  flex: none;
+}
+.status-summary > button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Shorten the location first instead of truncating three labels at once. */
+.status-summary .status-location {
+  flex: 1 1 6rem;
+  max-width: max-content;
+  min-width: 52px;
+}
+.status-summary .status-spacer {
+  flex: 0 1 auto;
+  margin-inline-start: auto;
+}
+.status-summary .status-latency {
+  max-width: max(90px, 8rem);
+}
+.status-summary .status-spacer:has(> button) {
+  min-width: 30px;
+}
+.status-summary > .status-divider {
+  flex: none;
 }
 .status-bar button {
   font-size: 0.7857rem;
@@ -2563,13 +2614,20 @@ svg {
   background: var(--hover);
   color: var(--strong);
 }
-.status-bar > button:last-child {
+.status-bar .status-clock {
+  padding-inline: 0;
+  font-size: inherit;
+}
+.status-bar .status-stop {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
   border-left: 0;
-  padding-left: 8px;
+  padding-inline-start: 8px;
   margin-inline-start: 4px;
   position: relative;
 }
-.status-bar > button:last-child::before {
+.status-bar .status-stop::before {
   content: "";
   position: absolute;
   inset-inline-start: -4px;
@@ -2578,7 +2636,7 @@ svg {
   width: 1px;
   background: var(--line);
 }
-.status-bar > button:last-child:hover:not(:disabled) {
+.status-bar .status-stop:hover:not(:disabled) {
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
@@ -2586,7 +2644,7 @@ svg {
   max-width: 35vw;
 }
 /* Narrow windows and wide sidebars can leave no room for a message. */
-@container status-bar (max-width: 60rem) {
+@container status-summary (max-width: 72rem) {
   .status-bar .status-feedback.transient {
     display: flex;
     position: absolute;
@@ -2613,8 +2671,38 @@ svg {
     pointer-events: auto;
   }
 }
+/* Keep the speed meter and its polling tied to the full bar width. */
 @container status-bar (max-width: 46rem) {
   .status-network-speed {
+    display: none;
+  }
+  .status-summary {
+    flex-basis: 72px;
+  }
+}
+@container status-summary (max-width: 48rem) {
+  .status-divider,
+  .status-zone {
+    display: none;
+  }
+}
+@container status-summary (max-width: 32rem) {
+  .status-summary > button {
+    padding-inline: 3px;
+  }
+}
+@container status-summary (max-width: 27rem) {
+  .status-safety > span {
+    display: none;
+  }
+}
+@container status-summary (max-width: max(208px, 15rem)) {
+  .status-location {
+    display: none;
+  }
+}
+@container status-summary (max-width: 13rem) {
+  .status-latency {
     display: none;
   }
 }
@@ -3195,10 +3283,6 @@ svg {
   .content-breadcrumb > button {
     max-width: 180px;
   }
-  .status-bar > .status-divider,
-  .status-bar > button:nth-of-type(3) {
-    display: none;
-  }
   .status-bar {
     gap: 8px;
     padding-inline: 12px;
@@ -3226,7 +3310,6 @@ svg {
   .content-breadcrumb > button {
     max-width: 145px;
   }
-  .status-bar > button:nth-of-type(2),
   .status-feedback,
   .status-feedback:has(.safety-checklist-link) {
     display: none;
@@ -3469,7 +3552,7 @@ svg {
 }
 
 .audio-controls { position: relative; display: flex; align-items: center; flex-shrink: 0; }
-.status-bar .audio-controls > button { border: 0; padding: 0; }
+.status-bar .audio-controls > button { min-width: 24px; border: 0; padding: 0; }
 .mic-indicator {
   display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
   height: 22px; padding: 0 5px; border-radius: var(--radius-sm);

@@ -2396,6 +2396,7 @@ function App() {
       resetSidebarWidth();
     }
   };
+  const networkStatus = running ? networkLabel(network, tr) : tr("网络检查");
   return (
     <SafetyChecklistContext.Provider value={() => setSafetyOpen(true)}>
     <div className={`app ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
@@ -2913,81 +2914,91 @@ function App() {
               <span className="desktop-sidebar-reveal" title={tr("展开侧栏")}>{sidebarButton()}</span>
             )}
             {sidebarCollapsed && <AppUpdateButton updates={appUpdates} />}
-            <button onClick={() => setSafetyOpen(true)} title={tr("网络与隔离检查")}>
-              <EnvironmentShield
-                size={14}
-                healthy={status.ready && network.healthy}
+            <div className="status-summary">
+              <button className="status-safety" onClick={() => setSafetyOpen(true)}
+                aria-label={networkStatus} title={tr("网络与隔离检查")}
+                data-tip={`${tr("网络与隔离检查")} · ${networkStatus}`}>
+                <EnvironmentShield
+                  size={14}
+                  healthy={status.ready && network.healthy}
+                />
+                <span>{networkStatus}</span>
+              </button>
+              <span className="status-divider" />
+              <button className="status-location" onClick={() => openSettings("network")}>
+                <MapPin size={12} />
+                <span className={!networkWait && !status.network_error && (status.location || status.safety?.exit_ip) ? "status-network-value" : undefined}>
+                  {networkWait
+                    ? localizeBackendMessage(networkWait, tr)
+                    : status.network_error
+                    ? tr("出口待确认")
+                    : status.location || status.safety?.exit_ip
+                      ? [
+                          status.safety?.exit_ip || status.location?.ip,
+                          status.location?.country,
+                          status.location?.city,
+                        ].filter(Boolean).join(" · ")
+                      : tr("指定代理出口")}
+                </span>
+              </button>
+              <span className="status-divider" />
+              <button className="status-zone" onClick={() => openSettings("region")} title={settings.timezone}>
+                <Clock3 size={12} />
+                <span>
+                  {settings.timezone}
+                  {settings.auto_timezone && (" " + (status.location?.retained_timezone ? tr("· 时区分歧") : tr("· 自动")))}
+                </span>
+              </button>
+              <span className="status-divider" />
+              <NetworkLatency
+                key={`${proxy?.selected}:${proxy?.revision}:${running}:${busy}:${Boolean(connectionError)}`}
+                enabled={measureNetwork}
+                revision={proxy?.revision}
+                selected={proxy?.selected}
               />
-              <span>{running ? networkLabel(network, tr) : tr("网络检查")}</span>
-            </button>
-            <span className="status-divider" />
-            <button onClick={() => openSettings("network")}>
-              <MapPin size={12} />
-              <span className={!networkWait && !status.network_error && (status.location || status.safety?.exit_ip) ? "status-network-value" : undefined}>
-                {networkWait
-                  ? localizeBackendMessage(networkWait, tr)
-                  : status.network_error
-                  ? tr("出口待确认")
-                  : status.location || status.safety?.exit_ip
-                    ? [
-                        status.safety?.exit_ip || status.location?.ip,
-                        status.location?.country,
-                        status.location?.city,
-                      ].filter(Boolean).join(" · ")
-                    : tr("指定代理出口")}
+              <NetworkSpeed
+                key={`speed:${proxy?.selected}:${proxy?.revision}:${running}:${busy}:${Boolean(connectionError)}`}
+                enabled={measureNetwork}
+              />
+              {/* Messages sit in the free space and grow toward the start, so the
+                  clock and controls after them keep their place as text changes. */}
+              <span className="status-spacer">
+                <span className={`status-feedback${toast ? " transient" : ""}${toast && toastTone ? ` ${toastTone}` : ""}`} role="status">
+                  <SafetyMessage message={toast ||
+                    (busy
+                      ? status.job.message
+                      : running
+                        ? status.ready
+                          ? isRemoteClient() ? "文件保存在云端" : ""
+                          : "环境运行中 · 浏览器待恢复"
+                        : "")} />
+                </span>
+                {status.job?.log && (
+                  <button aria-label={tr("操作详情")} onClick={() => setDetails(true)}>
+                    <MoreHorizontal size={15} />
+                  </button>
+                )}
               </span>
-            </button>
-            <span className="status-divider" />
-            <button onClick={() => openSettings("region")}>
-              <Clock3 size={12} />
-              {settings.timezone}
-              {settings.auto_timezone && (" " + (status.location?.retained_timezone ? tr("· 时区分歧") : tr("· 自动")))}
-            </button>
-            <span className="status-divider" />
-            <NetworkLatency
-              key={`${proxy?.selected}:${proxy?.revision}:${running}:${busy}:${Boolean(connectionError)}`}
-              enabled={measureNetwork}
-              revision={proxy?.revision}
-              selected={proxy?.selected}
-            />
-            <NetworkSpeed
-              key={`speed:${proxy?.selected}:${proxy?.revision}:${running}:${busy}:${Boolean(connectionError)}`}
-              enabled={measureNetwork}
-            />
-            {/* Messages sit in the free space and grow toward the start, so the
-                clock and controls after them keep their place as text changes. */}
-            <span className="status-spacer">
-              <span className={`status-feedback${toast ? " transient" : ""}${toast && toastTone ? ` ${toastTone}` : ""}`} role="status">
-                <SafetyMessage message={toast ||
-                  (busy
-                    ? status.job.message
-                    : running
-                      ? status.ready
-                        ? isRemoteClient() ? "文件保存在云端" : ""
-                        : "环境运行中 · 浏览器待恢复"
-                      : "")} />
-              </span>
-              {status.job?.log && (
-                <button aria-label={tr("操作详情")} onClick={() => setDetails(true)}>
-                  <MoreHorizontal size={15} />
+            </div>
+            <div className="status-controls">
+              <MicrophoneIndicator mic={mic} />
+              <AudioControls audio={audio} />
+              <EnvironmentClock timezone={settings.timezone} clock12Hour={settings.clock_12_hour}
+                onFormat={() => openSettings("clock")} />
+              {(running || busy) && (
+                <button
+                  className="status-stop"
+                  onClick={stop}
+                  disabled={
+                    Boolean(startRequest) || (status?.job?.kind === "stop" && busy)
+                  }
+                  title={tr("停止当前环境")}
+                >
+                  <Power size={12} />
+                  <span>{tr("停止环境")}</span>
                 </button>
               )}
-            </span>
-            <MicrophoneIndicator mic={mic} />
-            <AudioControls audio={audio} />
-            <EnvironmentClock timezone={settings.timezone} clock12Hour={settings.clock_12_hour} />
-            {(running || busy) && (
-              <button
-                onClick={stop}
-                disabled={
-                  Boolean(startRequest) || (status?.job?.kind === "stop" && busy)
-                }
-                title={tr("停止当前环境")}
-              >
-                <Power size={12} />
-                <span>{tr("停止环境")}</span>
-              </button>
-            )}
+            </div>
           </footer>
         </div>
         {floatingPages.map((page, index) => (
