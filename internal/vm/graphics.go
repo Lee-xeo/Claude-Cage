@@ -10,6 +10,9 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/lima-vm/lima/v2/pkg/driver/qemu"
+	"github.com/lima-vm/lima/v2/pkg/limatype"
 )
 
 // HostGPUCapability describes whether the current host QEMU installation can
@@ -125,4 +128,8 @@ func CheckVirGLHost() error {
 		return errors.New(cap.Reason)
 	}
 	return nil
+}
+
+func CheckVenusHost(ctx context.Context) error {
+	return qemu.CheckVenusHost(ctx, limatype.X8664)
 }

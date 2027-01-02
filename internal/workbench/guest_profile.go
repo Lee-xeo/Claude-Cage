@@ -71,10 +71,11 @@ func (s *Server) guestProfileOptions(w http.ResponseWriter, r *http.Request) {
 		Profile     *guestprofile.Profile     `json:"profile"`
 		Editable    bool                      `json:"editable"`
 		HostOS      string                    `json:"host_os"`
+		HostArch    string                    `json:"host_arch"`
 		Container   bool                      `json:"container"`
 		AudioModels []guestprofile.AudioModel `json:"audio_models"`
 		HostGPU     hostGPUStatus             `json:"host_gpu"`
-	}{p, p == nil && !exists && !s.busy(), runtime.GOOS, containerenv.Configured(s.profile), guestprofile.AudioModels(), detectHostGPU(r.Context())})
+	}{p, p == nil && !exists && !s.busy(), runtime.GOOS, runtime.GOARCH, containerenv.Configured(s.profile), guestprofile.AudioModels(), detectHostGPU(r.Context())})
 }
 
 func (s *Server) hasGuestEnvironment(ctx context.Context) (bool, error) {
@@ -102,6 +103,9 @@ func (s *Server) prepareGuestProfile(options *guestprofile.Options) error {
 		}
 		if (options.GPUBackend == "virgl" || options.GPUBackend == "host-gpu") && containerenv.Configured(s.profile) {
 			return errors.New("宿主 GPU 加速目前仅支持 QEMU 客机")
+		}
+		if options.GPUBackend == "venus" && containerenv.Configured(s.profile) {
+			return errors.New("Venus 目前仅支持 Linux 主机上的 QEMU 客机")
 		}
 	}
 	p, err := guestprofile.Load(s.profile)
@@ -132,6 +136,11 @@ func (s *Server) prepareGuestProfile(options *guestprofile.Options) error {
 		o = *options
 		if o.GPUBackend == "virgl" || o.GPUBackend == "host-gpu" {
 			if err := checkVirGLHost(); err != nil {
+				return err
+			}
+		}
+		if o.GPUBackend == "venus" {
+			if err := checkVenusHost(s.operationContext()); err != nil {
 				return err
 			}
 		}
