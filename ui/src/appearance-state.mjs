@@ -115,6 +115,23 @@ function deriveMuted(ink, surface) {
   }
   return mix(ink, surface, 0.08);
 }
+// Preserve the hue when possible. A custom palette can combine light and
+// dark surfaces that admit no common text color, so leave that choice intact.
+function deriveText(color, ...surfaces) {
+  const visible = (candidate) =>
+    surfaces.every((surface) => contrastBetween(candidate, surface) >= 4.5);
+  if (visible(color)) return color;
+  const target = contrastBetween("#ffffff", surfaces[0]) >= 4.5 ? "#ffffff" : "#000000";
+  for (let step = 1; step <= 20; step++) {
+    const candidate = mix(color, target, step / 20);
+    if (visible(candidate)) return candidate;
+  }
+  return color;
+}
+function accentInk(accent) {
+  if (contrastBetween("#ffffff", accent) >= 4.5) return "#ffffff";
+  return contrastBetween("#111111", accent) >= 4.5 ? "#111111" : "#000000";
+}
 function deriveFocus(accent, ink, surfaces) {
   const visible = (color) => surfaces.every((surface) => contrastBetween(color, surface) >= 3);
   if (visible(accent)) return accent;
@@ -145,18 +162,22 @@ export function themeVariables(theme, variant) {
     "--selection": mix(surface, accent, 0.28),
     "--button": ink,
     "--button-ink": surface,
-    "--link": accent,
     "--success": variant === "dark" ? "#70bf56" : "#357c3c",
     "--danger": variant === "dark" ? "#f26d78" : "#bb3535",
     "--warning": variant === "dark" ? "#e6b450" : "#af7a22",
     "--inactive": "#a3a3a3",
     "--ui-font-family": theme.fonts.ui || systemUIFont,
     "--code-font-family": theme.fonts.code || systemCodeFont,
-    "--accent-ink": luminance(accent) > 0.4 ? "#111111" : "#ffffff",
+    "--accent-ink": accentInk(accent),
   };
   for (const [key, value] of Object.entries(theme.colors || {})) {
     if (colorTokens[key]) variables[colorTokens[key]] = value;
   }
+  const success = variables["--success"];
+  variables["--success-panel"] = mix(variables["--chrome"], success, 0.05);
+  variables["--success-badge"] = mix(surface, success, 0.12);
+  variables["--success-badge-ink"] = deriveText(success, variables["--success-badge"]);
+  variables["--link"] ??= deriveText(accent, surface, variables["--chrome"], variables["--success-panel"]);
   variables["--sidebar"] = theme.colors?.sidebar || variables["--chrome"];
   variables["--sidebar-ink"] = theme.colors?.sidebarInk || ink;
   variables["--toolbar"] = theme.colors?.toolbar || surface;
