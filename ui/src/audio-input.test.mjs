@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AudioInput } from "./audio-input-controller.mjs";
+import { AudioInput, bindMicrophonePageLifecycle } from "./audio-input-controller.mjs";
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -271,3 +271,35 @@ for (const failed of [false, true]) {
     } finally { h.input.close(); }
   });
 }
+
+test("AudioInput reconnects a restored mounted page once, unless disabled", async () => {
+  const h = createHarness();
+  const target = new EventTarget();
+  const unbind = bindMicrophonePageLifecycle(h.input, target);
+  const transition = name => target.dispatchEvent(new Event(name));
+  try {
+    h.input.setActive(true);
+    await flush();
+    assert.equal(h.sockets.length, 1);
+    transition("pagehide");
+    assert.equal(h.sockets[0].closed, true);
+    transition("pageshow");
+    await flush();
+    assert.equal(h.sockets.length, 2, "restoring the page must reconnect the microphone");
+    transition("pageshow");
+    await flush();
+    assert.equal(h.sockets.length, 2, "repeated pageshow must not duplicate the connection");
+    h.input.setActive(false);
+    transition("pageshow");
+    await flush();
+    assert.equal(h.sockets.length, 2, "disabled microphone must remain disconnected");
+    h.input.setActive(true);
+    await flush();
+    unbind();
+    transition("pagehide");
+    assert.equal(h.sockets[2].closed, false, "cleanup must remove lifecycle listeners");
+  } finally {
+    unbind();
+    h.input.close();
+  }
+});

@@ -298,3 +298,17 @@ export class AudioInput {
     this.disconnect();
   }
 }
+
+// Bind the mounted microphone controller to the document's lifecycle.
+export function bindMicrophonePageLifecycle(input, target) {
+  const shutdown = () => input.disconnect();
+  // The page can be cached without React unmounting the hook. connect()
+  // already checks whether audio is active and whether a connection exists.
+  const restore = () => input.connect();
+  target.addEventListener("pagehide", shutdown);
+  target.addEventListener("pageshow", restore);
+  return () => {
+    target.removeEventListener("pagehide", shutdown);
+    target.removeEventListener("pageshow", restore);
+  };
+}
