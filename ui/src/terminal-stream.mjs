@@ -12,6 +12,10 @@ function nextLiveControl(bytes, liveC1Lead) {
   return 0;
 }
 
+// An exited session may have been dismissed, and a rejected upgrade does not say
+// why. Stop after this many consecutive failures without a replay handshake.
+const EXITED_RETRY_LIMIT = 6;
+
 // Each visible pane owns one output stream. Keep its xterm on hide, but only
 // park the position already submitted to the parser; queued network frames
 // can safely be fetched again. At most one small write finishes after hiding.
@@ -37,13 +41,18 @@ export function openTerminalStream({
     liveC1Lead = false;
   let retry = null,
     retryDelay = 1000,
+    exitedRetries = 0,
     closed = false;
   const open = () => link?.ws.readyState === WebSocket.OPEN;
   // Catalog exit status can arrive before the modern output stream has
   // delivered its final bytes. Only its terminal-end marker proves that
-  // stream has completed. Older services do not send that marker.
+  // stream has completed. Older services do not send that marker. A cursor
+  // means the last handshake was modern, even if this socket never got one.
   const shouldRecover = current =>
-    !current.completed && (current.modern || !ended());
+    !current.completed &&
+    (current.modern ||
+      !ended() ||
+      (cursor !== null && exitedRetries < EXITED_RETRY_LIMIT));
   const clearRetry = () => {
     if (retry !== null) {
       clearTimeout(retry);
@@ -201,6 +210,7 @@ export function openTerminalStream({
             return;
           }
           current.initialized = current.modern = true;
+          exitedRetries = 0;
           current.remaining = state.end - state.start;
           current.received = state.start;
           current.end = state.end;
@@ -255,6 +265,7 @@ export function openTerminalStream({
       if (link !== current) return;
       const unexpected = shouldRecover(current);
       if (unexpected) {
+        if (!current.modern && ended()) exitedRetries++;
         link = null;
         backlog = [];
         outstanding = 0;
@@ -277,8 +288,10 @@ export function openTerminalStream({
     setVisible(value) {
       if (value === visible) return;
       visible = value;
-      if (value) connect();
-      else {
+      if (value) {
+        exitedRetries = 0;
+        connect();
+      } else {
         clearRetry();
         if (link) drop(true);
       }
@@ -286,6 +299,7 @@ export function openTerminalStream({
     reconnect() {
       clearRetry();
       retryDelay = 1000;
+      exitedRetries = 0;
       drop(false);
       connect();
     },

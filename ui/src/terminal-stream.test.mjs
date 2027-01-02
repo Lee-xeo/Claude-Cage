@@ -377,6 +377,98 @@ test("a modern stream fetches missing final output after the terminal catalog re
   }
 });
 
+function exitedModernStream(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let ended = false;
+  const f = fixture(t, () => false, () => ended);
+  f.view.setVisible(true);
+  const first = f.sockets[0];
+  first.open();
+  first.message({ type: "replay", start: 0, end: 0, generation: "g", lease: "one" });
+  first.message(Buffer.from("before"));
+  f.flush();
+  ended = true;
+  first.close();
+  return f;
+}
+
+test("an exited modern stream still fetches its tail after a reconnect fails before the handshake", (t) => {
+  const f = exitedModernStream(t);
+  try {
+    t.mock.timers.tick(1000);
+    assert.equal(f.sockets.length, 2);
+    f.sockets[1].close(); // rejected before open, so no replay message
+    t.mock.timers.tick(1999);
+    assert.equal(f.sockets.length, 2, "backoff still applies");
+    t.mock.timers.tick(1);
+    assert.equal(f.sockets.length, 3, "one failed handshake must not abandon the tail");
+    const next = f.sockets[2];
+    assert.equal(next.url.searchParams.get("after"), "6");
+    assert.equal(next.url.searchParams.get("generation"), "g");
+    assert.equal(next.url.searchParams.get("lease"), "one");
+    next.open();
+    next.message({ type: "replay", start: 6, end: 11, generation: "g", lease: "one" });
+    next.message(Buffer.from("final"));
+    next.message({ type: "terminal-end" });
+    next.close();
+    f.flush();
+    assert.equal(Buffer.concat(f.written.map(x => x.bytes)).toString(), "beforefinal");
+    assert.deepEqual(f.restored, []);
+    t.mock.timers.tick(60000);
+    assert.equal(f.sockets.length, 3, "a confirmed complete stream must not reconnect");
+  } finally {
+    f.view.close();
+  }
+});
+
+test("a dismissed modern session stops retrying, but can be reconnected explicitly", (t) => {
+  const f = exitedModernStream(t);
+  try {
+    t.mock.timers.tick(1000);
+    for (const delay of [2000, 4000, 8000, 15000, 15000, 15000]) {
+      const count = f.sockets.length;
+      f.sockets.at(-1).close();
+      t.mock.timers.tick(delay - 1);
+      assert.equal(f.sockets.length, count);
+      t.mock.timers.tick(1);
+      assert.equal(f.sockets.length, count + 1);
+    }
+    f.sockets.at(-1).close();
+    t.mock.timers.tick(60000);
+    assert.equal(f.sockets.length, 8, "a missing session must not be retried forever");
+
+    f.view.reconnect();
+    assert.equal(f.sockets.length, 9);
+    assert.equal(f.sockets[8].url.searchParams.get("after"), "6");
+    f.sockets[8].close();
+    t.mock.timers.tick(1000);
+    assert.equal(f.sockets.length, 10, "an explicit reconnect gets a fresh retry budget");
+    f.sockets[9].close();
+    f.view.close();
+    t.mock.timers.tick(60000);
+    assert.equal(f.sockets.length, 10, "destroying the view cancels its pending retry");
+  } finally {
+    f.view.close();
+  }
+});
+
+test("a service downgraded to legacy does not inherit modern exit retries", (t) => {
+  const f = exitedModernStream(t);
+  try {
+    t.mock.timers.tick(1000);
+    const legacy = f.sockets[1];
+    legacy.open();
+    legacy.message({ type: "history" });
+    legacy.message(Buffer.from("done"));
+    legacy.close();
+    f.flush();
+    t.mock.timers.tick(60000);
+    assert.equal(f.sockets.length, 2);
+  } finally {
+    f.view.close();
+  }
+});
+
 test("a legacy closed terminal does not retry without a terminal-end control", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const f = fixture(t, () => false, () => true);
