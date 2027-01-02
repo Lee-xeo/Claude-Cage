@@ -1,5 +1,5 @@
 import { isWindows, isMac } from "./platform.mjs";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { FolderOpen, LoaderCircle, PencilLine, Plus, Trash2 } from "lucide-react";
 import { api, native, nativeAvailable } from "./api";
 import { SafetyMessage } from "./safety-message";
@@ -39,6 +39,14 @@ export function ProjectDialog({
   const [removed, setRemoved] = useState([]);
   const [directories, setDirectories] = useState(null);
   const [browsing, setBrowsing] = useState(false);
+  const directoryRequest = useRef(null);
+  useEffect(() => () => directoryRequest.current?.abort(), []);
+  const resetDirectoryPicker = () => {
+    directoryRequest.current?.abort();
+    directoryRequest.current = null;
+    setDirectories(null);
+    setBrowsing(false);
+  };
   const remote = isRemoteClient();
   const context = getClientContext();
   const canShare = remote && nativeAvailable() && context.connection?.manifest?.capabilities?.client_project_share === true;
@@ -91,6 +99,7 @@ export function ProjectDialog({
   const edit = (targetPath = path) => {
     const targetGroup = groups.find(group => group.workspace === targetPath);
     if (!targetGroup) return;
+    resetDirectoryPicker();
     setEditing(targetGroup.workspace); setName(targetGroup.name);
     setFolders(targetGroup.folders); setPath(""); setAdding(true); setError("");
   };
@@ -154,10 +163,21 @@ export function ProjectDialog({
     );
   }
   const browse = async (directory = path.trim()) => {
+    directoryRequest.current?.abort();
+    const controller = new AbortController();
+    directoryRequest.current = controller;
     setBrowsing(true); setError("");
-    try { setDirectories(await api(`/projects/directories?${new URLSearchParams({ path: directory })}`)); }
-    catch (e) { setError(e.message); }
-    finally { setBrowsing(false); }
+    try {
+      const next = await api(`/projects/directories?${new URLSearchParams({ path: directory })}`, undefined, "GET", {}, { signal: controller.signal });
+      if (!controller.signal.aborted) setDirectories(next);
+    }
+    catch (e) { if (!controller.signal.aborted) setError(e.message); }
+    finally {
+      if (directoryRequest.current === controller) {
+        directoryRequest.current = null;
+        setBrowsing(false);
+      }
+    }
   };
   const choose = async () => {
     if (remote) { await browse(); return; }
@@ -174,6 +194,7 @@ export function ProjectDialog({
     }
   };
   const add = () => {
+    resetDirectoryPicker();
     setAdding(true);
     setEditing(""); setName(""); setFolders([]);
     setPath("");
@@ -294,7 +315,7 @@ export function ProjectDialog({
           <button type="button" className="quiet-button project-picker-add" onClick={add} disabled={busy || Boolean(removeTarget) || !status.ready}><Plus size={16} />{remote ? tr("添加云端项目…") : tr("添加本机项目…")}</button>
         </>}
         {!sharing && adding && <>
-          {projects.length > 0 && !directEdit && <button type="button" className="quiet-button project-picker-add" disabled={busy} onClick={() => { setAdding(false); setEditing(""); setFolders([]); setPath(groups.find(group => group.folders.includes(status.workspace))?.workspace || projects[0]); setError(""); }}>{tr("返回已有项目")}</button>}
+          {projects.length > 0 && !directEdit && <button type="button" className="quiet-button project-picker-add" disabled={busy} onClick={() => { resetDirectoryPicker(); setAdding(false); setEditing(""); setFolders([]); setPath(groups.find(group => group.folders.includes(status.workspace))?.workspace || projects[0]); setError(""); }}>{tr("返回已有项目")}</button>}
           <label htmlFor="project-name">{tr("项目名称")}</label>
           <input id="project-name" autoFocus value={name} maxLength={100} onChange={event => setName(event.target.value)} placeholder={tr("例如：课程系统")} disabled={busy} />
           <label>{tr("源文件夹")}</label>
