@@ -178,16 +178,69 @@ internal sealed class MainWindow : Form
 
     private void SaveWindowPlacement()
     {
-        var bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        var bounds = isFullscreen ? savedFullscreenBounds : (WindowState == FormWindowState.Normal ? Bounds : RestoreBounds);
+        var maximized = isFullscreen ? savedFullscreenState == FormWindowState.Maximized : WindowState == FormWindowState.Maximized;
         if (bounds.Width <= 0 || bounds.Height <= 0) return;
         try
         {
             Directory.CreateDirectory(Backend.Root);
             File.WriteAllText(Path.Combine(Backend.Root, "window-placement.json"),
-                JsonSerializer.Serialize(new WindowPlacement(bounds.X, bounds.Y, bounds.Width, bounds.Height, DeviceDpi,
-                    WindowState == FormWindowState.Maximized)));
+                JsonSerializer.Serialize(new WindowPlacement(bounds.X, bounds.Y, bounds.Width, bounds.Height, DeviceDpi, maximized)));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
+    private bool isFullscreen;
+    private FormBorderStyle savedFullscreenBorder = FormBorderStyle.Sizable;
+    private FormWindowState savedFullscreenState = FormWindowState.Normal;
+    private Rectangle savedFullscreenBounds;
+    private bool savedMainMenuVisible;
+
+    private void PublishFullscreen()
+    {
+        var flag = isFullscreen ? "true" : "false";
+        Script($"window.cageWindowFullscreen={flag};window.dispatchEvent(new CustomEvent('cage-window-fullscreen',{{detail:{{fullscreen:{flag}}}}}));");
+    }
+
+    private void SetFullscreen(bool enabled)
+    {
+        if (enabled == isFullscreen) { PublishFullscreen(); return; }
+        if (enabled)
+        {
+            savedFullscreenBorder = FormBorderStyle;
+            savedFullscreenState = WindowState;
+            savedFullscreenBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            savedMainMenuVisible = MainMenuStrip?.Visible ?? false;
+            var screenBounds = Screen.FromHandle(Handle).Bounds;
+            SuspendLayout();
+            try
+            {
+                if (MainMenuStrip != null) MainMenuStrip.Visible = false;
+                WindowState = FormWindowState.Normal;
+                FormBorderStyle = FormBorderStyle.None;
+                Bounds = screenBounds;
+                isFullscreen = true;
+            }
+            finally { ResumeLayout(true); }
+        }
+        else
+        {
+            SuspendLayout();
+            try
+            {
+                isFullscreen = false;
+                FormBorderStyle = savedFullscreenBorder;
+                if (MainMenuStrip != null) MainMenuStrip.Visible = savedMainMenuVisible;
+                WindowState = FormWindowState.Normal;
+                if (savedFullscreenBounds.Width > 0 && savedFullscreenBounds.Height > 0)
+                    Bounds = savedFullscreenBounds;
+                if (savedFullscreenState == FormWindowState.Maximized)
+                    WindowState = FormWindowState.Maximized;
+            }
+            finally { ResumeLayout(true); }
+            ApplyWindowChrome();
+        }
+        PublishFullscreen();
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -850,6 +903,13 @@ internal sealed class MainWindow : Form
                     PublishVisibility();
                     result = true;
                     break;
+                case "setFullscreen":
+                {
+                    var want = request.TryGetProperty("enabled", out var flag) && flag.ValueKind == JsonValueKind.True;
+                    SetFullscreen(want);
+                    result = new { fullscreen = isFullscreen, pending = false };
+                    break;
+                }
                 case "openNotificationSettings":
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:notifications") { UseShellExecute = true });
                     result = true; break;

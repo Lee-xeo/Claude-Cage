@@ -4858,5 +4858,8 @@
   "宿主 GPU 加速（自动探测 VirGL / Venus）": "Accélération GPU de l’hôte (détection auto VirGL / Venus)",
   "设为默认账号": "Définir comme compte par défaut",
   "请先授权 Code，再设为默认账号": "Veuillez d’abord autoriser Code avant de définir ce compte par défaut",
-  "请先重新登录，再设为默认账号": "Veuillez d’abord vous reconnecter avant de définir ce compte par défaut"
+  "请先重新登录，再设为默认账号": "Veuillez d’abord vous reconnecter avant de définir ce compte par défaut",
+  "沉浸模式": "Mode immersif",
+  "进入沉浸模式": "Passer en mode immersif",
+  "退出沉浸模式": "Quitter le mode immersif"
 }

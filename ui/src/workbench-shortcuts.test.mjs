@@ -92,3 +92,19 @@ test("non-Latin shortcuts preserve terminal ownership and respect the active lay
   assert.equal(resolveWorkbenchShortcut(ctrl("Dead", {code:"KeyT"}), {isMac:false}), null);
   assert.equal(resolveWorkbenchShortcut(ctrl("е", {code:"KeyT", isComposing:true}), {isMac:false}), null);
 });
+
+test("F11 toggles immersive mode across desktop panes and terminals unless blocked by a modal", () => {
+  const f11 = (extra = {}) => ({ key: "F11", code: "F11", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, isComposing: false, ...extra });
+  assert.deepEqual(resolveWorkbenchShortcut(f11(), { isMac: false }), { type: "toggle-immersive" });
+  assert.deepEqual(resolveWorkbenchShortcut(f11(), { isMac: true }), { type: "toggle-immersive" });
+  assert.deepEqual(resolveWorkbenchShortcut(f11(), { isMac: false, inDesktopPane: true }), { type: "toggle-immersive" });
+  assert.deepEqual(resolveWorkbenchShortcut(f11(), { isMac: false, inTerminal: true }), { type: "toggle-immersive" });
+  assert.equal(resolveWorkbenchShortcut(f11({ ctrlKey: true }), { isMac: false }), null);
+  assert.equal(resolveWorkbenchShortcut(f11({ altKey: true }), { isMac: false }), null);
+  assert.equal(resolveWorkbenchShortcut(f11({ shiftKey: true }), { isMac: false }), null);
+  assert.equal(resolveWorkbenchShortcut(f11({ isComposing: true }), { isMac: false }), null);
+  assert.equal(resolveWorkbenchShortcut(f11(), { isMac: false, hasModal: true }), null);
+  assert.equal(resolveWorkbenchShortcut(f11(), { isMac: false, hasDialog: true }), null);
+  assert.equal(resolveWorkbenchShortcut(f11(), { isMac: false, inEnvironmentDialog: true }), null);
+  assert.equal(resolveWorkbenchShortcut(f11(), { isMac: false, inBrowserDialog: true }), null);
+});

@@ -336,6 +336,13 @@ static void display_scale_changed(GObject *object, GParamSpec *spec, gpointer da
     (void)object; (void)spec; (void)data;
     publish_display_scale();
 }
+static void publish_fullscreen(void) {
+    GdkWindow *window = app.window ? gtk_widget_get_window(app.window) : NULL;
+    gboolean full = window && (gdk_window_get_state(window) & GDK_WINDOW_STATE_FULLSCREEN) != 0;
+    script(full ?
+        "window.cageWindowFullscreen=true;window.dispatchEvent(new CustomEvent('cage-window-fullscreen',{detail:{fullscreen:true}}));" :
+        "window.cageWindowFullscreen=false;window.dispatchEvent(new CustomEvent('cage-window-fullscreen',{detail:{fullscreen:false}}));");
+}
 static void publish_visibility(void) {
     GdkWindow *window = gtk_widget_get_window(app.window);
     gboolean visible = gtk_widget_get_visible(app.window) && window &&
@@ -343,6 +350,7 @@ static void publish_visibility(void) {
     script(visible ?
         "window.cageWindowVisible=true;window.dispatchEvent(new Event('cage-window-visibility'));" :
         "window.cageWindowVisible=false;window.dispatchEvent(new Event('cage-window-visibility'));" );
+    publish_fullscreen();
     publish_focus();
 }
 static gboolean visibility_changed(GtkWidget *widget, GdkEvent *event, gpointer data) {
@@ -1485,6 +1493,20 @@ static gboolean bridge_received(WebKitUserContentManager *manager, JSCValue *val
             publish_visibility();
         }
         reply_json(reply, context, "true");
+    } else if (!strcmp(name, "setFullscreen")) {
+        JsonNode *enabled = request ? json_object_get_member(request, "enabled") : NULL;
+        gboolean want = enabled && JSON_NODE_HOLDS_VALUE(enabled) &&
+            json_node_get_value_type(enabled) == G_TYPE_BOOLEAN && json_node_get_boolean(enabled);
+        GdkWindow *gdk_win = app.window ? gtk_widget_get_window(app.window) : NULL;
+        gboolean is_full = gdk_win && (gdk_window_get_state(gdk_win) & GDK_WINDOW_STATE_FULLSCREEN) != 0;
+        gboolean pending = app.window != NULL && want != is_full;
+        if (pending) {
+            if (want) gtk_window_fullscreen(GTK_WINDOW(app.window));
+            else gtk_window_unfullscreen(GTK_WINDOW(app.window));
+        }
+        reply_json(reply, context, pending
+            ? (is_full ? "{\"fullscreen\":true,\"pending\":true}" : "{\"fullscreen\":false,\"pending\":true}")
+            : (is_full ? "{\"fullscreen\":true,\"pending\":false}" : "{\"fullscreen\":false,\"pending\":false}"));
     } else if (!strcmp(name, "refreshLanguage")) {
         const char *args[] = {app.backend, "interface-language", "--json", NULL};
         backend_arguments_limited(args, 4, 64 * 1024, language_refreshed, pending_reply(reply, context));

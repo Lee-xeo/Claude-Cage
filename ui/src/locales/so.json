@@ -4858,5 +4858,8 @@
   "宿主 GPU 加速（自动探测 VirGL / Venus）": "Dardargelinta GPU ee martigeliyaha (VirGL / Venus otomaatig ah)",
   "设为默认账号": "Ka dhig akoonka caadiga ah",
   "请先授权 Code，再设为默认账号": "Fadlan marka hore oggolow Code ka hor intaadan ka dhigin akoonka caadiga ah",
-  "请先重新登录，再设为默认账号": "Fadlan marka hore dib u soo gal ka hor intaadan ka dhigin akoonka caadiga ah"
+  "请先重新登录，再设为默认账号": "Fadlan marka hore dib u soo gal ka hor intaadan ka dhigin akoonka caadiga ah",
+  "沉浸模式": "Habka shaashadda buuxda",
+  "进入沉浸模式": "Gal habka shaashadda buuxda",
+  "退出沉浸模式": "Ka bax habka shaashadda buuxda"
 }
