@@ -57,6 +57,7 @@ export function SessionRow({ session, current, disabled, onSelect, onAction, det
         setOffset(start.offset);
       }}
       onPointerUp={event => finish(event)} onPointerCancel={event => finish(event, true)}
+      onLostPointerCapture={event => finish(event, true)}
       onClickCapture={event => {
         if (!suppressClick.current) return;
         suppressClick.current = false;
