@@ -3,6 +3,8 @@
   "在 T3 Code、Orca 等本机应用中使用 Cage 里的 Claude Code。": "Ku isticmaal Claude Code ee Cage abka maxalliga ah sida T3 Code iyo Orca.",
   "允许第三方应用调用 Claude Code": "U oggolow abka kale inay furaan Claude Code",
   "任务会自动共享当前项目并写回修改。请将未共享的附件放进项目。": "Hawluhu si toos ah ayay u wadaagaan mashruuca hadda oo u kaydiyaan isbeddellada. Lifaaqyada aan la wadaagin geli mashruuca.",
+  "允许使用本机 MCP 工具": "Oggolow qalabka MCP ee kombiyuutarkan",
+  "新启动的 Claude Code 可使用应用为当前会话授权的工具，例如读取 T3 引用的会话。关闭后立即停止转发。": "Marka dib loo bilaabo, Claude Code wuxuu isticmaali karaa qalabka uu abku u oggolaaday fadhigan, sida akhrinta wada sheekaysiga lagu xusay T3. Gudbintu isla markiiba way joogsataa markaad damiso.",
   "接入路径": "Waddada barnaamijka",
   "请为第三方应用设置以下环境变量，否则会连接默认环境。": "U deji doorsoomahan deegaanka abka kale, haddii kale waxa uu ku xirmayaa deegaanka caadiga ah.",
   "复制接入路径": "Nuqul ka qaad waddada",

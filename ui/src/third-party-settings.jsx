@@ -26,12 +26,13 @@ export function ThirdPartySettings({ accounts }) {
     return () => clearTimeout(timer);
   }, [copied]);
 
-  async function save(enabled, account) {
+  async function save(changes) {
     if (saving) return;
     setSaving(true);
     setError("");
     try {
-      setSettings(await api("/third-party", { enabled, account }));
+      const { enabled, account, local_mcp = false } = settings;
+      setSettings(await api("/third-party", { enabled, account, local_mcp, ...changes }));
     } catch (e) {
       setError(e.message);
     } finally {
@@ -64,7 +65,7 @@ export function ThirdPartySettings({ accounts }) {
         </span>
         <input type="checkbox" role="switch" aria-label={tr("允许第三方应用调用 Claude Code")}
           checked={settings.enabled} aria-disabled={saving}
-          onChange={e => save(e.target.checked, settings.account)} />
+          onChange={e => save({ enabled: e.target.checked })} />
       </label>
       {settings.enabled && <div className="settings-row">
         <div className="settings-row-copy">
@@ -86,13 +87,22 @@ export function ThirdPartySettings({ accounts }) {
         </div>
         <div className="settings-row-control settings-row-control--wide">
           <InlineSelect aria-label={tr("新会话账号")} value={settings.account} aria-disabled={saving}
-            onValueChange={id => save(settings.enabled, id)}>
+            onValueChange={id => save({ account: id })}>
             <option value="">{tr("跟随 Cage 默认设置")}</option>
             {missing && <option value={settings.account} disabled>{tr("所选账号不可用")}</option>}
             {choices.map(a => <option key={a.id} value={a.id}>{accountCaption(a, hidden, tr)}</option>)}
           </InlineSelect>
         </div>
       </div>}
+      {settings.enabled && <label className="settings-row settings-switch-row">
+        <span className="settings-row-copy">
+          <strong>{tr("允许使用本机 MCP 工具")}</strong>
+          <small>{tr("新启动的 Claude Code 可使用应用为当前会话授权的工具，例如读取 T3 引用的会话。关闭后立即停止转发。")}</small>
+        </span>
+        <input type="checkbox" role="switch" aria-label={tr("允许使用本机 MCP 工具")}
+          checked={Boolean(settings.local_mcp)} aria-disabled={saving}
+          onChange={e => save({ local_mcp: e.target.checked })} />
+      </label>}
     </div>}
     {error && <p className="error-message" role="alert">{error}</p>}
     {settings?.enabled && <>

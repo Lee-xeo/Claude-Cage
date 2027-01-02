@@ -22,7 +22,7 @@ func TestThirdPartyDesktopControl(t *testing.T) {
 	if err := os.WriteFile(path, []byte("fixture"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	check := func(body string, enabled bool) {
+	check := func(body string, enabled, localMCP bool) {
 		t.Helper()
 		method := "GET"
 		if body != "" {
@@ -30,24 +30,27 @@ func TestThirdPartyDesktopControl(t *testing.T) {
 		}
 		w := desktopRequestForTest(s, method, "/api/third-party", []byte(body))
 		var got struct {
-			Enabled bool
-			Path    string
+			LocalMCP bool `json:"local_mcp"`
+			Enabled  bool
+			Path     string
 		}
-		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Enabled != enabled || got.Path != path {
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Enabled != enabled || got.LocalMCP != localMCP || got.Path != path {
 			t.Fatalf("settings %d %s", w.Code, w.Body.String())
 		}
 	}
-	check("", false)
-	if w := request(s, "POST", "/api/third-party", s.origin, `{"enabled":true}`, true); w.Code != 403 {
+	check("", false, false)
+	if w := request(s, "POST", "/api/third-party", s.origin, `{"enabled":true,"local_mcp":true}`, true); w.Code != 403 {
 		t.Fatalf("non-desktop write: %d", w.Code)
 	}
-	check(`{"enabled":true}`, true)
-	check("", true)
+	check(`{"enabled":true}`, true, false)
+	check("", true, false)
+	check(`{"enabled":true,"local_mcp":true}`, true, true)
+	check("", true, true)
 	if w := desktopRequestForTest(s, "POST", "/api/third-party", []byte(`{"enabled":true,"account":"000000000000000000000000"}`)); w.Code == 200 {
 		t.Fatal("unknown account accepted")
 	}
-	check(`{"enabled":false}`, false)
-	check("", false)
+	check(`{"enabled":false}`, false, false)
+	check("", false, false)
 }
 
 func TestThirdPartyProjectBoundaries(t *testing.T) {

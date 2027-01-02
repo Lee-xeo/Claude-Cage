@@ -3,6 +3,8 @@
   "在 T3 Code、Orca 等本机应用中使用 Cage 里的 Claude Code。": "Utilisez Claude Code de Cage dans T3 Code, Orca et d’autres applications locales.",
   "允许第三方应用调用 Claude Code": "Autoriser les applications tierces à utiliser Claude Code",
   "任务会自动共享当前项目并写回修改。请将未共享的附件放进项目。": "Le projet actif est partagé automatiquement et les modifications y sont enregistrées. Placez les pièces jointes non partagées dans le projet.",
+  "允许使用本机 MCP 工具": "Autoriser les outils MCP locaux",
+  "新启动的 Claude Code 可使用应用为当前会话授权的工具，例如读取 T3 引用的会话。关闭后立即停止转发。": "Au prochain démarrage, Claude Code pourra utiliser les outils autorisés par l’application pour cette session, par exemple pour lire une conversation citée dans T3. La désactivation coupe immédiatement le transfert.",
   "接入路径": "Chemin de l’exécutable",
   "请为第三方应用设置以下环境变量，否则会连接默认环境。": "Définissez cette variable pour l’application tierce. Sinon, elle se connectera à l’environnement par défaut.",
   "复制接入路径": "Copier le chemin",

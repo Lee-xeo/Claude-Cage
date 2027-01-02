@@ -14,8 +14,9 @@ import (
 // The local launcher has its own opt-in. It cannot be switched on by
 // importing a project or by saving a remote workbench's general settings.
 type thirdPartySettings struct {
-	Enabled bool   `json:"enabled"`
-	Account string `json:"account"`
+	LocalMCP bool   `json:"local_mcp"`
+	Enabled  bool   `json:"enabled"`
+	Account  string `json:"account"`
 }
 
 func thirdPartyFile(profile string) string {
@@ -66,9 +67,21 @@ func (s *Server) thirdParty(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		// Serialize revocation with hostCLIStart's settings check and publication.
+		s.op.Lock()
+		defer s.op.Unlock()
 		if err := writePrivate(thirdPartyFile(s.profile), input); err != nil {
 			requestError(w, err)
 			return
+		}
+		if !input.Enabled || !input.LocalMCP {
+			s.mu.Lock()
+			for use := range s.hostCLIUses {
+				if use.mcp != nil {
+					use.mcp.revoke()
+				}
+			}
+			s.mu.Unlock()
 		}
 	}
 	settings, err := readThirdParty(s.profile)
