@@ -40,6 +40,11 @@ func mobileTestSSH(t *testing.T, s *Server, home string, env []string) {
 
 func mobileTestSSHRewrite(t *testing.T, s *Server, home string, env []string, rewrite func(string) string) {
 	t.Helper()
+	testSSHSession(t, s, home, env, rewrite, func(_ *ssh.ServerConn, requests <-chan *ssh.Request) { ssh.DiscardRequests(requests) })
+}
+
+func testSSHSession(t *testing.T, s *Server, home string, env []string, rewrite func(string) string, handle func(*ssh.ServerConn, <-chan *ssh.Request)) {
+	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -106,7 +111,7 @@ func mobileTestSSHRewrite(t *testing.T, s *Server, home string, env []string, re
 					return
 				}
 				defer server.Close()
-				go ssh.DiscardRequests(requests)
+				go handle(server, requests)
 				for target := range channels {
 					if target.ChannelType() != "session" {
 						_ = target.Reject(ssh.UnknownChannelType, "session required")

@@ -34,9 +34,11 @@ try {
   };
   await open();
   const toggle = role("switch", "允许第三方应用调用 Claude Code");
+  const mcp = role("switch", "允许使用本机 MCP 工具");
   const select = role("combobox", "新会话账号");
   const copy = role("button", "复制接入路径");
   assert.equal(await toggle.isChecked(), false);
+  assert.equal(await mcp.count(), 0);
   await toggle.click();
   await copy.waitFor();
   await toggle.press("Tab");
@@ -50,6 +52,10 @@ try {
   await copy.click();
   await role("button", "已复制").waitFor();
   assert.equal(clipboard, stored.path);
+  assert.equal(await mcp.isChecked(), false);
+  await mcp.press("Space");
+  await page.locator(".third-party-settings[aria-busy=false]").waitFor();
+  assert.equal(stored.local_mcp, true);
 
   const guide = role("heading", "将接入路径粘贴到以下位置");
   const rect = await guide.boundingBox();
@@ -64,13 +70,20 @@ try {
   await select.press("Enter");
   await select.filter({ hasText: "工作账号" }).waitFor();
   assert.equal(stored.account, account.id);
+  assert.equal(stored.local_mcp, true);
 
   await page.reload();
   await open();
   await select.filter({ hasText: "工作账号" }).waitFor();
+  assert.equal(await mcp.isChecked(), true);
   rejectNext = true;
-  await toggle.click();
+  await mcp.click();
   await page.getByRole("alert").waitFor();
+  assert.equal(await mcp.isChecked(), true);
+  await mcp.click();
+  await page.getByRole("alert").waitFor({ state: "hidden" });
+  assert.equal(stored.local_mcp, false);
+  assert.equal(stored.account, account.id);
   assert.equal(await toggle.isChecked(), true);
   await toggle.click();
   await select.waitFor({ state: "hidden" });

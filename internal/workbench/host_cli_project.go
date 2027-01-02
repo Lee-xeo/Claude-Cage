@@ -16,6 +16,7 @@ import (
 // A process holds additional mounts until it exits, including a detached PTY.
 // The current project itself is an ordinary persistent workbench project.
 type hostCLIUse struct {
+	mcp         *thirdPartyMCP
 	shell       *terminalSession
 	display     string
 	account     string
@@ -79,6 +80,9 @@ func (s *Server) registerCLIUse(use *hostCLIUse) {
 // Caller holds op. A temporary mount may have been made persistent, or acquired
 // by another process, after this command started.
 func (s *Server) releaseCLIUse(use *hostCLIUse) {
+	if use.mcp != nil {
+		use.mcp.close()
+	}
 	s.mu.Lock()
 	delete(s.hostCLIUses, use)
 	var unused []string

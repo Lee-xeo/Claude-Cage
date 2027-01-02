@@ -3,6 +3,7 @@
 package workbench
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -28,6 +30,7 @@ import (
 	"github.com/creack/pty"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
 )
@@ -848,5 +851,159 @@ func TestHostCLIDebianPassiveProject(t *testing.T) {
 	}
 	if got, err := s.projectPaths(); err != nil || !reflect.DeepEqual(got, []string{project}) {
 		t.Fatalf("project grant: %v %v", got, err)
+	}
+}
+
+func TestThirdPartyMCPStream(t *testing.T) {
+	s := agentTestController(t)
+	s.ready = true
+	s.claudeAccounts.probe = func(context.Context, string) (claudeGuestSnapshot, error) {
+		return claudeGuestSnapshot{LoggedIn: true, Email: "qa@example.test"}, nil
+	}
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.projectShares = map[string]*projectShare{project: {}}
+	type forward struct {
+		Address string
+		Port    uint32
+	}
+	type link struct {
+		server *ssh.ServerConn
+		bind   forward
+	}
+	links := make(chan link, 3)
+	testSSHSession(t, s, project, []string{"HOME=" + project, "PATH=/usr/bin:/bin"}, func(script string) string {
+		return strings.Replace(script, "exec claude ", "exec /bin/cat # ", 1)
+	}, func(server *ssh.ServerConn, requests <-chan *ssh.Request) {
+		for req := range requests {
+			var bind forward
+			ok := req.Type == "tcpip-forward" && ssh.Unmarshal(req.Payload, &bind) == nil && bind.Address == "127.0.0.1" && bind.Port != 0
+			if ok {
+				links <- link{server, bind}
+			}
+			_ = req.Reply(ok, nil)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	client, err := desktopclient.AgentConnect(ctx, s.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp" && r.Header.Get("Authorization") == "Bearer original" {
+			io.WriteString(w, "authorized")
+		}
+	}))
+	defer upstream.Close()
+	control := fmt.Sprintf(`{"type":"control_request","request_id":"1","request":{"subtype":"mcp_set_servers","servers":{"t3-code":{"type":"http","url":"%s/mcp","headers":{"Authorization":"Bearer original"}}}}}`, upstream.URL)
+	user := `{"type":"user","message":"` + strings.Repeat("x", 300000) + `"}` + "\n"
+	run := func(enabled bool, action string) string {
+		t.Helper()
+		if err := os.WriteFile(thirdPartyFile(s.profile), fmt.Appendf(nil, `{"enabled":true,"local_mcp":%t}`, enabled), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, stderr bytes.Buffer
+		request := hostCLIRequest{Action: action, Directory: project, Args: []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json"}}
+		code, err := hostCLIMessages(s.profile).cliExchange(ctx, client, request, strings.NewReader(user+control+"\n"), &out, &stderr, nil)
+		if err != nil || code != 0 || !strings.HasPrefix(out.String(), user) {
+			t.Fatalf("pipe code=%d err=%v stderr=%s output length=%d", code, err, stderr.String(), out.Len())
+		}
+		return strings.TrimPrefix(out.String(), user)
+	}
+	if run(false, ThirdPartyAction) != control+"\n" || run(true, "run") != control+"\n" {
+		t.Fatal("changed unrelated input")
+	}
+	if len(links) != 0 {
+		t.Fatal("unrelated launch opened a forward")
+	}
+	if err := writePrivate(thirdPartyFile(s.profile), thirdPartySettings{Enabled: true, LocalMCP: true}); err != nil {
+		t.Fatal(err)
+	}
+	in, feed := io.Pipe()
+	out, echo := io.Pipe()
+	defer out.Close()
+	defer feed.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer echo.Close()
+		req := hostCLIRequest{Action: ThirdPartyAction, Directory: project, Args: []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json"}}
+		_, _ = hostCLIMessages(s.profile).cliExchange(ctx, client, req, in, echo, io.Discard, nil)
+	}()
+	// Drain stdout concurrently with input, as an SDK must when the
+	// response is larger than the pipe. Split the registration across reads.
+	go func() {
+		_, _ = io.WriteString(feed, user+control[:40])
+		_, _ = io.WriteString(feed, control[40:]+"\n")
+	}()
+	reader := bufio.NewReader(out)
+	if first, err := reader.ReadString('\n'); err != nil || first != user {
+		t.Fatal("large message corrupted")
+	}
+	got, err := reader.ReadString('\n')
+	if err != nil || !json.Valid([]byte(got)) || strings.Contains(got, "original") || strings.Contains(got, upstream.URL) {
+		t.Fatal("host credential or address reached Claude")
+	}
+	var msg struct {
+		Request struct {
+			Servers map[string]struct {
+				URL     string
+				Headers map[string]string
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(got), &msg); err != nil {
+		t.Fatal(err)
+	}
+	tool := msg.Request.Servers["t3-code"]
+	if len(links) != 1 {
+		t.Fatal("expected a single reverse forward")
+	}
+	l := <-links
+	// Open the same channel sshd would open on a guest connection. Dialling
+	// the rewritten URL directly would skip SSH on this single-machine fixture.
+	payload := append(ssh.Marshal(l.bind), ssh.Marshal(forward{"127.0.0.1", 40000})...)
+	ch, requests, err := l.server.OpenChannel("forwarded-tcpip", payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch.Close()
+	go ssh.DiscardRequests(requests)
+	req, err := http.NewRequest("GET", tool.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", tool.Headers["Authorization"])
+	req.Close = true
+	if err = req.Write(ch); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(ch), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || string(body) != "authorized" {
+		t.Fatalf("SSH forward failed: %d %v", resp.StatusCode, err)
+	}
+	ch.Close()
+	cancel()
+	<-done
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", req.URL.Host, time.Second)
+		if err != nil {
+			break
+		}
+		conn.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("disconnected launcher left its forward open")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

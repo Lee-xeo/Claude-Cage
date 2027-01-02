@@ -87,6 +87,7 @@ type hostCLIOutput struct {
 type hostCLIPipeOutput struct {
 	conn   *hostCLIConn
 	buffer bytes.Buffer
+	ack    chan struct{}
 }
 
 func (w *hostCLIPipeOutput) Write(data []byte) (int, error) {
@@ -96,6 +97,14 @@ func (w *hostCLIPipeOutput) Write(data []byte) (int, error) {
 		switch b[0] {
 		case 'A':
 			w.buffer.Next(1)
+			if w.ack != nil {
+				select {
+				case w.ack <- struct{}{}:
+					continue
+				default:
+					return 0, errors.New("重复的终端输入确认")
+				}
+			}
 			if err := w.conn.event(hostCLIEvent{Type: "input-ack"}); err != nil {
 				return 0, err
 			}
@@ -254,6 +263,7 @@ func (s *Server) hostCLIHistoryAccount(ctx context.Context, args []string, proje
 }
 
 type hostCLIProcess struct {
+	ack     chan struct{}
 	session *terminalSession
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
@@ -319,6 +329,7 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 	var account claudeSelection
 	var err error
 	explicit := in.Action == "run-by-name" || in.Account != ""
+	localMCP := false
 	if in.Action == ThirdPartyAction {
 		// Recheck at launch: the user can disable access while
 		// the environment boots. Never trust an account from the caller.
@@ -326,6 +337,8 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 		if err != nil {
 			return nil, err
 		}
+		input, _ := cliOption(in.Args, "--input-format")
+		localMCP = settings.LocalMCP && !in.TTY && input == "stream-json"
 		if command, verb := cliWords(in.Args); command == "auth" && verb != "status" || command == "setup-token" {
 			return nil, errors.New("请在 Cage 中管理 Claude 登录")
 		}
@@ -451,6 +464,13 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 		}
 	}
 	p := &hostCLIProcess{use: use}
+	if localMCP && !global {
+		use.mcp, err = startThirdPartyMCP()
+		if err != nil {
+			return nil, err
+		}
+		p.ack = make(chan struct{}, 1)
+	}
 	run := s.lifetimeContext()
 	flag := "-tt"
 	if !in.TTY {
@@ -460,7 +480,12 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 	s.registerCLIUse(use)
 	// Check the account epoch atomically with publication. No server or
 	// account-scheduler mutex is acquired while holding the account mutex.
-	p.cmd = s.sshCommand(run, flag, s.sshTarget(), "--", script)
+	if use.mcp != nil {
+		forward := use.mcp.addr + ":" + use.mcp.addr
+		p.cmd = s.sshCommandWithForwarding(run, "-o", "ExitOnForwardFailure=yes", "-R", forward, flag, s.sshTarget(), "--", script)
+	} else {
+		p.cmd = s.sshCommand(run, flag, s.sshTarget(), "--", script)
+	}
 	s.account.mu.Lock()
 	if !s.mobileAuthorized(ctx) {
 		err = errMobileLocked
@@ -472,7 +497,7 @@ func (s *Server) hostCLIStart(ctx context.Context, c *hostCLIConn, in hostCLIReq
 		p.session, err = s.terminals.startReplacing(terminalRequest{hostInput: true, dismissOnExit: s.autoDismissHostTerminals}, p.cmd, project, "claude", account,
 			func(*terminalSession) { s.releaseCLIProcess(use) }, func() (terminalPTY, error) { return startTerminal(p.cmd, cols, rows) })
 	} else {
-		p.cmd.Stdout = &hostCLIPipeOutput{conn: c}
+		p.cmd.Stdout = &hostCLIPipeOutput{conn: c, ack: p.ack}
 		p.cmd.Stderr = hostCLIOutput{c, 'e'}
 		p.stdin, err = p.cmd.StdinPipe()
 		if err == nil {
@@ -519,6 +544,11 @@ func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIReque
 	}
 	cmd, stdin, use := p.cmd, p.stdin, p.use
 	defer s.releaseCLIProcess(use)
+	if use.mcp != nil {
+		// Stop active HTTP requests on disconnect even if command
+		// cleanup has to wait for a concurrent workspace operation.
+		context.AfterFunc(ctx, use.mcp.revoke)
+	}
 	defer use.cancel()
 	defer stdin.Close()
 	if _, err = io.WriteString(stdin, "{\"binary\":true}\n"); err == nil {
@@ -534,13 +564,18 @@ func (s *Server) hostCLIRun(ctx context.Context, c *hostCLIConn, in hostCLIReque
 	readerDone, writerDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for data := range input {
+		write := func(data []byte) error {
 			frame := binary.BigEndian.AppendUint32(nil, uint32(len(data)))
 			frame = append(frame, data...)
-			if _, err := stdin.Write(frame); err != nil {
-				return
-			}
-			if data == nil {
+			_, err := stdin.Write(frame)
+			return err
+		}
+		if use.mcp != nil {
+			use.mcp.pipe(ctx, c, input, p.ack, write)
+			return
+		}
+		for data := range input {
+			if write(data) != nil || data == nil {
 				return
 			}
 		}
