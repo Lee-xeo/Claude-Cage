@@ -121,6 +121,26 @@ prepare_qemu_source() {
     rm -rf "${parent:?}/$name" && mv "$stage/$name" "$parent/$name" && rm -rf "$stage"
 }
 
+# Extract private build dependencies in a staging directory. A directory left
+# by an interrupted extraction is not a complete source cache.
+prepare_dependency_source() {
+    local archive=$1 parent=$2 name=$3 required=$4 digest stage
+    digest=$(shasum -a 256 "$archive" | cut -d' ' -f1) || return 1
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+    if [[ -f $parent/$name/.cage-source-ready && $(<"$parent/$name/.cage-source-ready") == "$digest" &&
+        -f $parent/$name/$required ]]; then
+        return 0
+    fi
+    mkdir -p "$parent" || return 1
+    stage=$(mktemp -d "$parent/.$name.XXXXXX") || return 1
+    if ! tar -xf "$archive" -C "$stage" || [[ ! -f $stage/$name/$required ]] ||
+        ! printf '%s\n' "$digest" > "$stage/$name/.cage-source-ready"; then
+        rm -rf "$stage"
+        return 1
+    fi
+    rm -rf "${parent:?}/$name" && mv "$stage/$name" "$parent/$name" && rm -rf "$stage"
+}
+
 # The bundled shared PCRE2 failed to load an internal symbol during qemu-img
 # startup on Intel macOS (#1673). Link the pinned archive into private GLib.
 PCRE2_VERSION=10.47
@@ -198,7 +218,7 @@ fi
 ffi_pc=$(pkg-config --variable=pcfiledir libffi)/libffi.pc
 sed "s#^homebrew_sdkroot=.*#homebrew_sdkroot=$sdk#" "$ffi_pc" > "$cache/pkgconfig/libffi.pc"
 export PKG_CONFIG_PATH="$cache/pkgconfig:${PKG_CONFIG_PATH:-}"
-if [[ ! -d $cache/source/pcre2-$PCRE2_VERSION ]]; then tar -xf "$cache/downloads/pcre2-$PCRE2_VERSION.tar.bz2" -C "$cache/source"; fi
+prepare_dependency_source "$cache/downloads/pcre2-$PCRE2_VERSION.tar.bz2" "$cache/source" "pcre2-$PCRE2_VERSION" configure
 pcre2_identity=$(pcre2_build_identity)
 reset_stale_pcre2 "$cache" "$pcre2_identity"
 if [[ ! -f $cache/dependencies/.cage-pcre2 ]]; then
@@ -213,7 +233,7 @@ if [[ ! -f $cache/dependencies/.cage-pcre2 ]]; then
     printf '%s\n' "$pcre2_identity" > "$cache/dependencies/.cage-pcre2"
 fi
 export PKG_CONFIG_PATH="$cache/dependencies/lib/pkgconfig:$PKG_CONFIG_PATH"
-if [[ ! -d $cache/source/glib-2.88.3 ]]; then tar -xf "$cache/downloads/glib-2.88.3-source.tar.xz" -C "$cache/source"; fi
+prepare_dependency_source "$cache/downloads/glib-2.88.3-source.tar.xz" "$cache/source" glib-2.88.3 meson.build
 glib_identity="$sdk $pcre2_identity"
 if [[ ! -f $cache/glib-build/.cage-sdk || $(<"$cache/glib-build/.cage-sdk") != "$glib_identity" ]]; then
     setup=(meson setup)

@@ -677,3 +677,32 @@ esac
   assert.equal(await readFile(archive, "utf8"), "source");
   assert.deepEqual((await readFile(requests, "utf8")).trim().split("\n"), [url, url.replace("ftpmirror.", "ftp."), url, url.replace("ftpmirror.", "ftp.")]);
 });
+
+test("private dependency source extraction recovers interrupted caches and retains complete sources after a failed extraction", { skip: process.platform === "win32" }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "cage-dependency-extraction-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const command = [
+    "set -euo pipefail",
+    'source "$1"',
+    'fixture="$2"',
+    'mkdir -p "$fixture/downloads" "$fixture/source"',
+    'for target in "pcre2-$PCRE2_VERSION:configure" "glib-2.88.3:meson.build"; do',
+    '  name="${target%:*}"; required="${target#*:}"',
+    '  mkdir -p "$fixture/complete/$name" "$fixture/source/$name"',
+    '  printf build-ready > "$fixture/complete/$name/$required"',
+    '  printf partial > "$fixture/source/$name/partial"',
+    '  tar -cf "$fixture/downloads/$name.tar" -C "$fixture/complete" "$name"',
+    '  prepare_dependency_source "$fixture/downloads/$name.tar" "$fixture/source" "$name" "$required"',
+    '  [[ $(cat "$fixture/source/$name/$required") == build-ready && ! -e "$fixture/source/$name/partial" ]]',
+    '  [[ -s "$fixture/source/$name/.cage-source-ready" ]]',
+    '  printf unchanged > "$fixture/source/$name/keep"',
+    '  prepare_dependency_source "$fixture/downloads/$name.tar" "$fixture/source" "$name" "$required"',
+    '  [[ -f "$fixture/source/$name/keep" ]]',
+    '  printf bad > "$fixture/downloads/$name.bad"',
+    '  if prepare_dependency_source "$fixture/downloads/$name.bad" "$fixture/source" "$name" "$required"; then exit 9; fi',
+    '  [[ -f "$fixture/source/$name/$required" && -f "$fixture/source/$name/keep" ]]',
+    'done',
+  ].join("\n");
+  const result = spawnSync(bashPath, ["-c", command, "source-extraction", runtimeScript, root], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+});
