@@ -4858,5 +4858,15 @@
   "宿主 GPU 加速（自动探测 VirGL / Venus）": "Dardargelinta GPU ee martigeliyaha (VirGL / Venus otomaatig ah)",
   "设为默认账号": "Ka dhig akoonka caadiga ah",
   "请先授权 Code，再设为默认账号": "Fadlan marka hore oggolow Code ka hor intaadan ka dhigin akoonka caadiga ah",
-  "请先重新登录，再设为默认账号": "Fadlan marka hore dib u soo gal ka hor intaadan ka dhigin akoonka caadiga ah"
+  "请先重新登录，再设为默认账号": "Fadlan marka hore dib u soo gal ka hor intaadan ka dhigin akoonka caadiga ah",
+  "发行版更新（仅正式版）": "Cusboonaysiinta noocyada (kaliya kuwa rasmiga ah)",
+  "已是最新正式版": "Waxaad haysataa nooca rasmiga ah ee ugu dambeeyay",
+  "更新接口受限，本次仅核对官方正式版，不含预发行版": "API-ga cusboonaysiinta waa la xaddiday; hubintan waxay eegaysaa kaliya noocyada rasmiga ah iyadoo aan ku jirin pre-release.",
+  "预发布更新通道不使用稳定版备用源": "Kanaalka cusboonaysiinta pre-release ma isticmaalo isha kaydka ee nooca rasmiga ah",
+  "稳定版备用源返回了无效版本号": "Isha kaydka ee nooca rasmiga ah waxay soo celisay lambarka nooca oo aan sax ahayn",
+  "稳定版跳转缺少目标地址": "Dib-u-jihaynta nooca rasmiga ah waxaa ka maqan cinwaanka bartilmaameedka",
+  "稳定版跳转目标不属于 Cage 的受信发布源": "Bartilmaameedka dib-u-jihaynta nooca rasmiga ah kama tirsana ilaha la aamini karo ee Cage",
+  "稳定版跳转未指向本仓库官方正式版本页": "Dib-u-jihaynta nooca rasmiga ah ma tilmaamayso bogga rasmiga ah ee sii-daynta kaydkan",
+  "无法可靠确认发行包大小": "Lama xaqiijin karin cabbirka xirmada sii-daynta si la isku halayn karo",
+  "更新检查已取消": "Hubinta cusboonaysiinta waa la joojiyay"
 }

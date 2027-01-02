@@ -4858,5 +4858,15 @@
   "宿主 GPU 加速（自动探测 VirGL / Venus）": "Accélération GPU de l’hôte (détection auto VirGL / Venus)",
   "设为默认账号": "Définir comme compte par défaut",
   "请先授权 Code，再设为默认账号": "Veuillez d’abord autoriser Code avant de définir ce compte par défaut",
-  "请先重新登录，再设为默认账号": "Veuillez d’abord vous reconnecter avant de définir ce compte par défaut"
+  "请先重新登录，再设为默认账号": "Veuillez d’abord vous reconnecter avant de définir ce compte par défaut",
+  "发行版更新（仅正式版）": "Mises à jour des versions (stables uniquement)",
+  "已是最新正式版": "Vous disposez de la dernière version stable",
+  "更新接口受限，本次仅核对官方正式版，不含预发行版": "L'API de mise à jour est limitée ; cette vérification ne porte que sur les versions stables officielles, hors préversions.",
+  "预发布更新通道不使用稳定版备用源": "Le canal des préversions n'utilise pas la source de secours des versions stables",
+  "稳定版备用源返回了无效版本号": "La source de secours des versions stables a renvoyé un numéro de version non valide",
+  "稳定版跳转缺少目标地址": "La redirection de la version stable ne contient pas d'adresse de destination",
+  "稳定版跳转目标不属于 Cage 的受信发布源": "La cible de redirection de la version stable n'appartient pas aux sources de confiance de Cage",
+  "稳定版跳转未指向本仓库官方正式版本页": "La redirection de la version stable ne pointe pas vers la page officielle d'une version stable de ce dépôt",
+  "无法可靠确认发行包大小": "Impossible de confirmer de manière fiable la taille du paquet de version",
+  "更新检查已取消": "La vérification des mises à jour a été annulée"
 }
