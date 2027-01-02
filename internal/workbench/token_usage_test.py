@@ -130,6 +130,10 @@ class UsageTests(unittest.TestCase):
             partial = self.collect()
             self.assertTrue(partial["pending"])
             self.assertEqual(sum(day["requests"] for day in partial["days"]), 1)
+            blocked.chmod(0o700)
+            partial_noexec = self.collect()
+            self.assertTrue(partial_noexec["pending"])
+            self.assertEqual(sum(day["requests"] for day in partial_noexec["days"]), 2)
         finally:
             blocked.chmod(0o700)
             non_searchable.chmod(0o700)
@@ -190,7 +194,7 @@ class UsageTests(unittest.TestCase):
         self.write([self.row("readable")])
         path_cls = type(self.home)
         real_iterdir = path_cls.iterdir
-        real_is_symlink = path_cls.is_symlink
+        real_lstat = path_cls.lstat
 
         def failing_iterdir(path):
             if path == blocked:
@@ -199,13 +203,13 @@ class UsageTests(unittest.TestCase):
                 raise FileNotFoundError("removed during scan")
             return real_iterdir(path)
 
-        def failing_is_symlink(path):
+        def failing_lstat(path):
             if path == locked_session / "subagents":
                 raise PermissionError("parent not traversable")
-            return real_is_symlink(path)
+            return real_lstat(path)
 
         with patch.object(path_cls, "iterdir", failing_iterdir), \
-                patch.object(path_cls, "is_symlink", failing_is_symlink):
+                patch.object(path_cls, "lstat", failing_lstat):
             partial = self.collect()
         self.assertTrue(partial["pending"])
         self.assertEqual(sum(day["requests"] for day in partial["days"]), 1)

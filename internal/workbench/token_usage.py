@@ -59,14 +59,19 @@ def private_directory(path):
 
 
 def ordinary_directory(path, unreadable=None):
-    # Check non-link before following anything, and treat permission or I/O
-    # failures on a history boundary as a partial scan so siblings survive.
+    # Inspect with lstat directly: Python 3.14+ pathlib is_symlink/is_dir
+    # swallow PermissionError as False, which would hide unreadable boundaries.
     try:
-        return ordinary(path) and path.is_dir()
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
     except OSError:
         if unreadable is not None:
             unreadable()
         return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    return not (hasattr(path, "is_junction") and path.is_junction())
 
 
 def directory_entries(path, unreadable=None):
@@ -102,11 +107,15 @@ def recovery_resolver():
 
 def transcript_source(home, path, unreadable=None):
     try:
-        if ordinary(path):
-            return path if path.is_file() else None
-        if os.name == "posix" and path.is_symlink():
-            resolve = recovery_resolver()
-            return resolve(home, path) if resolve else None
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            if os.name == "posix":
+                resolve = recovery_resolver()
+                return resolve(home, path) if resolve else None
+            return None
+        if hasattr(path, "is_junction") and path.is_junction():
+            return None
+        return path if stat.S_ISREG(info.st_mode) else None
     except OSError:
         if unreadable is not None:
             unreadable()
