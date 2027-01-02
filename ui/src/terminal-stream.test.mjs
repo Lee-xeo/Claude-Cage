@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { openTerminalStream } from "./terminal-stream.mjs";
 
-function fixture(t, pendingControl = () => false) {
+function fixture(t, pendingControl = () => false, ended = () => false) {
   const sockets = [],
     written = [],
     pending = [],
@@ -52,7 +52,7 @@ function fixture(t, pendingControl = () => false) {
     },
     control() {},
     connection() {},
-    ended: () => false,
+    ended,
     ready() {
       readyCount++;
     },
@@ -343,3 +343,90 @@ for (const mode of ["gap", "reset"]) {
     }
   });
 }
+
+test("a modern stream fetches missing final output after the terminal catalog reports exit", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let ended = false;
+  const f = fixture(t, () => false, () => ended);
+  try {
+    f.view.setVisible(true);
+    const first = f.sockets[0];
+    first.open();
+    first.message({ type: "replay", start: 0, end: 0, generation: "g", lease: "one" });
+    first.message(Buffer.from("before"));
+    // A separate catalog poll can observe process exit before the final
+    // WebSocket output or terminal-end message arrives.
+    ended = true;
+    first.close();
+    f.flush();
+    t.mock.timers.tick(1100);
+    assert.equal(f.sockets.length, 2, "the end frame was not received; recover the remaining output");
+    const next = f.sockets[1];
+    assert.equal(next.url.searchParams.get("after"), "6");
+    next.open();
+    next.message({ type: "replay", start: 6, end: 11, generation: "g", lease: "one" });
+    next.message(Buffer.from("final"));
+    next.message({ type: "terminal-end" });
+    next.close();
+    f.flush();
+    assert.equal(Buffer.concat(f.written.map(x => x.bytes)).toString(), "beforefinal");
+    t.mock.timers.tick(30000);
+    assert.equal(f.sockets.length, 2, "a confirmed complete stream must not reconnect");
+  } finally {
+    f.view.close();
+  }
+});
+
+test("a legacy closed terminal does not retry without a terminal-end control", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(t, () => false, () => true);
+  try {
+    f.view.setVisible(true);
+    f.sockets[0].open();
+    f.sockets[0].message({ type: "history" });
+    f.sockets[0].message(Buffer.from("done"));
+    f.sockets[0].close();
+    f.flush();
+    t.mock.timers.tick(30000);
+    assert.equal(f.sockets.length, 1);
+  } finally {
+    f.view.close();
+  }
+});
+
+test("renderer overflow still recovers modern output when the catalog says exited", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let ended = false;
+  const f = fixture(t, () => false, () => ended);
+  try {
+    f.view.setVisible(true);
+    const first = f.sockets[0];
+    first.open();
+    first.message({ type: "replay", start: 0, end: 0, generation: "g", lease: "one" });
+    first.message(Buffer.from("ok"));
+    ended = true;
+    const burst = Buffer.alloc(1 << 20, 65);
+    for (let i = 0; i < 10; i++) first.message(burst);
+    const final = Buffer.from(burst);
+    final.write("last", final.length - 4);
+    first.message(final);
+    assert.deepEqual(first.sent.at(-1), { type: "pause", position: 2 });
+    f.flush();
+    t.mock.timers.tick(1100);
+    assert.equal(f.sockets.length, 2, "catalog exit must not suppress overflow recovery");
+    const next = f.sockets[1];
+    assert.equal(next.url.searchParams.get("after"), "2");
+    next.open();
+    const end = 2 + 11 * burst.length;
+    const retained = final.subarray(final.length - (512 << 10));
+    next.message({ type: "replay", start: end - retained.length, end, generation: "g", lease: "one", gap: true });
+    next.message(retained);
+    next.message({ type: "terminal-end" });
+    next.close();
+    f.flush();
+    assert.deepEqual(f.restored, ["gap"]);
+    assert.deepEqual(Buffer.concat(f.written.map(x => x.bytes)), Buffer.concat([Buffer.from("ok"), retained]));
+  } finally {
+    f.view.close();
+  }
+});

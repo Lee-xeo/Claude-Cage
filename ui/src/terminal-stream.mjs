@@ -39,6 +39,11 @@ export function openTerminalStream({
     retryDelay = 1000,
     closed = false;
   const open = () => link?.ws.readyState === WebSocket.OPEN;
+  // Catalog exit status can arrive before the modern output stream has
+  // delivered its final bytes. Only its terminal-end marker proves that
+  // stream has completed. Older services do not send that marker.
+  const shouldRecover = current =>
+    !current.completed && (current.modern || !ended());
   const clearRetry = () => {
     if (retry !== null) {
       clearTimeout(retry);
@@ -239,7 +244,7 @@ export function openTerminalStream({
         if (outstanding > 10 << 20) {
           drop(true);
           // drop detaches this socket, so its close event cannot retry.
-          if (!current.completed && !ended()) scheduleReconnect();
+          if (shouldRecover(current)) scheduleReconnect();
           return;
         }
         backlog.push({ data: bytes, at: 0, history: historical });
@@ -248,7 +253,7 @@ export function openTerminalStream({
     };
     ws.onclose = () => {
       if (link !== current) return;
-      const unexpected = !current.completed && !ended();
+      const unexpected = shouldRecover(current);
       if (unexpected) {
         link = null;
         backlog = [];
