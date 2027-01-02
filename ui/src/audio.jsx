@@ -3,6 +3,7 @@ import { Mic, MicOff, Volume2, VolumeX } from "lucide-react";
 import { AudioOutput } from "./audio-output";
 import { useWindowVisibility } from "./window-visibility";
 import { AudioInput } from "./audio-input";
+import { bindMicrophonePageLifecycle } from "./audio-input-controller.mjs";
 import { useTranslation } from "./interface-language.mjs";
 
 function savedAudio() {
@@ -55,10 +56,9 @@ export function useAudioInput(enabled) {
   useEffect(() => {
     const input = new AudioInput(setStatus, setError);
     capture.current = input;
-    const shutdown = () => input.disconnect();
-    window.addEventListener("pagehide", shutdown);
+    const unbindPageLifecycle = bindMicrophonePageLifecycle(input, window);
     return () => {
-      window.removeEventListener("pagehide", shutdown);
+      unbindPageLifecycle();
       input.close();
       capture.current = null;
     };
