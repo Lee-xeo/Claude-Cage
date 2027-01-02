@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/shared/guestidentity"
 	"github.com/balajiv113/fd"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
@@ -125,9 +126,9 @@ func StartGVisorNetstack(ctx context.Context, gVisorOpts *GVisorNetstackOpts) er
 	}
 	gatewayMAC := gatewayMacAddr
 	if opts.GatewayMACAddress != "" {
-		mac, err := net.ParseMAC(opts.GatewayMACAddress)
-		if err != nil || len(mac) != 6 || mac[0]&3 != 2 {
-			return fmt.Errorf("invalid gateway MAC address")
+		mac, err := guestidentity.ParseMAC(opts.GatewayMACAddress)
+		if err != nil {
+			return fmt.Errorf("invalid gateway MAC address: %w", err)
 		}
 		gatewayMAC = mac.String()
 	}

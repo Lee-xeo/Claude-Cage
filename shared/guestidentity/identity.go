@@ -190,15 +190,27 @@ func isForbiddenMAC(mac net.HardwareAddr) bool {
 	return false
 }
 
+// ParseMAC validates text as a canonical lowercase 48-bit unicast
+// non-hypervisor MAC address. It accepts both globally unique physical OUIs
+// (as produced by NewForOS("linux")) and locally administered unicast
+// addresses (as produced by New).
+func ParseMAC(text string) (net.HardwareAddr, error) {
+	mac, err := net.ParseMAC(text)
+	if err != nil || len(mac) != 6 || mac.String() != text || isForbiddenMAC(mac) {
+		return nil, errors.New("MAC must be a canonical unicast non-hypervisor address")
+	}
+	return mac, nil
+}
+
 func (i *Identity) Validate() error {
 	if i == nil || !hostnamePattern.MatchString(i.Hostname) || !uuidPattern.MatchString(i.UUID) {
 		return errors.New("invalid guest hostname or UUID")
 	}
-	for _, text := range []string{i.MACAddress, i.GatewayMACAddress} {
-		mac, err := net.ParseMAC(text)
-		if err != nil || len(mac) != 6 || mac.String() != text || isForbiddenMAC(mac) {
-			return errors.New("guest MAC must be a canonical unicast non-hypervisor address")
-		}
+	if _, err := ParseMAC(i.MACAddress); err != nil {
+		return errors.New("guest MAC must be a canonical unicast non-hypervisor address")
+	}
+	if _, err := ParseMAC(i.GatewayMACAddress); err != nil {
+		return errors.New("gateway MAC must be a canonical unicast non-hypervisor address")
 	}
 	if i.MACAddress == i.GatewayMACAddress {
 		return errors.New("guest and gateway MAC must differ")

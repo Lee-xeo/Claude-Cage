@@ -107,6 +107,16 @@ func TestValidateRejectsUnsafeIdentity(t *testing.T) {
 	if absent.Validate() == nil {
 		t.Fatal("accepted nil identity")
 	}
+	missingGateway := *identity
+	missingGateway.GatewayMACAddress = ""
+	if err := missingGateway.Validate(); err == nil || !strings.Contains(err.Error(), "gateway MAC") {
+		t.Fatalf("missing gateway MAC error = %v, want gateway MAC message", err)
+	}
+	invalidGuest := *identity
+	invalidGuest.MACAddress = ""
+	if err := invalidGuest.Validate(); err == nil || !strings.Contains(err.Error(), "guest MAC") {
+		t.Fatalf("missing guest MAC error = %v, want guest MAC message", err)
+	}
 }
 
 func TestNewForOSLinuxAllVendorsAndDiversity(t *testing.T) {
@@ -163,6 +173,16 @@ func TestNewForOSLinuxAllVendorsAndDiversity(t *testing.T) {
 		if err != nil || mac[0]&3 != 0 {
 			t.Fatalf("expected globally unique physical OUI MAC, got %q", id.MACAddress)
 		}
+		gwMAC, err := net.ParseMAC(id.GatewayMACAddress)
+		if err != nil || gwMAC[0]&3 != 0 {
+			t.Fatalf("expected globally unique router OUI gateway MAC, got %q", id.GatewayMACAddress)
+		}
+		if _, err := ParseMAC(id.MACAddress); err != nil {
+			t.Fatalf("ParseMAC rejected linux guest MAC %q: %v", id.MACAddress, err)
+		}
+		if _, err := ParseMAC(id.GatewayMACAddress); err != nil {
+			t.Fatalf("ParseMAC rejected linux gateway MAC %q: %v", id.GatewayMACAddress, err)
+		}
 		diskModels[id.DiskModel] = true
 		voltages[id.BatteryDesignMV] = true
 		aslRevs[id.ACPIASLRev] = true
@@ -171,5 +191,43 @@ func TestNewForOSLinuxAllVendorsAndDiversity(t *testing.T) {
 	if len(diskModels) < 5 || len(voltages) < 3 || len(aslRevs) < 3 || len(hostnames) != 200 {
 		t.Fatalf("insufficient diversity: disks=%d voltages=%d aslRevs=%d hostnames=%d (want 200)",
 			len(diskModels), len(voltages), len(aslRevs), len(hostnames))
+	}
+}
+
+func TestParseMAC(t *testing.T) {
+	for _, guestOS := range []string{"linux", "darwin", "windows"} {
+		id, err := NewForOS(guestOS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, value := range []string{id.MACAddress, id.GatewayMACAddress} {
+			parsed, err := ParseMAC(value)
+			if err != nil || parsed.String() != value {
+				t.Fatalf("ParseMAC(%q) for %s = (%v, %v), want canonical match", value, guestOS, parsed, err)
+			}
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"not-a-mac",
+		"01:00:5e:00:00:01",
+		"ff:ff:ff:ff:ff:ff",
+		"00:00:00:00:00:00",
+		"14:CC:20:11:22:33",
+		"5a:94:EF:e4:0c:dd",
+		"5a-94-ef-e4-0c-dd",
+		"14:cc:20:ff:fe:11:22:33",
+		"52:54:00:12:34:56",
+		"00:05:69:12:34:56",
+		"00:0c:29:12:34:56",
+		"00:50:56:12:34:56",
+		"08:00:27:12:34:56",
+		"00:15:5d:12:34:56",
+		"00:16:3e:12:34:56",
+		"00:1c:42:12:34:56",
+	} {
+		if _, err := ParseMAC(bad); err == nil {
+			t.Fatalf("ParseMAC accepted invalid MAC %q", bad)
+		}
 	}
 }
