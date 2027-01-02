@@ -34,6 +34,29 @@ class Probe {
         check(context.notifications.visible.isEmpty(), "clearing notification should release its slot");
         for (int i = 0; i < 17; i++) alerts.post(host, TaskNotifications.COMPLETION, "capacity-" + i, "completed");
         check(context.notifications.visible.size() == 16, "fully occupied slots must still enforce bounded storage");
+
+        // Full ring with next=0: refilling released slot 5 must not move the eviction position to 6.
+        Context ring = new Context();
+        TaskNotifications ringAlerts = new TaskNotifications(ring);
+        ringAlerts.setEnabled(true);
+        for (int i = 0; i < 16; i++) ringAlerts.post(host, TaskNotifications.COMPLETION, "ring-" + i, "completed");
+        Intent slot0 = ring.notifications.visible.get(6201).tap.intent;
+        Intent slot1 = ring.notifications.visible.get(6202).tap.intent;
+        Intent slot6 = ring.notifications.visible.get(6207).tap.intent;
+        ringAlerts.clearSession(host, "ring-5");
+        check(!ring.notifications.visible.containsKey(6206), "clearing ring-5 must release slot 5");
+        ringAlerts.post(host, TaskNotifications.COMPLETION, "ring-refill", "completed");
+        check(ring.notifications.visible.containsKey(6206), "the new alert must reuse released slot 5");
+        Intent slot5 = ring.notifications.visible.get(6206).tap.intent;
+        check(ring.notifications.visible.get(6201).tap.intent == slot0, "reusing slot 5 must not replace slot 0");
+        ringAlerts.post(host, TaskNotifications.COMPLETION, "ring-overflow-0", "completed");
+        check(ring.notifications.visible.get(6207).tap.intent == slot6, "reusing slot 5 must not move eviction to slot 6");
+        check(ring.notifications.visible.get(6201).tap.intent != slot0, "the next full allocation must still evict slot 0");
+        check(ring.notifications.visible.get(6202).tap.intent == slot1, "the first eviction must leave slot 1 alone");
+        ringAlerts.post(host, TaskNotifications.COMPLETION, "ring-overflow-1", "completed");
+        check(ring.notifications.visible.get(6202).tap.intent != slot1, "a real eviction must advance the ring to slot 1");
+        check(ring.notifications.visible.get(6206).tap.intent == slot5, "the refilled alert must remain");
+        check(ring.notifications.visible.size() == 16, "the ring must stay bounded");
     }
 }
 class R {

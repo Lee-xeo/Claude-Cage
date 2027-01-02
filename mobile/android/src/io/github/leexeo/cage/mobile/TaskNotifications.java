@@ -149,7 +149,8 @@ final class TaskNotifications {
                     break;
                 }
             }
-            edit.putInt("next", (slot + 1) % SLOTS);
+            // Filling a gap elsewhere must not move the ring's eviction position.
+            if (slot == next) edit.putInt("next", (next + 1) % SLOTS);
         }
         String token = UUID.randomUUID().toString();
         edit.putString(Integer.toString(slot), hostKey + "\n" + session + "\n" + kind + "\n" + token).apply();
