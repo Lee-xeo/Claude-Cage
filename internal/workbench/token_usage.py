@@ -58,11 +58,38 @@ def private_directory(path):
             raise ValueError("statistics directory must be private")
 
 
-def sources(home, accounts):
+def ordinary_directory(path, unreadable=None):
+    # Inspect with lstat directly: Python 3.14+ pathlib is_symlink/is_dir
+    # swallow PermissionError as False, which would hide unreadable boundaries.
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        if unreadable is not None:
+            unreadable()
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    return not (hasattr(path, "is_junction") and path.is_junction())
+
+
+def directory_entries(path, unreadable=None):
+    # An inaccessible or concurrently changing history directory is a partial
+    # scan, just like a transcript that could not be opened. Keep siblings.
+    try:
+        return sorted(path.iterdir())
+    except OSError:
+        if unreadable is not None:
+            unreadable()
+        return []
+
+
+def sources(home, accounts, unreadable=None):
     yield "default", home / ".claude"
-    if accounts.is_dir() and ordinary(accounts):
-        for entry in sorted(accounts.iterdir()):
-            if ACCOUNT.fullmatch(entry.name) and ordinary(entry):
+    if ordinary_directory(accounts, unreadable):
+        for entry in directory_entries(accounts, unreadable):
+            if ACCOUNT.fullmatch(entry.name) and ordinary_directory(entry, unreadable):
                 yield entry.name, entry / "config"
 
 
@@ -78,37 +105,45 @@ def recovery_resolver():
         return None
 
 
-def transcript_source(home, path):
-    if ordinary(path):
-        return path if path.is_file() else None
-    if os.name == "posix" and path.is_symlink():
-        resolve = recovery_resolver()
-        return resolve(home, path) if resolve else None
+def transcript_source(home, path, unreadable=None):
+    try:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            if os.name == "posix":
+                resolve = recovery_resolver()
+                return resolve(home, path) if resolve else None
+            return None
+        if hasattr(path, "is_junction") and path.is_junction():
+            return None
+        return path if stat.S_ISREG(info.st_mode) else None
+    except OSError:
+        if unreadable is not None:
+            unreadable()
     return None
 
 
-def transcripts(home, config):
-    if not ordinary(config):
+def transcripts(home, config, unreadable=None):
+    if not ordinary_directory(config, unreadable):
         return
     projects = config / "projects"
-    if not projects.is_dir() or not ordinary(projects):
+    if not ordinary_directory(projects, unreadable):
         return
     # Only documented transcript positions. Never walk tool outputs, memory,
     # credentials, backups, orphaned transcripts or arbitrary symlink targets.
-    for project in sorted(projects.iterdir()):
-        if not ordinary(project) or not project.is_dir():
+    for project in directory_entries(projects, unreadable):
+        if not ordinary_directory(project, unreadable):
             continue
-        for item in sorted(project.iterdir()):
-            if ordinary(item) and item.is_dir():
+        for item in directory_entries(project, unreadable):
+            if ordinary_directory(item, unreadable):
                 agents = item / "subagents"
-                if agents.is_dir() and ordinary(agents):
-                    for child in sorted(agents.iterdir()):
+                if ordinary_directory(agents, unreadable):
+                    for child in directory_entries(agents, unreadable):
                         if child.suffix == ".jsonl":
-                            source = transcript_source(home, child)
+                            source = transcript_source(home, child, unreadable)
                             if source is not None:
                                 yield child, source
             elif item.suffix == ".jsonl" and ".orphaned-" not in item.name:
-                source = transcript_source(home, item)
+                source = transcript_source(home, item, unreadable)
                 if source is not None:
                     yield item, source
 
@@ -254,9 +289,14 @@ def collect(root, home, accounts, cutoff=0, scan=True):
         scanned_bytes = 0
         deadline = time.monotonic() + 5
         now = time.time()
+
+        def mark_pending():
+            nonlocal pending
+            pending = True
+
         if scan:
-            for source, config in sources(home, accounts):
-                for path, backing in transcripts(home, config):
+            for source, config in sources(home, accounts, mark_pending):
+                for path, backing in transcripts(home, config, mark_pending):
                     if scanned_bytes >= MAX_BYTES or time.monotonic() > deadline:
                         pending = True
                         break

@@ -113,6 +113,139 @@ class UsageTests(unittest.TestCase):
         self.write([self.row("msg_3")])
         self.assertEqual(self.collect()["days"][0]["requests"], 3)
 
+    @unittest.skipUnless(os.name == "posix", "permission fixture requires POSIX")
+    def test_unreadable_project_does_not_block_other_usage_records(self):
+        blocked = self.path.parent.parent / "closed-project"
+        non_searchable = self.path.parent.parent / "noexec-project"
+        self.write([self.row("blocked")], blocked / "session.jsonl")
+        self.write([self.row("noexec")], non_searchable / "session.jsonl")
+        self.write([self.row("readable")])
+        # Unreadable or non-searchable historical projects must not disable
+        # collection from readable siblings. Mark pending and retry later.
+        blocked.chmod(0)
+        non_searchable.chmod(0o400)
+        try:
+            if os.access(blocked, os.R_OK) or os.access(non_searchable, os.X_OK):
+                self.skipTest("test user can read inaccessible directories")
+            partial = self.collect()
+            self.assertTrue(partial["pending"])
+            self.assertEqual(sum(day["requests"] for day in partial["days"]), 1)
+            blocked.chmod(0o700)
+            partial_noexec = self.collect()
+            self.assertTrue(partial_noexec["pending"])
+            self.assertEqual(sum(day["requests"] for day in partial_noexec["days"]), 2)
+        finally:
+            blocked.chmod(0o700)
+            non_searchable.chmod(0o700)
+        final = self.collect()
+        self.assertFalse(final["pending"])
+        self.assertEqual(sum(day["requests"] for day in final["days"]), 3)
+        self.assertEqual(final["days"], self.collect()["days"])
+
+    @unittest.skipUnless(os.name == "posix", "permission fixture requires POSIX")
+    def test_unreadable_session_subagents_and_account_directories_are_partial(self):
+        subagents = self.path.parent / "session/subagents"
+        locked_session = self.path.parent / "locked-session"
+        locked_account = self.accounts / ("b" * 24)
+        locked_config = self.accounts / ("c" * 24) / "config"
+        readable_account = self.accounts / ("a" * 24)
+        self.write([self.row("child")], subagents / "agent-child.jsonl")
+        self.write([self.row("locked-child")], locked_session / "subagents/agent-locked.jsonl")
+        self.write([self.row("locked-account")], locked_account / "config/projects/project/session.jsonl")
+        self.write([self.row("locked-config")], locked_config / "projects/project/session.jsonl")
+        self.write([self.row("readable-account")], readable_account / "config/projects/project/session.jsonl")
+        self.write([self.row("readable")])
+        for directory in (subagents, locked_session, locked_account, locked_config):
+            directory.chmod(0)
+        try:
+            if any(os.access(d, os.R_OK) or os.access(d, os.X_OK)
+                   for d in (subagents, locked_session, locked_account, locked_config)):
+                self.skipTest("test user can read inaccessible directories")
+            partial = self.collect()
+            self.assertTrue(partial["pending"])
+            self.assertEqual(sum(day["requests"] for day in partial["days"]), 2)
+        finally:
+            for directory in (subagents, locked_session, locked_account, locked_config):
+                directory.chmod(0o700)
+        self.accounts.chmod(0)
+        try:
+            if os.access(self.accounts, os.R_OK):
+                self.skipTest("test user can read inaccessible directories")
+            partial_accounts = self.collect()
+            self.assertTrue(partial_accounts["pending"])
+            self.assertEqual(sum(day["requests"] for day in partial_accounts["days"]), 4)
+        finally:
+            self.accounts.chmod(0o700)
+        final = self.collect()
+        self.assertFalse(final["pending"])
+        self.assertEqual(sum(day["requests"] for day in final["days"]), 6)
+        self.assertEqual(final["days"], self.collect()["days"])
+
+    def test_directory_oserror_marks_pending_and_keeps_siblings(self):
+        # Cross-platform coverage (including Windows where chmod(0) does not
+        # deny directory reads): permission errors and concurrent removals on
+        # one history directory must leave readable siblings intact.
+        blocked = self.path.parent.parent / "blocked-project"
+        vanished = self.path.parent.parent / "vanished-project"
+        locked_session = self.path.parent / "locked-session"
+        self.write([self.row("blocked")], blocked / "session.jsonl")
+        self.write([self.row("vanished")], vanished / "session.jsonl")
+        self.write([self.row("locked-subagent")], locked_session / "subagents/agent.jsonl")
+        self.write([self.row("readable")])
+        path_cls = type(self.home)
+        real_iterdir = path_cls.iterdir
+        real_lstat = path_cls.lstat
+
+        def failing_iterdir(path):
+            if path == blocked:
+                raise PermissionError("access denied")
+            if path == vanished:
+                raise FileNotFoundError("removed during scan")
+            return real_iterdir(path)
+
+        def failing_lstat(path):
+            if path == locked_session / "subagents":
+                raise PermissionError("parent not traversable")
+            return real_lstat(path)
+
+        with patch.object(path_cls, "iterdir", failing_iterdir), \
+                patch.object(path_cls, "lstat", failing_lstat):
+            partial = self.collect()
+        self.assertTrue(partial["pending"])
+        self.assertEqual(sum(day["requests"] for day in partial["days"]), 1)
+
+        final = self.collect()
+        self.assertFalse(final["pending"])
+        self.assertEqual(sum(day["requests"] for day in final["days"]), 4)
+        self.assertEqual(final["days"], self.collect()["days"])
+
+    @unittest.skipUnless(os.name == "posix", "symlink and permission fixture requires POSIX")
+    def test_broken_symlinks_and_unreadable_default_config(self):
+        missing = self.home / "does-not-exist"
+        (self.path.parent.parent / "dangling-project").symlink_to(missing)
+        (self.path.parent / "dangling.jsonl").symlink_to(missing)
+        self.write([self.row("default-msg")])
+        self.write([self.row("account-msg")], self.accounts / ("a" * 24) / "config/projects/p/session.jsonl")
+        clean = self.collect()
+        self.assertFalse(clean["pending"])
+        self.assertEqual(sum(day["requests"] for day in clean["days"]), 2)
+
+        default_config = self.home / ".claude"
+        default_config.chmod(0)
+        try:
+            if os.access(default_config, os.X_OK):
+                self.skipTest("test user can traverse inaccessible directories")
+            self.write([self.row("account-msg"), self.row("account-msg-2")],
+                       self.accounts / ("a" * 24) / "config/projects/p/session.jsonl")
+            partial = self.collect()
+            self.assertTrue(partial["pending"])
+            self.assertEqual(sum(day["requests"] for day in partial["days"]), 3)
+        finally:
+            default_config.chmod(0o700)
+        recovered = self.collect()
+        self.assertFalse(recovered["pending"])
+        self.assertEqual(sum(day["requests"] for day in recovered["days"]), 3)
+
     def test_clear_does_not_reimport_history_or_modify_transcripts(self):
         old = self.row()
         old["timestamp"] = "2025-01-01T00:00:00Z"
@@ -245,10 +378,10 @@ class UsageTests(unittest.TestCase):
         self.collect()
         entered, release=threading.Event(),threading.Event()
         original=usage.sources
-        def blocked_sources(home,accounts):
+        def blocked_sources(home, accounts, unreadable=None):
             entered.set()
             if not release.wait(5): raise RuntimeError("test barrier timeout")
-            yield from original(home,accounts)
+            yield from original(home, accounts, unreadable) if unreadable is not None else original(home, accounts)
         with concurrent.futures.ThreadPoolExecutor() as pool:
             with patch.object(usage,"sources",blocked_sources):
                 future=pool.submit(self.collect)
