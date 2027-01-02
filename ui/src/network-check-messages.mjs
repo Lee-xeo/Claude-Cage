@@ -28,7 +28,85 @@ const reasons = new Set([
   "内部检测未能经代理取得出口",
 ]);
 
+// dialFailureError identifies the failed hop separately from the service
+// reports. An exit check and a DNS check end with different consequences.
+const timeoutTitles = [
+  "与代理节点握手失败：已向代理节点发出握手，但没有等到应答，隧道未建立。",
+  "与代理节点握手失败：已向所选代理节点发出握手，但没有等到应答，隧道未建立。",
+  "与代理节点握手失败：已向代理链中的中转节点发出握手，但没有等到应答，隧道未建立。",
+  "与代理节点握手失败：已向代理链中的最终出口节点发出握手，但没有等到应答，隧道未建立。",
+];
+const timeoutHint = "Hysteria2、TUIC 等基于 UDP 的节点，请确认本机网络和该节点端口放行 UDP；未设置 client-fingerprint 的 TLS 或 gRPC 节点，可在节点 YAML 中添加 client-fingerprint: safari 或 firefox 后重新导入并应用；也可切换节点。";
+const outcomes = ["外网保持关闭。", "加密 DNS 端点因此都无法连通，与端点本身无关。"];
+const primaryCheck = "主检测服务";
+const directCheck = "IP 直连检测服务";
+const backupCheck = "{0} 备用服务";
+const probeHTTP = "检测服务返回 HTTP {0}";
+const probeQuery = "通过所选代理查询出口 IP";
+const probeRetry = "请检查网络与代理，再重新检测。";
+const probeRead = "读取出口检测响应";
+const probeLater = "请稍后重新检测。";
+const probeErrors = new Set(["检测服务没有返回有效的 IP 记录", "出口检测结果不是有效公网 IPv4 地址"]);
+
+// Accept only fixed network reasons from usererror.Reason. Other detail
+// strings can coincide with unrelated interface labels in the catalog.
+const probeReasons = new Set([
+  "操作已取消", "未能取得可识别的错误原因", "等待响应超时", "无法解析服务器域名",
+  "服务器证书验证未通过", "服务器没有返回有效的加密连接响应",
+  "服务器在加密连接上返回了明文 HTTP 响应，协议或端口可能不匹配",
+  "目标服务拒绝了连接", "连接在返回完整结果前中断", "当前网络无法到达目标服务",
+]);
+
+function serviceName(name, tr) {
+  if (name === primaryCheck || name === directCheck) return tr(name);
+  const backup = name.match(/^(AWS|Akamai|ipify|GeoJS) 备用服务$/);
+  return backup ? tr(backupCheck, backup[1]) : null;
+}
+
+function probeDetail(raw, tr) {
+  if (probeErrors.has(raw)) return tr(raw);
+  const http = raw.match(/^检测服务返回 HTTP (\d{3})$/);
+  if (http) return tr(probeHTTP, http[1]);
+  // exitProbeFailureReports removes trailing full stops.
+  for (const [action, advice] of [[probeQuery, probeRetry], [probeRead, probeLater]]) {
+    const prefix = action + "失败：", suffix = "。" + advice.slice(0, -1);
+    if (!raw.startsWith(prefix) || !raw.endsWith(suffix)) continue;
+    const reason = raw.slice(prefix.length, -suffix.length);
+    if (!probeReasons.has(reason)) return null;
+    return tr("{0}失败：{1}。{2}", tr(action), tr(reason), tr(advice));
+  }
+  return null;
+}
+
+function handshakeTimeout(message, tr) {
+  const code = "node.handshake.timeout";
+  const ending = outcomes.find(text => message.endsWith("。" + timeoutHint + text + "（代码 " + code + "）"));
+  const title = timeoutTitles.find(text => message.startsWith(text) || message.startsWith(text.slice(0, -1) + "；"));
+  if (!title) return null;
+  if (!ending || tr(title) === title) return message;
+  const boundary = message.lastIndexOf("。" + timeoutHint);
+  const detail = message.slice(title.length, boundary);
+  let advice = tr(timeoutHint);
+  if (detail) {
+    const reports = detail.split("；").map(row => {
+      const pos = row.indexOf("：");
+      if (pos < 0) return null;
+      const names = row.slice(0, pos).split("、").map(name => serviceName(name, tr));
+      if (names.some(name => !name)) return null;
+      const reason = probeDetail(row.slice(pos + 1), tr);
+      return reason && tr("{0}：{1}", names.join(", "), reason);
+    });
+    // A foreign detail may contain the same delimiters as a service list.
+    // In that case preserve the whole block, including service names.
+    const summary = reports.every(Boolean) ? reports.reduce((a, b) => tr("{0}；{1}", a, b)) : detail;
+    advice = tr("{0}；{1}", summary, advice);
+  }
+  return [tr(title), advice, tr(ending), `(${code})`].join(" ");
+}
+
 export const networkCheckKeys = [
+  ...timeoutTitles, timeoutHint, ...outcomes, primaryCheck, directCheck, backupCheck,
+  probeHTTP, probeQuery, probeRetry, probeRead, probeLater, ...probeErrors,
   proxyLookup, proxyStatus, obtainedIP, dnsStatus, ...dnsResults,
   sampleDetail, sampleStatus, incomplete, ...reasons,
   "读取代理检测结果",
@@ -68,6 +146,7 @@ function sampleResult(value, tr, display) {
 }
 
 export function localizeNetworkCheck(message, tr, display) {
+  if (message.startsWith("与代理节点握手失败：")) return handshakeTimeout(message, tr);
   if (message.startsWith("终端已取得出口 IP。")) {
     const detail = dnsResult(message.slice("终端已取得出口 IP。".length), tr);
     return detail === null ? null : tr(obtainedIP, detail);

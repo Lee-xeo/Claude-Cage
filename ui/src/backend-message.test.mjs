@@ -139,6 +139,46 @@ test("all check titles in an isolation report have a Russian translation", () =>
   }
 });
 
+test("handshake timeouts retain the affected hop, service reports, outcome and code", () => {
+  const source = read("../../internal/cage/gate_probe.go");
+  const advice = source.match(/next = "(Hysteria2、TUIC [^"]+)" \+ closed/)[1];
+  const hops = ["代理节点", "所选代理节点", "代理链中的中转节点", "代理链中的最终出口节点"];
+  const issue = "通过所选代理查询出口 IP失败：等待响应超时。请检查网络与代理，再重新检测";
+  const reports = `主检测服务、AWS 备用服务：${issue}；IP 直连检测服务：检测服务返回 HTTP 503`;
+  const blocked = "外网保持关闭。";
+  const dns = "加密 DNS 端点因此都无法连通，与端点本身无关。";
+  const title = hop => `与代理节点握手失败：已向${hop}发出握手，但没有等到应答，隧道未建立`;
+  const failure = (hop, detail, ending) => `${title(hop)}${detail && "；" + detail}。${advice}${ending}（代码 node.handshake.timeout）`;
+  const external = "测试节点：主检测服务 {1}；保留原文。";
+  for (const { id } of languages) {
+    const catalog = JSON.parse(read(`./locales/${id}.json`));
+    const tr = (key, ...args) => formatMessage(catalog[key] ?? key, ...args);
+    for (const hop of hops) {
+      const raw = failure(hop, reports, blocked);
+      assert.equal(localizeBackendMessage(raw, formatMessage), raw);
+      const text = httpErrorMessage("/settings/probe", 400, raw, "text/plain", "POST", tr);
+      for (const value of [tr(title(hop) + "。"), tr("主检测服务"), "AWS", tr("等待响应超时"), "503", tr(advice), tr(blocked), "(node.handshake.timeout)"]) {
+        assert.ok(text.includes(value), `${id}: missing ${value} from ${text}`);
+      }
+      if (id !== "zh-TW") assert.doesNotMatch(text, /\p{Script=Han}/u, id);
+    }
+    const single = failure(hops[1], "", dns);
+    const bare = localizeBackendMessage(single, tr);
+    const wrapped = "设置已保存，外网尚未恢复；请重新检查联网条件：";
+    assert.equal(localizeBackendMessage(wrapped + single, tr), tr(wrapped + "{0}", bare), id);
+    const otherCode = single.replace("node.handshake.timeout", "node.handshake.unknown");
+    assert.equal(localizeBackendMessage(otherCode, tr), otherCode);
+    assert.ok(bare.includes(tr(dns)) && !bare.includes(tr(blocked)), id);
+    assert.ok(localizeBackendMessage(failure(hops[1], external, blocked), tr).includes(external), id);
+    const mixed = "主检测服务：foreign {1}；主检测服务：检测服务返回 HTTP 404";
+    assert.ok(localizeBackendMessage(failure(hops[1], mixed, blocked), tr).includes(mixed), id);
+    const opaque = issue.replace("等待响应超时", "启动环境");
+    assert.ok(localizeBackendMessage(failure(hops[1], "主检测服务：" + opaque, blocked), tr).includes(opaque), id);
+    const unknown = failure("自定义名称", reports, blocked);
+    assert.equal(localizeBackendMessage(unknown, tr), unknown);
+  }
+});
+
 test("proxy diagnostics translate the summary and preserve the configured resolvers", () => {
   const catalog = JSON.parse(read("./locales/ru.json"));
   const localize = (source, ...values) => formatMessage(catalog[source] ?? source, ...values);
@@ -404,4 +444,106 @@ test("environment update and SSH passphrase messages are shown in Russian", () =
   assert.equal(localizeBackendMessage("此 SSH 密钥需要口令", localize), "Для этого SSH-ключа нужна парольная фраза");
   assert.equal(localizeBackendMessage("正在准备 Debian 13 镜像", localize), "Подготовка образа Debian 13");
   assert.equal(localizeBackendMessage("正在迁移环境数据 · 1.5 / 20.0 GiB", localize), "Перенос данных среды · 1.5 / 20.0 ГиБ");
+});
+
+// The controller appends diagnostic fields with their original punctuation.
+// Check the workbench and native error paths without contacting a service.
+test("setup progress uses the same localized labels in the job and interrupted package step", () => {
+  const stages = read("../../internal/workbench/setup_progress.go");
+  const labels = new Set([...stages.matchAll(/"(正在[^"]+)"/g)].map(([,label]) => label).filter(label => label === label.trim()));
+  const sample = "失败：APT 下载连接提前中断。失败命令：apt-get update；错误输出末尾：unexpected eof。请检查所选代理并重试安装，已下载的部分可以继续使用。";
+  const runtime = read("../../internal/workbench/runtime.go");
+  labels.add(runtime.match(/Label: "(正在启动本机环境)"/)[1]);
+  assert.ok(labels.has("正在下载 Debian 软件索引") && labels.has("正在安装 Python"));
+  for (const { id } of languages) {
+    const catalog = JSON.parse(read(`./locales/${id}.json`));
+    const tr = (key, ...args) => formatMessage(catalog[key] ?? key, ...args);
+    for (const label of labels) {
+      assert.notEqual(tr(label), label, `${id}: ${label}`);
+      assert.equal(localizeBackendMessage(label, tr), tr(label), id);
+      // runtime.go removes 正在 before passing the failed step to packageInstallFailure.
+      const action = label.slice("正在".length);
+      const error = localizeBackendMessage(action + sample, tr);
+      assert.ok(error.includes(catalog[action] || tr(label)), `${id}: ${error}`);
+    }
+    for (const key of ["正在下载 {0} 系统镜像", "正在校验 {0} 系统镜像", "正在准备 {0} 镜像", "正在准备 {0} 安装材料"]) {
+      for (const system of ["Debian 12", "Debian 13"]) {
+        const raw = formatMessage(key, system);
+        assert.notEqual(tr(key, system), raw, id);
+        assert.equal(localizeBackendMessage(raw, tr), tr(key, system), id);
+        const action = raw.slice("正在".length);
+        const error = localizeBackendMessage(action + sample, tr);
+        assert.ok(error.includes(catalog[action] || tr(key, system)), `${id}: ${error}`);
+      }
+    }
+    const custom = "正在下载 Example {1} 系统镜像";
+    assert.equal(localizeBackendMessage(custom, tr), custom, id);
+    assert.ok(localizeBackendMessage("外部工具 {1}" + sample, tr).includes("外部工具 {1}"), id);
+  }
+});
+
+test("each APT cause keeps its own advice and optional code, with raw command output", () => {
+  const agent = read("../../internal/workbench/package_failure.go");
+  const maintenance = read("../../internal/workbench/maintenance.go");
+  const cases = Array.from(agent.matchAll(/\{\[\]string\{[^}]+\}, "([^"]+)", "([^"]+)"\}/g), m => m.slice(1));
+  assert.ok(cases.length >= 9);
+  const constant = (source, key) => source.match(new RegExp(key + '\\s*=\\s*"([^"]+)"'))[1];
+  cases.push([
+    constant(agent, "aptLockBusyReason"), constant(agent, "aptLockBusyNext"), constant(agent, "aptLockBusyCode"),
+  ], [
+    constant(maintenance, "maintenanceBlockedReason"), agent.match(/next = maintenanceBlockedReason, "([^"]+)"/)[1], constant(maintenance, "maintenanceBlockedCode"),
+  ], [
+    agent.match(/reason := "([^"]+)" \+ ev.exit \+ "([^"]+)"/).slice(1).join("{0}"), agent.match(/next := "([^"]+)"/)[1],
+  ]);
+  const command = "apt-get install apt";
+  const output = "E: failed {1}；错误输出末尾：example";
+  for (const { id } of languages) {
+    const catalog = JSON.parse(read(`./locales/${id}.json`));
+    const tr = (key, ...args) => formatMessage(catalog[key] ?? key, ...args);
+    for (const [cause, advice, code] of cases) {
+      const prefix = `安装 Python失败：${formatMessage(cause, "100")}。失败命令：${command}；错误输出末尾：${output}。`;
+      const raw = prefix + advice + (code ? `（代码 ${code}）` : "");
+      assert.equal(localizeBackendMessage(raw, formatMessage), raw);
+      const text = localizeBackendMessage(raw, tr);
+      for (const want of [tr("正在安装 Python"), tr(cause, "100"), tr(advice), command, output]) {
+        assert.ok(text.includes(want), `${id}: missing ${want} from ${text}`);
+      }
+      if (code) assert.ok(text.endsWith(`(${code})`), text);
+      if (cause.includes("{0}")) {
+        const invalid = raw.replace("100", "{0}");
+        assert.equal(localizeBackendMessage(invalid, tr), invalid, id);
+      }
+      if (id !== "zh-TW") assert.doesNotMatch(text.replace(output, ""), /\p{Script=Han}/u);
+      const unexpected = prefix + advice + "（代码 package.unknown）";
+      assert.equal(localizeBackendMessage(unexpected, tr), unexpected, id);
+    }
+  }
+});
+
+test("APT interruptions retain package names, output and both sizes in every language", () => {
+  const agent = read("../../internal/workbench/package_failure.go");
+  const [, reason, advice] = agent.match(/"unexpected eof while reading", "error reading from server"\}, "([^"]+)", "([^"]+)"/);
+  const command = "apt-get install apt libapt-pkg7.0";
+  const packages = "apt libapt-pkg7.0";
+  const raw = "E: unexpected eof while reading | mirror [url] {0}。启动环境；涉及软件包：example";
+  const cached = "APT 缓存中有 2.5 MiB 未完成的软件包。重新点击安装时，若软件源支持续传，APT 会尝试复用匹配的缓存。";
+  const full = `安装 Claude Desktop失败：${reason}。失败命令：${command}；涉及软件包：${packages}；错误输出末尾：${raw}；已保留未完成的下载 2621440 字节。${advice}${cached}`;
+  const plain = `安装或更新环境软件失败：${reason}。失败命令：apt-get update；错误输出末尾：unexpected eof。${advice}`;
+  for (const message of [full, plain]) assert.equal(localizeBackendMessage(message, formatMessage), message);
+  for (const { id } of languages) {
+    const catalog = JSON.parse(read(`./locales/${id}.json`));
+    const tr = (key, ...args) => formatMessage(catalog[key] ?? key, ...args);
+    const text = nativeFailureMessage("install", full, tr);
+    for (const value of [tr("安装 Claude Desktop"), tr(reason), command, packages, raw, "2621440", "2.5 MiB", tr(advice)]) {
+      assert.ok(text.includes(value), `${id}: missing ${value} from ${text}`);
+    }
+    const unknown = plain.replace(advice, "其他详情。");
+    assert.equal(localizeBackendMessage(unknown, tr), unknown);
+    const result = localizeBackendMessage(plain, tr);
+    assert.ok(result.includes("apt-get update") && result.includes("unexpected eof") && result.includes(tr(advice)), id);
+    if (id !== "zh-TW") {
+      assert.doesNotMatch(text.replace(raw, ""), /\p{Script=Han}/u, id);
+      assert.doesNotMatch(result, /\p{Script=Han}/u, id);
+    }
+  }
 });

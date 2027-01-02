@@ -10,8 +10,9 @@ const details = [
   return { key, prefix, suffix };
 });
 
-export const projectMessageKeys = [
-  ...details.map(item => item.key),
+// Only fixed ValidateWorkspace errors can appear inside a startup failure.
+// A filesystem error with an arbitrary OS diagnostic is a separate template.
+export const workspaceValidationMessages = [
   "项目路径无效",
   "项目目录不存在或无法访问",
   "请选择一个项目文件夹",
@@ -19,6 +20,11 @@ export const projectMessageKeys = [
   "请选择项目根目录，不要共享 Git 等版本控制元数据目录",
   "请选择具体项目，不要共享主目录、Cage 配置或包含配置的上级目录",
   "Cage 配置、环境存储、迁移备份及其上级目录不能共享给虚拟机",
+];
+
+export const projectMessageKeys = [
+  ...details.map(item => item.key),
+  ...workspaceValidationMessages,
   "Cage 配置、环境存储及备份不能共享",
   "无法读取项目列表，请检查项目配置",
   "请选择项目文件夹",
