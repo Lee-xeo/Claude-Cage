@@ -31,6 +31,9 @@ class Relay:
         raw_socket = endpoint.get("socket")
         self.socket_path = os.path.expanduser(os.path.expandvars(raw_socket)) if raw_socket else None
         self.headers = dict(endpoint.get("headers") or {})
+        scope = os.environ.get("MCP_CLIENT_SCOPE", "").strip()
+        if scope:
+            self.headers["X-MCP-Client-Scope"] = scope
         self.output = output
         self.lock = threading.Lock()
         self.session = None

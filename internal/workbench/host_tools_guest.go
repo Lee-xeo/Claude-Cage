@@ -373,18 +373,19 @@ func (s *Server) refreshGuestMarketCatalogAsync() {
 
 // guestPluginCommand copies the plugin's files into the environment, unless
 // they are there already, and returns the command that runs its server
-// there, with its standard input and output carried over SSH.
-func (s *Server) guestPluginCommand(ctx context.Context, manifest hostbridge.Manifest, dir string) (*exec.Cmd, error) {
-	command, err := hostbridge.ExpandCommand(manifest.ServerCommand(), s.guestActiveProjectDir())
+// there, together with its host project. SSH carries standard input and output.
+func (s *Server) guestPluginCommand(ctx context.Context, manifest hostbridge.Manifest, dir string) (*exec.Cmd, string, error) {
+	host, guest := s.activeProjectDirs()
+	command, err := hostbridge.ExpandCommand(manifest.ServerCommand(), guest)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(command) == 0 {
-		return nil, errors.New("the plugin has no MCP server")
+		return nil, "", errors.New("the plugin has no MCP server")
 	}
 	env, err := s.pluginSettingsEnv(ctx, manifest)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var extra map[string][]byte
 	if manifest.Name == cagePluginName {
@@ -392,7 +393,7 @@ func (s *Server) guestPluginCommand(ctx context.Context, manifest hostbridge.Man
 	}
 	archive, digest, err := packPluginWithExtra(dir, extra)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	folder := guestPluginRoot + "/" + guestPluginFolder(manifest.Name)
 	prepare, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -402,7 +403,7 @@ func (s *Server) guestPluginCommand(ctx context.Context, manifest hostbridge.Man
 		sync := s.sshCommand(prepare, "-T", s.sshTarget(), "--", "sh -c "+shellQuote(guestPluginSyncScript)+" sh "+shellQuote(folder)+" "+shellQuote(digest))
 		sync.Stdin = bytes.NewReader(archive)
 		if output, err := sync.CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("copying the plugin: %w: %s", err, strings.TrimSpace(string(output)))
+			return nil, "", fmt.Errorf("copying the plugin: %w: %s", err, strings.TrimSpace(string(output)))
 		}
 	}
 	settings := "0"
@@ -411,7 +412,7 @@ func (s *Server) guestPluginCommand(ctx context.Context, manifest hostbridge.Man
 		// Values travel on standard input, never on a command line.
 		write.Stdin = strings.NewReader(guestPluginSettingsFile(env))
 		if output, err := write.CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("writing the plugin's settings: %w: %s", err, strings.TrimSpace(string(output)))
+			return nil, "", fmt.Errorf("writing the plugin's settings: %w: %s", err, strings.TrimSpace(string(output)))
 		}
 		settings = "1"
 	}
@@ -421,5 +422,5 @@ func (s *Server) guestPluginCommand(ctx context.Context, manifest hostbridge.Man
 	}
 	// Not tied to ctx, which ends with the call that starts the program: the
 	// plugin's own Close ends it.
-	return s.sshCommand(s.lifetimeContext(), "-T", s.sshTarget(), "--", line), nil
+	return s.sshCommand(s.lifetimeContext(), "-T", s.sshTarget(), "--", line), host, nil
 }

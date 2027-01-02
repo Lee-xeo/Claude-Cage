@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"al.essio.dev/pkg/shellescape"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -286,8 +285,9 @@ func TestProjectActionsUseExplicitDirectoryWithoutSwitchingProject(t *testing.T)
 	}
 	session := s.terminals.get(terminal.ID)
 	defer session.close()
-	if script := session.cmd.Args[len(session.cmd.Args)-1]; !strings.HasPrefix(script, "cd "+shellescape.Quote(guestPath(a))+" &&") {
-		t.Fatalf("terminal command opened a different directory: %s", script)
+	script := session.cmd.Args[len(session.cmd.Args)-1]
+	if got, ok := terminalScriptWorkdir(script); !ok || got != guestPath(a) {
+		t.Fatalf("terminal command opened a different directory: got %q (ok=%v), want %q (script=%s)", got, ok, guestPath(a), redactTerminalScope(script))
 	}
 	var editorWorkspace string
 	s.browserControl = browserClientForTest(t, s, browserTransport(func(r *http.Request) (*http.Response, error) {
@@ -474,4 +474,36 @@ func TestPrepareProjectMountCommandUnmountsStaleFuse(t *testing.T) {
 			t.Fatalf("ran mkdir on stuck mount:\n%s", calls)
 		}
 	})
+}
+
+func terminalScriptWorkdir(script string) (string, bool) {
+	for _, part := range strings.Split(script, " && ") {
+		part = strings.TrimSpace(part)
+		rest, ok := strings.CutPrefix(part, "cd ")
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		rest = strings.TrimPrefix(rest, "-- ")
+		rest = strings.TrimSpace(rest)
+		if len(rest) >= 2 && rest[0] == '\'' && rest[len(rest)-1] == '\'' {
+			return strings.ReplaceAll(rest[1:len(rest)-1], `'\''`, `'`), true
+		}
+		return rest, true
+	}
+	return "", false
+}
+
+func redactTerminalScope(script string) string {
+	const prefix = "MCP_CLIENT_SCOPE="
+	idx := strings.Index(script, prefix)
+	if idx < 0 {
+		return script
+	}
+	start := idx + len(prefix)
+	end := start
+	for end < len(script) && script[end] != ' ' && script[end] != '\t' && script[end] != '\n' && script[end] != ';' {
+		end++
+	}
+	return script[:start] + "<redacted>" + script[end:]
 }

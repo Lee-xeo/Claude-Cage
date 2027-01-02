@@ -195,7 +195,26 @@ func expandHomePath(raw string) (string, error) {
 }
 
 func (c Command) fallbackBaseDir() (string, error) {
-	if c.DefaultDir != nil {
+	return c.fallbackBaseDirContext(context.Background())
+}
+
+func (c Command) fallbackBaseDirContext(ctx context.Context) (string, error) {
+	if c.DefaultDirContext != nil {
+		dir, err := c.DefaultDirContext(ctx)
+		if err != nil {
+			return "", err
+		}
+		return c.fallbackBaseDirWithDefault(strings.TrimSpace(dir), true)
+	}
+	return c.fallbackBaseDirWithDefault("", false)
+}
+
+func (c Command) fallbackBaseDirWithDefault(defaultDir string, hasContextDefault bool) (string, error) {
+	if hasContextDefault {
+		if defaultDir != "" {
+			return defaultDir, nil
+		}
+	} else if c.DefaultDir != nil {
 		if dir := c.DefaultDir(); strings.TrimSpace(dir) != "" {
 			return dir, nil
 		}
@@ -278,12 +297,32 @@ func resolveMaybeNewPath(target string) (string, error) {
 }
 
 func (c Command) resolveFilePath(raw string, mustExist, mustBeDir bool) (resolved, project string, err error) {
+	return c.resolveFilePathContext(context.Background(), raw, mustExist, mustBeDir)
+}
+
+func (c Command) resolveFilePathContext(ctx context.Context, raw string, mustExist, mustBeDir bool) (resolved, project string, err error) {
+	var (
+		defaultDir       string
+		defaultDirLoaded bool
+	)
+	if c.DefaultDirContext != nil {
+		defaultDir, err = c.DefaultDirContext(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		defaultDir = strings.TrimSpace(defaultDir)
+		defaultDirLoaded = true
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		if !mustBeDir {
 			return "", "", errors.New("path is empty")
 		}
-		trimmed, err = c.fallbackBaseDir()
+		if defaultDirLoaded {
+			trimmed, err = c.fallbackBaseDirWithDefault(defaultDir, true)
+		} else {
+			trimmed, err = c.fallbackBaseDirContext(ctx)
+		}
 		if err != nil {
 			return "", "", err
 		}
@@ -296,7 +335,13 @@ func (c Command) resolveFilePath(raw string, mustExist, mustBeDir bool) (resolve
 		expanded = c.MapDir(expanded)
 	}
 	if !filepath.IsAbs(expanded) {
-		base, baseErr := c.fallbackBaseDir()
+		var base string
+		var baseErr error
+		if defaultDirLoaded {
+			base, baseErr = c.fallbackBaseDirWithDefault(defaultDir, true)
+		} else {
+			base, baseErr = c.fallbackBaseDirContext(ctx)
+		}
 		if baseErr != nil {
 			return "", "", fmt.Errorf("path must be absolute: %s", raw)
 		}
@@ -348,7 +393,7 @@ func looksBinary(data []byte) bool {
 }
 
 func (c Command) readLocalFile(ctx context.Context, in readLocalFileInput) (readLocalFileOutput, error) {
-	resolved, project, err := c.resolveFilePath(in.Path, true, false)
+	resolved, project, err := c.resolveFilePathContext(ctx, in.Path, true, false)
 	if err != nil {
 		return readLocalFileOutput{}, err
 	}
@@ -447,7 +492,7 @@ func (c Command) writeLocalFile(ctx context.Context, in writeLocalFileInput) (wr
 	if len(in.Content) > maxWriteFileBytes {
 		return writeLocalFileOutput{}, fmt.Errorf("content exceeds %d byte limit", maxWriteFileBytes)
 	}
-	resolved, project, err := c.resolveFilePath(in.Path, false, false)
+	resolved, project, err := c.resolveFilePathContext(ctx, in.Path, false, false)
 	if err != nil {
 		return writeLocalFileOutput{}, err
 	}
@@ -505,7 +550,7 @@ func (c Command) editLocalFile(ctx context.Context, in editLocalFileInput) (edit
 	if in.OldText == "" {
 		return editLocalFileOutput{}, errors.New("old_text is empty")
 	}
-	resolved, project, err := c.resolveFilePath(in.Path, true, false)
+	resolved, project, err := c.resolveFilePathContext(ctx, in.Path, true, false)
 	if err != nil {
 		return editLocalFileOutput{}, err
 	}
@@ -562,7 +607,7 @@ func (c Command) editLocalFile(ctx context.Context, in editLocalFileInput) (edit
 }
 
 func (c Command) listLocalDir(ctx context.Context, in listLocalDirInput) (listLocalDirOutput, error) {
-	resolved, project, err := c.resolveFilePath(in.Path, true, true)
+	resolved, project, err := c.resolveFilePathContext(ctx, in.Path, true, true)
 	if err != nil {
 		return listLocalDirOutput{}, err
 	}
@@ -667,7 +712,7 @@ func (c Command) searchLocalFiles(ctx context.Context, in searchLocalFilesInput)
 			return searchLocalFilesOutput{}, fmt.Errorf("invalid regex %q: %w", in.Query, err)
 		}
 	}
-	resolved, project, err := c.resolveFilePath(in.Dir, true, true)
+	resolved, project, err := c.resolveFilePathContext(ctx, in.Dir, true, true)
 	if err != nil {
 		return searchLocalFilesOutput{}, err
 	}

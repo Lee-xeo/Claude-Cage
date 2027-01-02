@@ -245,11 +245,13 @@ func ExpandCommand(command []string, projectDir string) ([]string, error) {
 type External struct {
 	Manifest Manifest
 	Dir      string
-	// ProjectDir is substituted for ${PROJECT_DIR} in host plugin arguments.
-	ProjectDir    string
-	CheckProject  func(string) error
-	ProtectedDirs func() []string
-	Approve       func(context.Context, ToolRequest) error
+	// ProjectDir is the host folder bound to the session. Host plugins also
+	// use it to expand ${PROJECT_DIR} in their command arguments.
+	ProjectDir          string
+	CheckProject        func(string) error
+	CheckProjectContext func(context.Context, string) error
+	ProtectedDirs       func() []string
+	Approve             func(context.Context, ToolRequest) error
 	// Env, if set, gives the variables added for the plugin's program on
 	// this computer, read again each time it starts.
 	Env func(context.Context) ([]string, error)
@@ -257,6 +259,9 @@ type External struct {
 	// somewhere other than this computer; Dir is then only where its files
 	// are kept here.
 	Spawn func(context.Context) (*exec.Cmd, error)
+	// SpawnWithProject takes precedence over Spawn. It also returns the host
+	// folder used to expand the guest command, or "" if there is none.
+	SpawnWithProject func(context.Context) (*exec.Cmd, string, error)
 
 	mu      sync.Mutex
 	session *mcp.ClientSession
@@ -300,11 +305,12 @@ func (e *External) Start(ctx context.Context) error {
 }
 
 func (e *External) startLocked(ctx context.Context) error {
-	session, tools, prompts, err := e.open(ctx, e.ProjectDir)
+	dir := e.ProjectDir
+	session, tools, prompts, err := e.open(ctx, &dir)
 	if err != nil {
 		return err
 	}
-	e.session, e.tools, e.prompts = session, tools, prompts
+	e.session, e.ProjectDir, e.tools, e.prompts = session, dir, tools, prompts
 	return nil
 }
 
@@ -341,7 +347,7 @@ func (e *External) Restart(ctx context.Context, projectDir func() string) error 
 	if old != nil {
 		_ = old.Close()
 	}
-	session, tools, prompts, err := e.open(ctx, dir)
+	session, tools, prompts, err := e.open(ctx, &dir)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.changingProject = false
@@ -349,13 +355,13 @@ func (e *External) Restart(ctx context.Context, projectDir func() string) error 
 		e.tools, e.prompts = nil, nil
 		return err
 	}
-	e.session, e.tools, e.prompts = session, tools, prompts
+	e.session, e.ProjectDir, e.tools, e.prompts = session, dir, tools, prompts
 	return nil
 }
 
-// open runs the program for projectDir and reads its tools and prompts. It
-// fails, leaving nothing running, if a tool or prompt's wording is not acceptable.
-func (e *External) open(ctx context.Context, projectDir string) (*mcp.ClientSession, []*mcp.Tool, []*mcp.Prompt, error) {
+// open runs the program and reads its tools and prompts. A guest launcher
+// supplies its own projectDir, published with the session only on success.
+func (e *External) open(ctx context.Context, projectDir *string) (*mcp.ClientSession, []*mcp.Tool, []*mcp.Prompt, error) {
 	if !e.Manifest.Supported() {
 		return nil, nil, nil, fmt.Errorf("plugin %s does not support %s", e.Manifest.Name, runtime.GOOS)
 	}
@@ -365,9 +371,15 @@ func (e *External) open(ctx context.Context, projectDir string) (*mcp.ClientSess
 	}
 	var cmd *exec.Cmd
 	bareProgram := ""
-	if e.Spawn != nil {
+	if e.SpawnWithProject != nil || e.Spawn != nil {
 		var err error
-		if cmd, err = e.Spawn(ctx); err != nil {
+		if e.SpawnWithProject != nil {
+			cmd, *projectDir, err = e.SpawnWithProject(ctx)
+		} else {
+			cmd, err = e.Spawn(ctx)
+			*projectDir = "" // The legacy spawner cannot report a project.
+		}
+		if err != nil {
 			if errors.Is(err, ErrNoProjectDir) {
 				return nil, nil, nil, &MissingProjectDirError{Plugin: e.Manifest.Name}
 			}
@@ -377,7 +389,7 @@ func (e *External) open(ctx context.Context, projectDir string) (*mcp.ClientSess
 			return nil, nil, nil, fmt.Errorf("plugin %s: %w", e.Manifest.Name, err)
 		}
 	} else {
-		expanded, err := ExpandCommand(command, projectDir)
+		expanded, err := ExpandCommand(command, *projectDir)
 		if err != nil {
 			if errors.Is(err, ErrNoProjectDir) {
 				return nil, nil, nil, &MissingProjectDirError{Plugin: e.Manifest.Name}
@@ -713,7 +725,7 @@ func (e *External) run(ctx context.Context, name string, arguments json.RawMessa
 	if session == nil {
 		return nil, errors.New("the extension is not running")
 	}
-	if err := e.checkModelProject(project, fromView); err != nil {
+	if err := e.checkModelProject(ctx, project, fromView); err != nil {
 		return nil, err
 	}
 	result, err := session.CallTool(ctx, params)
@@ -763,7 +775,7 @@ func (e *External) run(ctx context.Context, name string, arguments json.RawMessa
 	if projectPage && session != recovered {
 		return nil, ErrProjectRestarting
 	}
-	if err := e.checkModelProject(project, fromView); err != nil {
+	if err := e.checkModelProject(ctx, project, fromView); err != nil {
 		return nil, err
 	}
 	return session.CallTool(ctx, params)
@@ -802,7 +814,7 @@ func (e *External) getPrompt(ctx context.Context, name string, arguments map[str
 	if session == nil {
 		return nil, errors.New("the extension is not running")
 	}
-	if err := e.checkModelProject(project, false); err != nil {
+	if err := e.checkModelProject(ctx, project, false); err != nil {
 		return nil, err
 	}
 	result, err := session.GetPrompt(ctx, params)
@@ -828,7 +840,7 @@ func (e *External) getPrompt(ctx context.Context, name string, arguments map[str
 		if session == nil {
 			return nil, err
 		}
-		if err := e.checkModelProject(project, false); err != nil {
+		if err := e.checkModelProject(ctx, project, false); err != nil {
 			return nil, err
 		}
 		result, err = session.GetPrompt(ctx, params)
@@ -844,14 +856,20 @@ func (e *External) getPrompt(ctx context.Context, name string, arguments map[str
 
 // A program with a project argument is bound to the directory it started in.
 // The check uses the same snapshot as the session being called, even on retry.
-func (e *External) checkModelProject(dir string, fromView bool) error {
-	if fromView || e.CheckProject == nil || !e.UsesProjectDir() {
+func (e *External) checkModelProject(ctx context.Context, dir string, fromView bool) error {
+	if fromView || (e.CheckProjectContext == nil && e.CheckProject == nil) || !e.UsesProjectDir() {
 		return nil
 	}
-	if e.Spawn != nil {
-		dir = ""
-	} // The guest spawner owns its actual working directory.
-	if err := e.CheckProject(dir); err != nil {
+	if e.SpawnWithProject != nil && ClientScopeFromContext(ctx) == "" {
+		dir = "" // Preserve the conservative guest check for unscoped clients.
+	}
+	var err error
+	if e.CheckProjectContext != nil {
+		err = e.CheckProjectContext(ctx, dir)
+	} else {
+		err = e.CheckProject(dir)
+	}
+	if err != nil {
 		return &RefusedError{err}
 	}
 	return nil
@@ -904,10 +922,11 @@ type LoadOptions struct {
 	Version string
 	// ProjectDir is the active project folder on this computer, substituted for
 	// ${PROJECT_DIR} in host plugin arguments.
-	ProjectDir    string
-	CheckProject  func(string) error
-	ProtectedDirs func() []string
-	Approve       func(context.Context, ToolRequest) error
+	ProjectDir          string
+	CheckProject        func(string) error
+	CheckProjectContext func(context.Context, string) error
+	ProtectedDirs       func() []string
+	Approve             func(context.Context, ToolRequest) error
 	// Env gives the variables from the user's settings for a plugin that
 	// runs on this computer; see External.Env.
 	Env func(ctx context.Context, manifest Manifest) ([]string, error)
@@ -915,6 +934,8 @@ type LoadOptions struct {
 	// manifest and where its files are here. Nil where there is nowhere to
 	// run one.
 	Guest func(ctx context.Context, manifest Manifest, dir string) (*exec.Cmd, error)
+	// GuestWithProject takes precedence over Guest. See External.SpawnWithProject.
+	GuestWithProject func(ctx context.Context, manifest Manifest, dir string) (*exec.Cmd, string, error)
 	// Include, when set, selects which servers to start before running any code.
 	Include func(Manifest) bool
 }
@@ -958,15 +979,21 @@ func LoadPlugins(ctx context.Context, dir string, options LoadOptions) ([]*Exter
 		if !manifest.Supported() || slices.Contains(off, manifest.Name) || manifest.Unavailable(version, true) == NeedsNewerApplication {
 			continue
 		}
-		if manifest.Unavailable(version, options.Guest != nil) != "" || len(manifest.serverCommand()) == 0 {
+		if manifest.Unavailable(version, options.Guest != nil || options.GuestWithProject != nil) != "" || len(manifest.serverCommand()) == 0 {
 			continue
 		}
 		if options.Include != nil && !options.Include(manifest) {
 			continue
 		}
-		plugin := &External{Manifest: manifest, Dir: path, ProjectDir: options.ProjectDir, CheckProject: options.CheckProject, ProtectedDirs: options.ProtectedDirs, Approve: approve}
+		plugin := &External{Manifest: manifest, Dir: path, ProjectDir: options.ProjectDir, CheckProject: options.CheckProject, CheckProjectContext: options.CheckProjectContext, ProtectedDirs: options.ProtectedDirs, Approve: approve}
 		if manifest.Kind == KindGuest {
-			plugin.Spawn = func(ctx context.Context) (*exec.Cmd, error) { return options.Guest(ctx, manifest, path) }
+			if options.GuestWithProject != nil {
+				plugin.SpawnWithProject = func(ctx context.Context) (*exec.Cmd, string, error) {
+					return options.GuestWithProject(ctx, manifest, path)
+				}
+			} else {
+				plugin.Spawn = func(ctx context.Context) (*exec.Cmd, error) { return options.Guest(ctx, manifest, path) }
+			}
 		} else if options.Env != nil {
 			plugin.Env = func(ctx context.Context) ([]string, error) { return options.Env(ctx, manifest) }
 		}

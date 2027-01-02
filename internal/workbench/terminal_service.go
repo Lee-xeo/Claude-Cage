@@ -720,6 +720,30 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 		// Only the managed official launch can carry --worktree.
 		return nil, errTerminalWorktreeLauncher
 	}
+	var toolScope string
+	started := false
+	defer func() {
+		if !started && toolScope != "" {
+			s.unregisterHostToolScope(toolScope)
+		}
+	}()
+	if input.Kind != "claude-login" && workspace != "" && !isClientMountPath(workspace) {
+		folders, foldersErr := s.projectFolders(workspace)
+		if foldersErr != nil || len(folders) == 0 {
+			folders = []string{workspace}
+		}
+		if scopeToken, scopeErr := s.registerHostToolScope(workspace, folders, nil); scopeErr == nil {
+			toolScope = scopeToken
+			script = withTerminalToolScope(script, toolScope)
+			prevFinished := finished
+			finished = func(t *terminalSession) {
+				s.unregisterHostToolScope(toolScope)
+				if prevFinished != nil {
+					prevFinished(t)
+				}
+			}
+		}
+	}
 	if selection.ID != "" {
 		script, err = s.routeAccountCommand(s.lifetimeContext(), selection.ID, script)
 		if err != nil {
@@ -737,6 +761,9 @@ func (s *Server) createTerminalLocked(input terminalRequest) (*terminalSession, 
 	session, err := s.terminals.startReplacing(input, cmd, workspace, input.Kind, selection, finished, func() (terminalPTY, error) { return startTerminal(cmd, 100, 30) })
 	if input.requestContext != nil {
 		s.account.mu.Unlock()
+	}
+	if err == nil {
+		started = true
 	}
 	if err == nil && ordinaryShell {
 		s.refreshShellLoginWatch()
@@ -974,6 +1001,18 @@ func managedClaudeTerminalScript(workspace, command, accountID, subject string, 
 	body := env + `eval "$TERMINAL_COMMAND"; unset TERMINAL_COMMAND; exec bash -i`
 	return terminalEnvironment(workspace, terminalID) + "TERMINAL_COMMAND=" +
 		shellescape.Quote(command) + " bash -lic " + shellescape.Quote(body)
+}
+
+func withTerminalToolScope(script, scope string) string {
+	if scope == "" {
+		return script
+	}
+	const marker = " && exec env "
+	if idx := strings.Index(script, marker); idx >= 0 {
+		insertAt := idx + len(marker)
+		return script[:insertAt] + "MCP_CLIENT_SCOPE=" + shellescape.Quote(scope) + " " + script[insertAt:]
+	}
+	return "export MCP_CLIENT_SCOPE=" + shellescape.Quote(scope) + " && " + script
 }
 
 func terminalEnvironment(workspace, terminalID string) string {

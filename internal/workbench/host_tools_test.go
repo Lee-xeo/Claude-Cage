@@ -15,12 +15,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/desktopclient"
 	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"github.com/Lee-xeo/Claude-Cage/internal/version"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestHostToolDirsListsTheCurrentProjectFirst(t *testing.T) {
@@ -656,4 +659,278 @@ func TestHostMarketStatsSurviveACanceledRequest(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || view.Downloads["clock"] != 77 {
 		t.Fatalf("download counts after a canceled request: %s (%v)", rec.Body.String(), err)
 	}
+}
+
+func TestHostToolsRelayForwardsClientScope(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is unavailable")
+	}
+	dirA, dirB := t.TempDir(), t.TempDir()
+	realB, _ := filepath.EvalSymlinks(dirB)
+	token, err := hostbridge.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopeToken, err := hostbridge.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seenScope, seenDir string
+	bridge, err := hostbridge.Start(token, hostbridge.Command{
+		AllowAnyDir: true,
+		Dirs:        func() []string { return []string{dirA, dirB} },
+		DefaultDir:  func() string { return dirA },
+		DefaultDirContext: func(ctx context.Context) (string, error) {
+			if hostbridge.ClientScopeFromContext(ctx) == scopeToken {
+				return dirB, nil
+			}
+			return dirA, nil
+		},
+		Approve: func(ctx context.Context, req hostbridge.CommandRequest) error {
+			seenScope = hostbridge.ClientScopeFromContext(ctx)
+			seenDir = req.Dir
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+
+	relay := filepath.Join(dirA, "relay.py")
+	endpoint := filepath.Join(dirA, "endpoint.json")
+	settings, _ := json.Marshal(map[string]any{
+		"url":     "http://" + bridge.Addr() + "/",
+		"headers": map[string]string{"Authorization": "Bearer " + token},
+	})
+	if err := os.WriteFile(relay, []byte(hostToolsRelayScript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(endpoint, settings, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(python, relay, endpoint)
+	cmd.Env = append(os.Environ(), "MCP_CLIENT_SCOPE="+scopeToken)
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stdin.Close(); _ = cmd.Wait() }()
+	timer := time.AfterFunc(30*time.Second, func() { _ = cmd.Process.Kill() })
+	defer timer.Stop()
+	replies := bufio.NewReader(stdout)
+	exchange := func(message string, id float64) map[string]any {
+		t.Helper()
+		if _, err := stdin.Write([]byte(message + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			line, err := replies.ReadBytes('\n')
+			if err != nil {
+				t.Fatalf("no reply to %s: %v", message, err)
+			}
+			var reply map[string]any
+			if json.Unmarshal(line, &reply) == nil && reply["id"] == id {
+				return reply
+			}
+		}
+	}
+	if init := exchange(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`, 1); init["result"] == nil {
+		t.Fatalf("initialize: %v", init)
+	}
+	_, _ = stdin.Write([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"))
+	called, _ := json.Marshal(exchange(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"echo scoped"}}}`, 2))
+	if !strings.Contains(string(called), "scoped") {
+		t.Fatalf("call: %s", called)
+	}
+	if seenScope != scopeToken || seenDir != realB {
+		t.Fatalf("relayed scope/dir = %q/%q, want %q/%q", seenScope, seenDir, scopeToken, realB)
+	}
+}
+
+func TestHostToolsParallelProjectsAndRevocationIsolation(t *testing.T) {
+	s := testServer(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projA, projB := filepath.Join(root, "proj-a"), filepath.Join(root, "proj-b")
+	for _, folder := range []string{projA, projB} {
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(projA, "marker.txt"), []byte("project-a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projB, "marker.txt"), []byte("project-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.projectShares = map[string]*projectShare{projA: {}, projB: {}}
+	s.preferences.Workspace = projB
+
+	scopeA, err := s.registerHostToolScope(projA, []string{projA}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.unregisterHostToolScope(scopeA)
+	scopeB, err := s.registerHostToolScope(projB, []string{projB}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.unregisterHostToolScope(scopeB)
+
+	approvals := desktopclient.NewHostApprovals()
+	approvals.AllowAnyDir = true
+	approvals.CheckProject = s.checkCLIHostProject
+	approvals.CheckProjectContext = s.checkCLIHostProjectContext
+	approvals.CheckScope = s.checkHostToolScopeContext
+	approvals.Grants = s.hostGrantStore()
+	if err := approvals.Grants.Grant(desktopclient.HostGrantPlugin+desktopclient.HostCommandsPlugin, desktopclient.HostCommandsPermissions); err != nil {
+		t.Fatal(err)
+	}
+
+	token, err := hostbridge.NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge, err := hostbridge.Start(token, hostbridge.Command{
+		AllowAnyDir:       true,
+		Dirs:              s.hostToolDirs,
+		DefaultDir:        s.hostActiveProjectDir,
+		DefaultDirContext: s.hostActiveProjectDirFor,
+		Approve:           approvals.Approve,
+		ApproveFile:       approvals.ApproveFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+
+	call := func(scope, name string, args map[string]any) (string, bool) {
+		t.Helper()
+		client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+		transport := &mcp.StreamableClientTransport{
+			Endpoint: "http://" + bridge.Addr() + "/",
+			HTTPClient: &http.Client{
+				Transport: scopeHeaderRoundTripper{token: token, scope: scope},
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		session, err := client.Connect(ctx, transport, nil)
+		if err != nil {
+			t.Fatalf("connect(%q): %v", scope, err)
+		}
+		defer session.Close()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			return err.Error(), true
+		}
+		var b strings.Builder
+		for _, c := range res.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				b.WriteString(tc.Text)
+			}
+		}
+		return b.String(), res.IsError
+	}
+
+	pwdCmd := "pwd"
+	if runtime.GOOS == "windows" {
+		pwdCmd = "(Get-Location).Path"
+	}
+	assertSameDirOutput := func(label, raw string, isErr bool, wantDir string) {
+		t.Helper()
+		if isErr {
+			t.Fatalf("%s: unexpected error out=%q", label, raw)
+		}
+		var parsed struct {
+			ExitCode int    `json:"exit_code"`
+			Output   string `json:"output"`
+		}
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("%s: unmarshal output %q: %v", label, raw, err)
+		}
+		gotDir := strings.TrimSpace(parsed.Output)
+		if parsed.ExitCode != 0 || gotDir == "" {
+			t.Fatalf("%s: exit=%d output=%q (raw=%q)", label, parsed.ExitCode, parsed.Output, raw)
+		}
+		gotInfo, err := os.Stat(gotDir)
+		if err != nil {
+			t.Fatalf("%s: stat got dir %q (raw=%q): %v", label, gotDir, raw, err)
+		}
+		wantInfo, err := os.Stat(wantDir)
+		if err != nil {
+			t.Fatalf("%s: stat want dir %q: %v", label, wantDir, err)
+		}
+		if !os.SameFile(gotInfo, wantInfo) {
+			t.Fatalf("%s: got dir %q, want %q", label, gotDir, wantDir)
+		}
+	}
+
+	// Both projects shared: A and B operate concurrently in their own project folders.
+	if out, isErr := call(scopeA, "read_local_file", map[string]any{"path": "marker.txt"}); isErr || !strings.Contains(out, "project-a") {
+		t.Fatalf("scopeA relative read before revoke: err=%v out=%q", isErr, out)
+	}
+	if out, isErr := call(scopeB, "read_local_file", map[string]any{"path": "marker.txt"}); isErr || !strings.Contains(out, "project-b") {
+		t.Fatalf("scopeB relative read before revoke: err=%v out=%q", isErr, out)
+	}
+	outA, isErrA := call(scopeA, "run_command", map[string]any{"command": pwdCmd})
+	assertSameDirOutput("scopeA omitted-dir run_command before revoke", outA, isErrA, projA)
+
+	// Revoke project A's share while keeping workbench on project B.
+	delete(s.projectShares, projA)
+	s.preferences.Workspace = projB
+
+	// Stale scope A must be explicitly refused across relative files, omitted-dir commands, and explicit-dir commands.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"read_local_file", map[string]any{"path": "marker.txt"}},
+		{"write_local_file", map[string]any{"path": "leak.txt", "content": "bad"}},
+		{"list_local_dir", map[string]any{}},
+		{"search_local_files", map[string]any{"query": "project"}},
+		{"run_command", map[string]any{"command": pwdCmd}},
+		{"run_command", map[string]any{"command": pwdCmd, "dir": projB}},
+	} {
+		out, isErr := call(scopeA, tc.name, tc.args)
+		if !isErr || !strings.Contains(out, errHostToolScopeRevoked.Error()) {
+			t.Fatalf("revoked scopeA %s(%v): isErr=%v out=%q, want error containing %q", tc.name, tc.args, isErr, out, errHostToolScopeRevoked.Error())
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(projB, "leak.txt")); !os.IsNotExist(statErr) {
+		t.Fatal("revoked scopeA wrote into project B")
+	}
+
+	// Scope B remains completely unaffected after project A is revoked.
+	if out, isErr := call(scopeB, "read_local_file", map[string]any{"path": "marker.txt"}); isErr || !strings.Contains(out, "project-b") {
+		t.Fatalf("scopeB relative read after A revoked: err=%v out=%q", isErr, out)
+	}
+	outB, isErrB := call(scopeB, "run_command", map[string]any{"command": pwdCmd})
+	assertSameDirOutput("scopeB omitted-dir run_command after A revoked", outB, isErrB, projB)
+
+	// Legacy unscoped caller still follows workbench active project B (distinct from revoked scoped caller).
+	if out, isErr := call("", "read_local_file", map[string]any{"path": "marker.txt"}); isErr || !strings.Contains(out, "project-b") {
+		t.Fatalf("legacy unscoped relative read: err=%v out=%q", isErr, out)
+	}
+}
+
+type scopeHeaderRoundTripper struct {
+	token string
+	scope string
+}
+
+func (rt scopeHeaderRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "Bearer "+rt.token)
+	if rt.scope != "" {
+		clone.Header.Set(hostbridge.ClientScopeHeader, rt.scope)
+	}
+	return http.DefaultTransport.RoundTrip(clone)
 }

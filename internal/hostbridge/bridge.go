@@ -166,12 +166,50 @@ func (b *Bridge) Close() error {
 	return err
 }
 
+// ClientScopeHeader carries an optional per-session scope token supplied by a
+// guest MCP relay so the host can bind tool project checks and default working
+// directories to the calling terminal session.
+const ClientScopeHeader = "X-MCP-Client-Scope"
+
+type clientScopeKey struct{}
+
+// WithClientScope attaches a caller-supplied session scope token to ctx.
+func WithClientScope(ctx context.Context, scope string) context.Context {
+	return context.WithValue(ctx, clientScopeKey{}, scope)
+}
+
+// ClientScopeFromContext returns the session scope token attached to ctx, if any.
+func ClientScopeFromContext(ctx context.Context) string {
+	scope, _ := ctx.Value(clientScopeKey{}).(string)
+	return scope
+}
+
+func validClientScope(scope string) bool {
+	if len(scope) == 0 || len(scope) > 128 {
+		return false
+	}
+	for i := 0; i < len(scope); i++ {
+		if scope[i] < 0x21 || scope[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *Bridge) authorize(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		presented, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || subtle.ConstantTimeCompare([]byte(presented), []byte(b.token)) != 1 {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		}
+		if rawScope := r.Header.Get(ClientScopeHeader); rawScope != "" {
+			scope := strings.TrimSpace(rawScope)
+			if !validClientScope(scope) {
+				http.Error(w, "invalid client scope", http.StatusBadRequest)
+				return
+			}
+			r = r.WithContext(WithClientScope(r.Context(), scope))
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -344,18 +382,25 @@ func buildPluginPrompt(name, title, description string, toolNames []string) (*mc
 
 // connect is shared by tests and callers that need a client for the bridge.
 func (b *Bridge) connect(ctx context.Context, token string) (*mcp.ClientSession, error) {
+	return b.connectWithScope(ctx, token, "")
+}
+
+func (b *Bridge) connectWithScope(ctx context.Context, token, scope string) (*mcp.ClientSession, error) {
 	client := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "1"}, nil)
 	return client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:   "http://" + b.Addr(),
-		HTTPClient: &http.Client{Transport: bearer{token}},
+		HTTPClient: &http.Client{Transport: bearer{token: token, scope: scope}},
 		MaxRetries: -1,
 	}, nil)
 }
 
-type bearer struct{ token string }
+type bearer struct{ token, scope string }
 
 func (t bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header.Set("Authorization", "Bearer "+t.token)
+	if t.scope != "" {
+		r.Header.Set(ClientScopeHeader, t.scope)
+	}
 	return http.DefaultTransport.RoundTrip(r)
 }
