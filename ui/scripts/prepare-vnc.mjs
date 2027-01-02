@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readdirSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 
@@ -14,6 +14,8 @@ function copyVendor(source, target) {
     else throw new Error(`Unexpected noVNC vendor entry: ${from}`);
   }
 }
+// Start with a fresh vendor tree so removed upstream files cannot be shipped.
+rmSync(".generated/novnc", { recursive: true, force: true });
 copyVendor("vendor/novnc", ".generated/novnc");
 try {
   execFileSync(
