@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -387,4 +388,31 @@ func TestProjectSaveAbandonsNetworkWait(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestProjectRemovalWaitsForNetworkMonitor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, folder, _ := groupFixture(t)
+		s.preferences.ClaudeTerminalCommand = "custom-shell"
+		s.browserControl = browserClientForTest(t, s, browserTransport(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"tabs":[]}`)), Header: http.Header{}}, nil
+		}))
+		saveGroupRequest(t, s, projectGroup{Name: "monitor-project", Folders: []string{folder}}, http.StatusOK)
+		doneShare := make(chan struct{})
+		close(doneShare)
+		s.projectShares[folder] = &projectShare{done: doneShare}
+		stopMonitor := holdProjectNetworkMonitor(t, s)
+		defer stopMonitor()
+		done := startProjectOperationRequest(t, s, context.Background(), "/api/projects/remove", map[string]string{"workspace": folder})
+		assertProjectOperationWaiting(t, done)
+		stopMonitor()
+		w := projectOperationResponse(t, done)
+		if w.Code != http.StatusOK {
+			t.Fatalf("remove after monitor released lock: %d %s", w.Code, w.Body.String())
+		}
+		groups, err := s.projectGroups()
+		if err != nil || len(groups) != 0 {
+			t.Fatalf("remaining projects = %+v, error = %v; want none", groups, err)
+		}
+	})
 }
